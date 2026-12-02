@@ -11,6 +11,7 @@ import { DavProperty, key as propertyKey, parseFind, parsePatch, propertyNameXml
 const DAV_NAMESPACE = 'DAV:';
 const DRIVE_NAMESPACE = 'urn:google:drive';
 const OC_NAMESPACE = 'http://owncloud.org/ns';
+const MAX_PROPERTY_BODY_BYTES = 64 * 1024;
 
 const statusLabels: Record<number, string> = {
     200: 'OK',
@@ -26,27 +27,53 @@ const statusLabels: Record<number, string> = {
     507: 'Insufficient Storage',
 };
 
+function propertyEncoding(bytes: Uint8Array, contentType: string): 'utf-8' | 'utf-16le' | 'utf-16be' {
+    // RFC 7303 §3.2 gives the BOM precedence over the charset parameter.
+    if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return 'utf-8';
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) return 'utf-16le';
+    if (bytes[0] === 0xfe && bytes[1] === 0xff) return 'utf-16be';
+
+    const parameters = contentType.matchAll(/;\s*([^\s;=]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s]*))/g);
+    for (const [, name, quoted, token] of parameters) {
+        if (name.toLowerCase() !== 'charset') continue;
+        const charset = (quoted?.replace(/\\(.)/g, '$1') ?? token).toLowerCase();
+        if (charset === 'utf-8' || charset === 'utf-16le' || charset === 'utf-16be') return charset;
+        if (charset === 'utf-16') throw new StatusError('UTF-16 property XML requires a byte order mark', 400);
+        throw new StatusError('Unsupported property XML charset', 415);
+    }
+    return 'utf-8';
+}
+
 async function readPropertyBody(request: Request): Promise<string> {
     if (!request.body) return '';
+    const bytes = new Uint8Array(MAX_PROPERTY_BODY_BYTES);
     const reader = request.body.getReader();
-    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
-    let size = 0, text = '';
+    let size = 0;
     try {
         for (;;) {
             const { value, done } = await reader.read();
             if (done) break;
-            size += value.byteLength;
-            if (size > 65536) {
-                await reader.cancel();
+            if (value.byteLength > bytes.length - size) {
+                await reader.cancel().catch(() => undefined);
                 throw new StatusError('Property XML exceeds 64 KiB', 413);
             }
-            text += decoder.decode(value, { stream: true });
+            bytes.set(value, size);
+            size += value.byteLength;
         }
-        return text + decoder.decode();
     } catch (error) {
-        if (error instanceof TypeError) throw new StatusError('Property XML must be valid UTF-8', 400);
+        if (error instanceof TypeError) throw new StatusError('Invalid property XML request body', 400);
         throw error;
     } finally { reader.releaseLock(); }
+
+    if (!size) return '';
+    const body = bytes.subarray(0, size);
+    const encoding = propertyEncoding(body, request.headers.get('Content-Type') ?? '');
+    try {
+        return new TextDecoder(encoding, { fatal: true, ignoreBOM: false }).decode(body);
+    } catch (error) {
+        if (error instanceof TypeError) throw new StatusError(`Property XML must be valid ${encoding}`, 400);
+        throw error;
+    }
 }
 
 function propstat(xml: string, status: number, protectedProperty = false): string {

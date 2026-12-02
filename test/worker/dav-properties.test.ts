@@ -20,6 +20,15 @@ function propStatus(text: string, namespace: string, name: string): string | nul
 const source = () => drive.findById('file-a')!;
 const mutationCalls = (spy: ReturnType<typeof vi.spyOn>) => spy.mock.calls.filter(([input, init]: any[]) => (init?.method || (input instanceof Request ? input.method : 'GET')) === 'PATCH');
 
+function encodeUtf16(text: string, littleEndian: boolean, bom = false): Uint8Array<ArrayBuffer> {
+    const offset = bom ? 2 : 0;
+    const bytes = new Uint8Array(offset + 2 * text.length);
+    const view = new DataView(bytes.buffer);
+    if (bom) view.setUint16(0, 0xfeff, littleEndian);
+    for (let i = 0; i < text.length; i++) view.setUint16(offset + 2 * i, text.charCodeAt(i), littleEndian);
+    return bytes;
+}
+
 const fixture = useMockDrive(drive => {
     drive.add({ id: 'file-a', name: 'a.txt', mimeType: 'text/plain', size: 3, content: new TextEncoder().encode('abc'), parents: ['root'] });
     drive.add({ id: 'folder-docs', name: 'docs', mimeType: FOLDER, parents: ['root'] });
@@ -41,6 +50,33 @@ describe('persisted WebDAV properties', () => {
         body = await (await find('<X:label/><X:empty/>')).text();
         expect(propStatus(body, 'urn:test', 'label')).toBe('HTTP/1.1 404 Not Found');
         expect(propStatus(body, 'urn:test', 'empty')).toBe('HTTP/1.1 200 OK');
+    });
+
+    it.each([
+        { encoding: 'UTF-16LE with BOM', contentType: 'application/xml', encode: (text: string) => encodeUtf16(text, true, true) },
+        { encoding: 'UTF-16BE with BOM', contentType: 'application/xml; charset=utf-8', encode: (text: string) => encodeUtf16(text, false, true) },
+        { encoding: 'UTF-16LE by charset', contentType: 'application/xml; charset=utf-16le', encode: (text: string) => encodeUtf16(text, true) },
+        { encoding: 'UTF-16BE by charset', contentType: 'text/xml; note="value; charset=utf-8"; Charset = "UTF-16BE"', encode: (text: string) => encodeUtf16(text, false) },
+        { encoding: 'UTF-8 with BOM', contentType: 'application/xml; charset=utf-16', encode: (text: string) => new TextEncoder().encode('\ufeff' + text) },
+    ])('roundtrips a property using $encoding', async ({ contentType, encode }) => {
+        const patchResponse = await request('/webdav/a.txt', {
+            method: 'PROPPATCH',
+            headers: { 'Content-Type': contentType },
+            body: encode(`<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:test">${set('<X:label>中文🙂</X:label>')}</D:propertyupdate>`),
+        });
+        expect(patchResponse.status).toBe(207);
+        expect(propStatus(await patchResponse.text(), 'urn:test', 'label')).toBe('HTTP/1.1 200 OK');
+
+        const findResponse = await request('/webdav/a.txt', {
+            method: 'PROPFIND',
+            headers: { 'Content-Type': contentType, Depth: '0' },
+            body: encode('<D:propfind xmlns:D="DAV:" xmlns:X="urn:test"><D:prop><X:label/></D:prop></D:propfind>'),
+        });
+        expect(findResponse.status).toBe(207);
+        expect(findResponse.headers.get('Content-Type')).toBe('application/xml; charset=utf-8');
+        const prop = xml(await findResponse.text()).getElementsByTagNameNS(DAV, 'prop')[0];
+        expect(prop.childNodes.length).toBe(1);
+        expect(prop.getElementsByTagNameNS('urn:test', 'label')[0]?.textContent).toBe('中文🙂');
     });
 
     it('returns dead properties in allprop, propname, allprop/include and deduplicates by expanded name', async () => {
@@ -203,11 +239,15 @@ describe('persisted WebDAV properties', () => {
     });
 
     it.each([
-        ['invalid-xml', 'not XML'],
-        ['malformed-utf8', new Uint8Array([0xc3, 0x28])],
-    ] as const)('returns HTTP 400 for %s without writing to Drive', async (_, body) => {
+        { label: 'invalid XML', body: 'not XML', status: 400 },
+        { label: 'malformed UTF-8', body: new Uint8Array([0xc3, 0x28]), status: 400 },
+        { label: 'truncated UTF-16', body: new Uint8Array([0xff, 0xfe, 0x3c]), status: 400 },
+        { label: 'UTF-16 without required BOM', body: encodeUtf16('<propertyupdate xmlns="DAV:"><set><prop><displayname>test</displayname></prop></set></propertyupdate>', false), charset: 'utf-16', status: 400 },
+        { label: 'unsupported charset', body: '<propertyupdate xmlns="DAV:"><set><prop><displayname>test</displayname></prop></set></propertyupdate>', charset: 'iso-8859-1', status: 415 },
+    ])('returns HTTP $status for $label without writing to Drive', async ({ body, charset, status }) => {
         const spy = vi.spyOn(drive, 'handle');
-        expect((await request('/webdav/a.txt', { method: 'PROPPATCH', body })).status).toBe(400);
+        const headers = charset ? { 'Content-Type': `application/xml; charset=${charset}` } : undefined;
+        expect((await request('/webdav/a.txt', { method: 'PROPPATCH', headers, body })).status).toBe(status);
         expect(mutationCalls(spy)).toHaveLength(0);
     });
 
@@ -217,9 +257,12 @@ describe('persisted WebDAV properties', () => {
         expect(mutationCalls(spy)).toHaveLength(0);
     });
 
-    it.each(['PROPPATCH', 'PROPFIND'])('rejects oversized %s bodies without Drive writes', async method => {
+    it.each([
+        ['PROPPATCH', encodeUtf16('x'.repeat(32 * 1024), true, true)],
+        ['PROPFIND', 'x'.repeat(64 * 1024 + 1)],
+    ] as const)('rejects oversized %s bodies without Drive writes', async (method, body) => {
         const spy = vi.spyOn(drive, 'handle');
-        const response = await request('/webdav/a.txt', { method, body: 'x'.repeat(64 * 1024 + 1) });
+        const response = await request('/webdav/a.txt', { method, body });
         expect(response.status).toBe(413);
         expect(mutationCalls(spy)).toHaveLength(0);
     });

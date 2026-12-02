@@ -75,11 +75,45 @@ describe('PUT and MKCOL', () => {
 		expect(res.status).toBe(405);
 	});
 
-	it('MKCOL creates a folder and returns 201', async () => {
-		const res = await request('/webdav/new-folder', { method: 'MKCOL' });
+	it.each([undefined, ''])('MKCOL with empty body %j creates a folder and returns 201', async (body) => {
+		const res = await request('/webdav/new-folder', { method: 'MKCOL', body });
 		expect(res.status).toBe(201);
 		const created = drive.children('root').find((f) => f.name === 'new-folder');
 		expect(created?.mimeType).toBe(FOLDER);
+	});
+
+	it.each([
+		{ type: 'application/xml', body: '<D:mkcol xmlns:D="DAV:"/>' },
+		{ type: 'text/plain', body: ' ' },
+		{ type: 'application/octet-stream', body: new Uint8Array([0]) },
+	])('MKCOL rejects a nonempty $type body before creating a folder', async ({ type, body }) => {
+		const mutations = recordMutations(drive);
+		const res = await request('/webdav/new-folder', {
+			method: 'MKCOL',
+			headers: { 'Content-Type': type },
+			body,
+		});
+		expect(res.status).toBe(415);
+		expect(mutations).toEqual([]);
+		expect(drive.children('root').some(f => f.name === 'new-folder')).toBe(false);
+	});
+
+	it.each([false, true])('MKCOL checks streamed body bytes (nonempty %s)', async (nonempty) => {
+		const mutations = recordMutations(drive);
+		const res = await invokeWorker(env as Env, '/webdav/stream-folder', {
+			method: 'MKCOL',
+			headers: AUTH,
+			body: new ReadableStream({
+				start(controller) {
+					controller.enqueue(new Uint8Array(0));
+					if (nonempty) controller.enqueue(new Uint8Array([0]));
+					controller.close();
+				},
+			}),
+		});
+		expect(res.status).toBe(nonempty ? 415 : 201);
+		expect(mutations).toHaveLength(nonempty ? 0 : 1);
+		expect(drive.children('root').some(f => f.name === 'stream-folder')).toBe(!nonempty);
 	});
 
 	it.each([

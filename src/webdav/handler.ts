@@ -29,6 +29,22 @@ export function handleOptions(isTusPath = false): Response {
 }
 
 export async function handleMkcol(drive: DriveClient, request: Request, mount: DavMount): Promise<Response> {
+    if (request.body) {
+        const reader = request.body.getReader();
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value.byteLength) {
+                    try { await reader.cancel(); } catch {}
+                    return new Response('MKCOL request bodies are not supported', { status: 415 });
+                }
+            }
+        } finally {
+            reader.releaseLock();
+        }
+    }
+
     const { fpath } = mount;
 
     const { name, parent } = splitPath(fpath);

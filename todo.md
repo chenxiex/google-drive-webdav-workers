@@ -4,6 +4,18 @@
 
 ## 现有 WebDAV 待决项与已知缺口
 
+- [ ] **实现 WebDAV `If` 请求头的条件求值**
+  - 复用现有资源解析和 ETag。支持带 URI 标签和不带标签的条件列表、`Not` 及列表的 AND / OR 求值。在鉴权后、执行业务操作前检查，条件为假时返回 `412 Precondition Failed`。当前没有可匹配的锁令牌或目录同步令牌。 [RFC 4918 §10.4](https://www.rfc-editor.org/rfc/rfc4918.html#section-10.4)
+  - 在 TUS 会话创建阶段处理 `If`，区分请求 URI 与 `Upload-Metadata` 指定的上传目标。无标签条件按请求 URI 求值，带标签的条件按指定 URI 求值。
+
+- [ ] **补齐 HTTP 前置条件与条件读取**
+  - 在适用的 WebDAV 写入方法中支持 `If-Match`、`If-None-Match` 和 `If-Unmodified-Since`。覆盖 `PUT` 的 `If-None-Match: *` 仅创建语义，以及 `DELETE`、`PROPPATCH`、`COPY`、`MOVE` 的版本检查。`COPY` / `MOVE` 的 HTTP 条件作用于源 URI，目标的覆盖策略由 `Overwrite` 控制。条件失败时在写入前返回 `412 Precondition Failed`。 [RFC 9110 §13](https://www.rfc-editor.org/rfc/rfc9110.html#section-13) · [RFC 4918 §10.6](https://www.rfc-editor.org/rfc/rfc4918.html#section-10.6)
+  - 在普通文件 `GET` / `HEAD` 上支持 `If-None-Match` 和 `If-Modified-Since` 的 `304 Not Modified` 重验证，以及适用的 `412` 前置条件。在鉴权和常规请求检查后，按 RFC 顺序求值，再处理 `Range` / `If-Range`。复用现有文件 ETag 生成规则。 [RFC 9110 §13.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2)
+
+- [ ] **支持 UTF-16 属性请求并校验 `MKCOL` 请求体**
+  - `PROPFIND` / `PROPPATCH` 按 BOM 和 `Content-Type` 的 `charset` 识别 UTF-8、UTF-16LE 和 UTF-16BE。 [RFC 4918 §19](https://www.rfc-editor.org/rfc/rfc4918.html#section-19) · [RFC 7303 §3](https://www.rfc-editor.org/rfc/rfc7303.html#section-3)
+  - 空请求体的 `MKCOL` 继续执行普通建目录流程。遇到不支持的非空请求体时返回 `415 Unsupported Media Type`，且不创建目录。 [RFC 4918 §9.3](https://www.rfc-editor.org/rfc/rfc4918.html#section-9.3)
+
 - [x] **将普通 DELETE 改为移入回收站（`6A`）**
   - 当前 `MOVE`/`COPY` 覆盖流程已改用回收站（`trashed: true`）并支持失败恢复，但普通 `DELETE` 仍直接调用 Drive 永久删除接口（`DELETE /drive/v3/files/{id}`）。
   - 将普通 `DELETE` 改为 `PATCH { trashed: true }`（不保留永久删除开关），统一覆盖与删除的回收站语义，并验证目录删除、权限要求与恢复语义。
@@ -101,3 +113,18 @@
 
 - [ ] **OC-11：固化兼容矩阵与上线文档**
   - 记录支持客户端版本矩阵、资源/费用边界与迁移说明，全部门槛通过后再将设计文档状态更新为已支持。
+
+### 后续协议功能
+
+- [ ] **提供 oCIS 个人空间回收站接口**
+  - 为 `/dav/spaces/trash-bin/<spaceId>/` 提供 `PROPFIND` 列表，以及对单项的 `MOVE` 恢复和 `DELETE` 永久删除。复用 Drive v3 的 `files.list`、`files.update` 和 `files.delete`，在列出或操作条目前校验该项的父链是否属于 `ROOT_ID`。恢复时另行校验 `Destination` 和 `Overwrite`，并更新同步索引和缓存。 [oCIS 回收站实现](https://github.com/owncloud/reva/blob/1f913eb5c1b8/internal/http/services/owncloud/ocdav/trashbin.go) · [Drive 回收站 API](https://developers.google.com/workspace/drive/api/guides/delete)
+  - 使用 Drive 返回的 `trashedTime`。缺少真实删除时间时省略删除时间属性，显式请求时对相应属性返回 `404` propstat，并遵循现有 `Prefer: return=minimal` 行为。2026-12-01 在普通 My Drive 实测，文件放入回收站后，`files.get` 和 `files.list` 均省略 `trashedTime`，`modifiedTime` 与原父目录保持不变。目录移入回收站后也未返回 `trashedTime`，其子文件随后可见为 `trashed: true, explicitlyTrashed: false`。
+  - 第一版只提供单项永久删除，清空回收站另行评估。只有接口明确覆盖整个 Drive 回收站时才可用 `files.emptyTrash`。若按 `ROOT_ID` 清空，分页枚举并逐项校验后可复用现有 Drive Batch 请求，逐项处理成功和失败。 [Drive 批处理](https://developers.google.com/workspace/drive/api/guides/performance#batch_requests)
+
+- [ ] **提供 oCIS 历史版本列表、下载与同步恢复**
+  - 对 `/dav/meta/<fileId>/v/` 提供 `PROPFIND` 列表，版本项支持 `GET` / `HEAD` 下载与查询，以及 `COPY` 恢复。验证文件归属 `ROOT_ID`，仅使用 Drive 仍保留且当前凭据可访问的版本。指定旧版不可读时返回明确错误。 [oCIS 版本接口](https://github.com/owncloud/reva/blob/1f913eb5c1b8/internal/http/services/owncloud/ocdav/versions.go) · [Drive 版本管理](https://developers.google.com/workspace/drive/api/guides/manage-revisions)
+  - 在同一个 Worker 请求内，将指定 revision 的内容流式接入 Drive 可续传上传，写回原文件 ID，Drive 确认提交后返回 `204` 并更新缓存和同步索引。已知旧版本长度时，优先验证通过 `FixedLengthStream` 向可续传会话发送一次完整内容的 `PUT`。如需分块，根据实际出站传输与重试成本选择块大小。根据部署实测的吞吐、请求耗时和子请求预算确定第一版上限，在发起写入前拒绝超出预算的恢复。 [Drive 可续传上传](https://developers.google.com/workspace/drive/api/guides/manage-uploads#upload_the_content) · [Workers 限制](https://developers.cloudflare.com/workers/platform/limits/)
+
+- [ ] **用 Google Drive 查询适配 oCIS 文件搜索**
+  - 将 `REPORT` 的 `oc:search-files` 常见查询映射到 Drive v3 `files.list(q=...)`。搜索框的简单词或短语用文件名前缀与 Drive 全文词或短语查询近似匹配，支持可直接映射的 MIME 类型和修改时间筛选。以 Drive 的匹配结果为准，接受与 oCIS 任意文件名子串、排序及结果集的差异。 [oCIS 搜索接口](https://github.com/owncloud/ocis/blob/v8.2.3/services/webdav/pkg/service/v0/search.go) · [Drive 查询语义](https://developers.google.com/workspace/drive/api/guides/ref-search-terms)
+  - 对 Drive 候选结果分页并校验父链，按 `ROOT_ID` 和现有文件可见性规则过滤，再返回可访问的 DAV 路径。将搜索工作限制在 Drive 查询和候选项校验，避免对同步索引做文件名全表扫描。 [Drive 目录查询范围](https://developers.google.com/workspace/drive/api/guides/search-files#search_descendant_folders_and_files_recursively)

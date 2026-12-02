@@ -8,7 +8,7 @@
   - 复用现有资源解析和 ETag。支持带 URI 标签和不带标签的条件列表、`Not` 及列表的 AND / OR 求值。在鉴权后、执行业务操作前检查，条件为假时返回 `412 Precondition Failed`。当前没有可匹配的锁令牌或目录同步令牌。 [RFC 4918 §10.4](https://www.rfc-editor.org/rfc/rfc4918.html#section-10.4)
   - 在 TUS 会话创建阶段处理 `If`，区分请求 URI 与 `Upload-Metadata` 指定的上传目标。无标签条件按请求 URI 求值，带标签的条件按指定 URI 求值。
 
-- [ ] **补齐 HTTP 前置条件与条件读取**
+- [x] **补齐 HTTP 前置条件与条件读取**
   - 在适用的 WebDAV 写入方法中支持 `If-Match`、`If-None-Match` 和 `If-Unmodified-Since`。覆盖 `PUT` 的 `If-None-Match: *` 仅创建语义，以及 `DELETE`、`PROPPATCH`、`COPY`、`MOVE` 的版本检查。`COPY` / `MOVE` 的 HTTP 条件作用于源 URI，目标的覆盖策略由 `Overwrite` 控制。条件失败时在写入前返回 `412 Precondition Failed`。 [RFC 9110 §13](https://www.rfc-editor.org/rfc/rfc9110.html#section-13) · [RFC 4918 §10.6](https://www.rfc-editor.org/rfc/rfc4918.html#section-10.6)
   - 在普通文件 `GET` / `HEAD` 上支持 `If-None-Match` 和 `If-Modified-Since` 的 `304 Not Modified` 重验证，以及适用的 `412` 前置条件。在鉴权和常规请求检查后，按 RFC 顺序求值，再处理 `Range` / `If-Range`。复用现有文件 ETag 生成规则。 [RFC 9110 §13.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2)
 

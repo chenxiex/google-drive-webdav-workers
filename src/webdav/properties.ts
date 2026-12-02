@@ -1,9 +1,11 @@
 import { type DriveClient } from '../drive/client';
 import { FOLDER_MIME, fileEtag, hasUsableThumbnail } from '../drive/types';
 import { StatusError, errorStatus, escapeXml, formatDavHref } from '../http';
+import { hasHttpPreconditions } from '../http-preconditions';
 import { PERSONAL_SPACE_NAME, personalSpaceId } from '../ocis/profile';
 import { UPLOAD_FILE_PERM } from '../tus/protocol';
 import { type DavMount } from './mount';
+import { checkWritePreconditions } from './preconditions';
 import { DavProperty, key as propertyKey, parseFind, parsePatch, propertyNameXml, readDeadProperties, writeDeadProperties } from './property-xml';
 
 const DAV_NAMESPACE = 'DAV:';
@@ -304,11 +306,14 @@ export async function handlePropfind(drive: DriveClient, request: Request, mount
 export async function handleProppatch(drive: DriveClient, request: Request, mount: DavMount): Promise<Response> {
     const operations = parsePatch(await readPropertyBody(request));
     const { fpath } = mount;
-    const resolved = await drive.getMetadata(fpath);
+    const resolved = await drive.getMetadata(fpath, { bypassLeafCache: hasHttpPreconditions(request) });
     if (!resolved) return new Response(null, { status: 404 });
     // Read the current property document, not the path cache: this is the
     // input to the single PATCH, not a read-after-write verification loop.
     const metadata = await drive.getPropertyMetadata(resolved.id);
+    const precondition = await checkWritePreconditions(drive, request, metadata);
+    if (precondition) return precondition;
+
     const dead = readDeadProperties(metadata.appProperties);
     const patch: Record<string, unknown> = {};
     const errors = new Map<string, { status: number; protected?: boolean }>();

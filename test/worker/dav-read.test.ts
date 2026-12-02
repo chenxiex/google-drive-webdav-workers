@@ -377,6 +377,105 @@ describe('original file downloads', () => {
 	});
 });
 
+describe('conditional file reads', () => {
+	const path = '/webdav/conditional.txt';
+	const modifiedTime = '2024-01-02T03:04:05.678Z';
+	const lastModified = 'Tue, 02 Jan 2024 03:04:05 GMT';
+	const earlier = 'Tue, 02 Jan 2024 03:04:04 GMT';
+	const later = 'Tue, 02 Jan 2024 03:04:06 GMT';
+	const content = new TextEncoder().encode('conditional content');
+
+	beforeEach(() => {
+		drive.add({ id: 'conditional', name: 'conditional.txt', mimeType: 'text/plain', parents: ['root'],
+			size: content.length, content, modifiedTime });
+	});
+
+	it.each(['GET', 'HEAD'])('evaluates %s validators in RFC order before Range and without downloading on 304/412', async method => {
+		const etag = `"conditional-${drive.findById('conditional')!.headRevisionId}"`;
+		const spy = vi.spyOn(drive, 'handle');
+		const cases: { label: string; headers: Record<string, string>; status: number }[] = [
+			{ label: 'weak If-None-Match', headers: { 'If-None-Match': 'W/' + etag }, status: 304 },
+			{ label: 'If-None-Match list', headers: { 'If-None-Match': `"other", W/${etag}` }, status: 304 },
+			{ label: 'If-None-Match wildcard', headers: { 'If-None-Match': '*' }, status: 304 },
+			{ label: 'unmodified within the HTTP date second', headers: { 'If-Modified-Since': lastModified }, status: 304 },
+			{ label: 'unmodified before later date', headers: { 'If-Modified-Since': later }, status: 304 },
+			{ label: 'failed If-Match precedes matching If-None-Match', headers: { 'If-Match': '"stale"', 'If-None-Match': etag }, status: 412 },
+			{ label: 'failed If-Unmodified-Since precedes If-None-Match', headers: { 'If-Unmodified-Since': earlier, 'If-None-Match': etag }, status: 412 },
+			{ label: 'matching If-Match overrides If-Unmodified-Since', headers: { 'If-Match': etag, 'If-Unmodified-Since': earlier, 'If-None-Match': etag }, status: 304 },
+		];
+		for (const { label, headers, status } of cases) {
+			const response = await request(path, { method, headers: { ...headers, Range: 'bytes=999-1000', 'If-Range': '"stale"' } });
+			expect(response.status, label).toBe(status);
+			if (status === 304) {
+				expect(response.headers.get('ETag'), label).toBe(etag);
+				expect(response.headers.get('Last-Modified'), label).toBe(lastModified);
+			}
+			expect(response.headers.get('Content-Range'), label).toBeNull();
+			if (status === 304 || method === 'HEAD') expect(await response.text(), label).toBe('');
+			else await response.body?.cancel();
+		}
+		expect(spy.mock.calls.filter(([input]) => String(input).includes('alt=media'))).toEqual([]);
+	});
+
+	it.each(['GET', 'HEAD'])('serves %s when date conditions pass or are superseded', async method => {
+		const etag = `"conditional-${drive.findById('conditional')!.headRevisionId}"`;
+		const cases: { label: string; headers: Record<string, string> }[] = [
+			{ label: 'modified since earlier date', headers: { 'If-Modified-Since': earlier } },
+			{ label: 'nonmatching If-None-Match overrides If-Modified-Since', headers: { 'If-None-Match': '"stale"', 'If-Modified-Since': later } },
+			{ label: 'matching If-Match overrides If-Unmodified-Since', headers: { 'If-Match': etag, 'If-Unmodified-Since': earlier } },
+			{ label: 'unmodified within the HTTP date second', headers: { 'If-Unmodified-Since': lastModified } },
+			{ label: 'invalid dates ignored', headers: { 'If-Unmodified-Since': 'invalid', 'If-Modified-Since': 'invalid' } },
+		];
+		for (const { label, headers } of cases) {
+			const response = await request(path, { method, headers });
+			expect(response.status, label).toBe(200);
+			expect(response.headers.get('ETag'), label).toBe(etag);
+			expect(response.headers.get('Last-Modified'), label).toBe(lastModified);
+			expect(await response.text(), label).toBe(method === 'HEAD' ? '' : 'conditional content');
+		}
+	});
+
+	it.each(['If-Match', 'If-None-Match', 'If-Modified-Since', 'If-Unmodified-Since'])('checks live metadata for Range with %s after an external change', async header => {
+		const first = await request(path);
+		const oldEtag = first.headers.get('ETag')!;
+		await first.body?.cancel();
+		const replacement = new TextEncoder().encode('updated content');
+		drive.replaceContent('conditional', replacement, { preserveModifiedTime: true });
+		drive.findById('conditional')!.modifiedTime = '2024-01-02T03:04:06.000Z';
+		const expectedEtag = `"conditional-${drive.findById('conditional')!.headRevisionId}"`;
+		const value = header.endsWith('Match') ? oldEtag : lastModified;
+		const response = await request(path, { headers: { Range: 'bytes=0-6', [header]: value } });
+		const fails = header === 'If-Match' || header === 'If-Unmodified-Since';
+		expect(response.status).toBe(fails ? 412 : 206);
+		if (fails) {
+			await response.body?.cancel();
+		} else {
+			expect(response.headers.get('ETag')).toBe(expectedEtag);
+			expect(await response.text()).toBe('updated');
+		}
+	});
+
+	it('ignores Range for conditional HEAD after passing validators', async () => {
+		const response = await request(path, { method: 'HEAD', headers: { 'If-None-Match': '"stale"', Range: 'bytes=999-1000' } });
+		expect(response.status).toBe(200);
+		expect(response.headers.get('Content-Length')).toBe(String(content.length));
+		expect(response.headers.get('Content-Range')).toBeNull();
+		expect(await response.text()).toBe('');
+	});
+
+	it.each([
+		{ path, authenticated: false, status: 401 },
+		{ path: '/webdav/%zz', authenticated: true, status: 400 },
+		{ path: '/webdav/missing.txt', authenticated: true, status: 404 },
+		{ path: '/webdav/docs/', authenticated: true, status: 405 },
+	])('preserves normal request error $status for $path before conditions', async ({ path, authenticated, status }) => {
+		const init = { headers: { 'If-Match': '"stale"', 'If-None-Match': '*' } };
+		const response = authenticated ? await request(path, init) : await SELF.fetch(ORIGIN + path, init);
+		expect(response.status).toBe(status);
+		await response.body?.cancel();
+	});
+});
+
 describe('PROPFIND', () => {
 	// Documented Drive int64 / absent-limit shapes injected at the boundary.
 	// This does not claim the synthetic account has an unlimited plan.

@@ -1,16 +1,17 @@
 import { type DriveClient } from '../drive/client';
-import { FOLDER_MIME, UPLOAD_RESULT_FIELDS, type UploadedDriveFile, fileEtag } from '../drive/types';
+import { FOLDER_MIME, UPLOAD_RESULT_FIELDS, type UploadedDriveFile } from '../drive/types';
 import { StatusError, splitPath } from '../http';
+import { hasHttpPreconditions } from '../http-preconditions';
 import {
     type ExpectedChecksum,
     applyCompletionHeaders,
-    matchesIfMatch,
     parseNonNegativeInt,
     parseOcChecksum,
     parseUnixMtime,
     verifyDriveChecksums,
 } from '../tus/protocol';
 import { type DavMount } from './mount';
+import { checkWritePreconditions } from './preconditions';
 import { uploadChunks } from './upload-stream';
 
 async function finalizePutSuccess(
@@ -314,8 +315,7 @@ export async function handlePut(drive: DriveClient, request: Request, mount: Dav
     const parentMetadata = await drive.getFolderMetadata(parent);
     if (!parentMetadata) return new Response('Parent collection is missing or not a collection', { status: 409 });
 
-    const ifMatch = request.headers.get('If-Match');
-    const metadata = await drive.getMetadata(fpath, { bypassLeafCache: ifMatch !== null });
+    const metadata = await drive.getMetadata(fpath, { bypassLeafCache: hasHttpPreconditions(request) });
     if (metadata?.mimeType === FOLDER_MIME) {
         return new Response('Cannot overwrite a collection', {
             status: 405,
@@ -323,43 +323,38 @@ export async function handlePut(drive: DriveClient, request: Request, mount: Dav
         });
     }
     const existingFileId = metadata?.id || null;
-    if (!matchesIfMatch(ifMatch, metadata ? fileEtag(metadata) : undefined, Boolean(metadata))) {
-        return new Response('Precondition Failed', { status: 412 });
-    }
+    if (contentLength !== null && contentLength > 0 && !body) return new Response('Incomplete request body', { status: 400 });
+    const precondition = await checkWritePreconditions(drive, request, metadata);
+    if (precondition) return precondition;
 
-    if (contentLength === null) {
-        if (!body) {
-            if (expectedChecksum && !verifyDriveChecksums([expectedChecksum], null, true)) {
-                return new Response('Checksum mismatch', { status: 400 });
-            }
-            return putEmpty(drive, fpath, name, parentMetadata.id, existingFileId, mimeType, modifiedTime);
-        }
-        return putResumable(drive, body, fpath, name, parentMetadata.id, existingFileId, mimeType, undefined, modifiedTime, expectedChecksum);
-    }
-    if (contentLength === 0) {
-        if (body) {
-            const reader = body.getReader();
-            let done = false;
-            try {
-                while (true) {
-                    const next = await reader.read();
-                    if (next.done) { done = true; break; }
-                    if (next.value.length) return new Response('Request body exceeds Content-Length', { status: 400 });
-                }
-            } catch {
-                return new Response('Upload failed', { status: 502 });
-            } finally {
-                if (!done) { try { await reader.cancel(); } catch {} }
-                reader.releaseLock();
-            }
-        }
+    if (!body) {
         if (expectedChecksum && !verifyDriveChecksums([expectedChecksum], null, true)) {
             return new Response('Checksum mismatch', { status: 400 });
         }
         return putEmpty(drive, fpath, name, parentMetadata.id, existingFileId, mimeType, modifiedTime);
     }
-    if (!body) {
-        return new Response('Incomplete request body', { status: 400 });
+    if (contentLength === null) {
+        return putResumable(drive, body, fpath, name, parentMetadata.id, existingFileId, mimeType, undefined, modifiedTime, expectedChecksum);
+    }
+    if (contentLength === 0) {
+        const reader = body.getReader();
+        let done = false;
+        try {
+            while (true) {
+                const next = await reader.read();
+                if (next.done) { done = true; break; }
+                if (next.value.length) return new Response('Request body exceeds Content-Length', { status: 400 });
+            }
+        } catch {
+            return new Response('Upload failed', { status: 502 });
+        } finally {
+            if (!done) { try { await reader.cancel(); } catch {} }
+            reader.releaseLock();
+        }
+        if (expectedChecksum && !verifyDriveChecksums([expectedChecksum], null, true)) {
+            return new Response('Checksum mismatch', { status: 400 });
+        }
+        return putEmpty(drive, fpath, name, parentMetadata.id, existingFileId, mimeType, modifiedTime);
     }
     if (contentLength <= 5 * 1024 * 1024) {
         return putSmallKnownLength(drive, body, fpath, name, parentMetadata.id, existingFileId, mimeType, contentLength, modifiedTime, expectedChecksum);

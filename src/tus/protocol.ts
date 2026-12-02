@@ -191,39 +191,6 @@ export function verifyDriveChecksums(
     return true;
 }
 
-/**
- * Evaluates RFC 9110 strong `If-Match` preconditions. Weak tags (`W/"..."`)
- * and unquoted or malformed entity-tags never satisfy a strong precondition.
- */
-export function matchesIfMatch(header: string | null, currentEtag: string | undefined, exists: boolean): boolean {
-    if (header === null) return true;
-    const trimmed = header.trim();
-    if (trimmed === '*') return exists;
-    if (!trimmed || !exists || !currentEtag) return false;
-
-    const tagPattern = /(W\/)?"([\x21\x23-\x7e\x80-\xff]*)"/gy;
-    let index = 0;
-    let matched = false;
-    while (index < trimmed.length) {
-        tagPattern.lastIndex = index;
-        const match = tagPattern.exec(trimmed);
-        if (!match) return false;
-        const isWeak = Boolean(match[1]);
-        const fullTag = match[0];
-        if (!isWeak && fullTag === currentEtag) {
-            matched = true;
-        }
-        index = tagPattern.lastIndex;
-        while (index < trimmed.length && (trimmed[index] === ' ' || trimmed[index] === '\t')) index++;
-        if (index === trimmed.length) break;
-        if (trimmed[index] !== ',') return false;
-        index++;
-        while (index < trimmed.length && (trimmed[index] === ' ' || trimmed[index] === '\t')) index++;
-        if (index === trimmed.length) return false;
-    }
-    return matched;
-}
-
 export function validateTusFilename(raw: string): string {
     if (!raw || /[\x00-\x1f\x7f\\]/.test(raw) || raw.includes('//') || raw.endsWith('/')) {
         throw new StatusError('Invalid filename', 400);

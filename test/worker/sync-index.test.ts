@@ -260,6 +260,21 @@ const LOCAL_MUTATION_CASES: LocalMutationCase[] = [
 ];
 
 describe('SyncIndex local mutations and selective bubbling', () => {
+    it('uses the collection DAV:getetag for conditional MOVE after a descendant changes', async () => {
+        const path = '/webdav/a/';
+        const stale = await getFolderEtag(path);
+        expect((await callWorker('/webdav/a/sub/new.txt', { method: 'PUT', body: 'new' })).status).toBe(201);
+        const headers = { Destination: ORIGIN + '/webdav/renamed/' };
+
+        const rejected = await callWorker(path, { method: 'MOVE', headers: { ...headers, 'If-Match': stale } });
+        expect(rejected.status).toBe(412);
+        expect(drive.findById('folder-a')?.name).toBe('a');
+        const current = await getFolderEtag(path);
+        const moved = await callWorker(path, { method: 'MOVE', headers: { ...headers, 'If-Match': current } });
+        expect(moved.status).toBe(201);
+        expect(drive.findById('folder-a')?.name).toBe('renamed');
+    });
+
     it.each(LOCAL_MUTATION_CASES)('bubbles affected ancestors for $label without touching siblings', async ({ changed, unchanged, mutate }) => {
         const before = await snapshotFolderEtags();
         await mutate();

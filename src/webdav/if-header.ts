@@ -4,6 +4,7 @@ import { FOLDER_MIME, fileEtag } from '../drive/types';
 import { StatusError } from '../http';
 import { type AuthPrincipal } from '../ocis/profile';
 import { type DavMount, resolveDavMount } from './mount';
+import { davResourceEtag } from './preconditions';
 
 export type IfCondition =
     | { kind: 'state-token'; not: boolean; token: string }
@@ -243,21 +244,12 @@ export async function resolveResourceEtag(drive: DriveClient, fpath: string): Pr
     const metadata = await drive.getMetadata(normalized, { bypassLeafCache: true });
     if (!metadata) return undefined;
 
-    if (metadata.mimeType === FOLDER_MIME) {
-        if (drive.sync) {
-            await drive.sync.getGeneration(metadata.id);
-            const folderEtags = await drive.sync.getFolderEtags([metadata.id]);
-            const syncEtag = folderEtags.get(metadata.id);
-            if (syncEtag) return syncEtag;
-        }
-        if (normalized === '/') {
-            const rootMeta = await drive.getPropertyMetadata(metadata.id);
-            return fileEtag(rootMeta);
-        }
-        return fileEtag(metadata);
+    const etag = await davResourceEtag(drive, metadata);
+    if (!etag && normalized === '/' && metadata.mimeType === FOLDER_MIME) {
+        const rootMeta = await drive.getPropertyMetadata(metadata.id);
+        return fileEtag(rootMeta);
     }
-
-    return fileEtag(metadata);
+    return etag;
 }
 
 /**

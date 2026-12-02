@@ -133,6 +133,15 @@ Unified single-handler routing (`9.3`):
 - Remove the legacy non-TUS `PATCH`-to-`COPY` alias globally (`9.1A`): reject any non-TUS `PATCH` with `405 Method Not Allowed` across all routes.
 - Compute quota integers with `BigInt` (`15A`: omit absent limits as unlimited; omit Graph `quota` when Drive has no finite limit or client expectations are unmet).
 
+### Root membership for planned endpoints
+
+Path-based WebDAV resolves each segment from `ROOT_ID` through direct-child queries. A listing of a resolved directory can reuse that directory's membership for all children returned by the same query. Drive's `parents` filter matches direct children. [Drive directory queries](https://developers.google.com/workspace/drive/api/guides/search-files#search_descendant_folders_and_files_recursively)
+
+- **Search and trash listings** request `parents` along with the other candidate metadata in each `files.list` page. Group candidates by immediate parent ID and walk their folder chains to the resolved Drive ID for `ROOT_ID`. Share folder metadata and resolved membership results by folder ID across groups and pages within the request. Each distinct ancestor needs at most one metadata lookup, excluding retries. Use the verified folder names to build search result DAV paths and apply the existing file visibility rules before returning results.
+- Fetch uncached ancestors in bounded batches when useful. Drive Batch reduces HTTP round trips and counts each inner call separately toward Drive usage limits. Omit candidates whose chains are outside the root or whose membership cannot be established from the available metadata. Propagate transient Drive failures according to the upstream error mapping. [Drive Batch](https://developers.google.com/workspace/drive/api/guides/performance#batch_requests)
+- **Operations addressed by file ID** fetch current metadata for the target and its ancestor folders before returning revision metadata or content, restoring a revision, restoring a trashed item, or permanently deleting it. Trash operations may encounter trashed ancestors, so check the chain through those folders up to `ROOT_ID`. For trash restore, confirm the destination separately through path-based resolution.
+- `SyncIndex` can supply candidate hints. Its on-demand polling can lag external moves, and it removes trashed items, so membership decisions for these endpoints use Drive metadata obtained in the current request.
+
 ## 7. TUS upload and recovery
 
 - **Creation & paths**: Desktop requires `creation-with-upload` (`POST` with initial body) and `Upload-Length: 0` immediate completion. Desktop `filename` metadata may be a relative subpath, while Android sends a basename under `<spaceWebDavUrl>/<parentDir>` (no trailing slash) for files `>= 10,240,000` B; resolve once relative to the upload collection and reject traversal, NUL, ambiguous encoding, or absolute URLs.

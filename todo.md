@@ -12,7 +12,7 @@
   - 在适用的 WebDAV 写入方法中支持 `If-Match`、`If-None-Match` 和 `If-Unmodified-Since`。覆盖 `PUT` 的 `If-None-Match: *` 仅创建语义，以及 `DELETE`、`PROPPATCH`、`COPY`、`MOVE` 的版本检查。`COPY` / `MOVE` 的 HTTP 条件作用于源 URI，目标的覆盖策略由 `Overwrite` 控制。条件失败时在写入前返回 `412 Precondition Failed`。 [RFC 9110 §13](https://www.rfc-editor.org/rfc/rfc9110.html#section-13) · [RFC 4918 §10.6](https://www.rfc-editor.org/rfc/rfc4918.html#section-10.6)
   - 在普通文件 `GET` / `HEAD` 上支持 `If-None-Match` 和 `If-Modified-Since` 的 `304 Not Modified` 重验证，以及适用的 `412` 前置条件。在鉴权和常规请求检查后，按 RFC 顺序求值，再处理 `Range` / `If-Range`。复用现有文件 ETag 生成规则。 [RFC 9110 §13.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2)
 
-- [ ] **支持 UTF-16 属性请求并校验 `MKCOL` 请求体**
+- [x] **支持 UTF-16 属性请求并校验 `MKCOL` 请求体**
   - `PROPFIND` / `PROPPATCH` 按 BOM 和 `Content-Type` 的 `charset` 识别 UTF-8、UTF-16LE 和 UTF-16BE。 [RFC 4918 §19](https://www.rfc-editor.org/rfc/rfc4918.html#section-19) · [RFC 7303 §3](https://www.rfc-editor.org/rfc/rfc7303.html#section-3)
   - 空请求体的 `MKCOL` 继续执行普通建目录流程。遇到不支持的非空请求体时返回 `415 Unsupported Media Type`，且不创建目录。 [RFC 4918 §9.3](https://www.rfc-editor.org/rfc/rfc4918.html#section-9.3)
 

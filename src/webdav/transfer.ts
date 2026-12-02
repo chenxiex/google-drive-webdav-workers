@@ -2,8 +2,10 @@ import { type BatchBudget, type DriveBatchRequest, type DriveBatchResponse, MAX_
 import { type DriveClient } from '../drive/client';
 import { FOLDER_MIME, isVisibleDriveItem } from '../drive/types';
 import { StatusError, TransferError, encodeQueryString, errorStatus, escapeQuery, splitPath } from '../http';
+import { hasHttpPreconditions } from '../http-preconditions';
 import { type AuthPrincipal } from '../ocis/profile';
 import { type DavMount, resolveDestinationMount } from './mount';
+import { checkWritePreconditions } from './preconditions';
 
 export const FOLDER_COPY_LIMITS = {
     maxBatchSize: MAX_BATCH_SIZE,
@@ -174,17 +176,21 @@ async function handleTransfer(
         }
     }
 
-    const source = await drive.getMetadata(fpath);
+    const conditional = hasHttpPreconditions(request);
+    const source = await drive.getMetadata(fpath, { bypassLeafCache: conditional });
     if (!source) return new Response(null, { status: 404 });
-    if (destPath === fpath) return new Response(null, { status: copy ? 403 : 204 });
     // Reject overlapping trees before touching either resource. This is a
     // path guard, not a claim of isolation from concurrent Drive changes.
     if (fpath.startsWith(destPath + '/') || destPath.startsWith(fpath + '/')) {
         return new Response('Source and destination paths overlap', { status: 403 });
     }
-    const target = await drive.getMetadata(destPath);
-    if (target?.id === source.id) return new Response(null, { status: copy ? 403 : 204 });
-    if (target && (request.headers.get('Overwrite') || 'T').toUpperCase() === 'F') {
+    const overwrite = (request.headers.get('Overwrite') || 'T').toUpperCase() !== 'F';
+    const target = destPath === fpath ? source : await drive.getMetadata(destPath, { bypassLeafCache: conditional || !overwrite });
+    if (target?.id === source.id) {
+        if (copy) return new Response(null, { status: 403 });
+        return (await checkWritePreconditions(drive, request, source)) ?? new Response(null, { status: 204 });
+    }
+    if (target && !overwrite) {
         return new Response(null, { status: 412 });
     }
     const { parent } = splitPath(fpath);
@@ -201,6 +207,9 @@ async function handleTransfer(
     if (parentMetadata.id === source.id || parentMetadata.id === target?.id) {
         return new Response('Source and destination overlap', { status: 403 });
     }
+
+    const precondition = await checkWritePreconditions(drive, request, source);
+    if (precondition) return precondition;
 
     const parentId = parentMetadata.id;
     const headers = await drive.jsonHeaders();

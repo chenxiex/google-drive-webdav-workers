@@ -1,6 +1,7 @@
 import { type DriveClient } from '../drive/client';
 import { FOLDER_MIME, type UploadedDriveFile, fileEtag } from '../drive/types';
 import { StatusError, pathJoin, splitPath } from '../http';
+import { matchesIfMatch } from '../http-preconditions';
 import { type AuthPrincipal } from '../ocis/profile';
 import { evaluateIfHeader } from '../webdav/if-header';
 import { type DavMount } from '../webdav/mount';
@@ -14,7 +15,6 @@ import {
     TUS_VERSION,
     applyCompletionHeaders,
     isOffsetStreamContentType,
-    matchesIfMatch,
     mergeExpectedChecksums,
     parseDriveUploadResponse,
     parseNonNegativeInt,

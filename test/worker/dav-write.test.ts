@@ -602,3 +602,105 @@ describe('oCIS PUT headers (X-OC-Mtime, OC-Checksum, If-Match, completion metada
 		expect(drive.findById('file-a')?.content).toEqual(new TextEncoder().encode('accepted'));
 	});
 });
+
+describe('HTTP write preconditions', () => {
+	const patchBody = '<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:test"><D:set><D:prop><X:label>changed</X:label></D:prop></D:set></D:propertyupdate>';
+
+	it.each([
+		['empty', (): BodyInit => '', {}],
+		['small', (): BodyInit => 'created', { 'Content-Type': 'text/plain' }],
+		['stream', (): BodyInit => filledStream(3), {}],
+	] as const)('PUT If-None-Match: * creates once for a %s body', async (kind, body, headers) => {
+		const path = '/webdav/create-only-' + kind;
+		const init = { method: 'PUT', headers: { ...headers, 'If-None-Match': '*' } };
+		expect((await request(path, { ...init, body: body() })).status).toBe(201);
+		const created = drive.children('root').find(file => file.name === path.split('/').at(-1))!;
+		const before = { content: created.content?.slice(), revision: created.headRevisionId };
+		const handle = vi.spyOn(drive, 'handle');
+		expect((await request(path, { ...init, body: body() })).status).toBe(412);
+		expect(handle.mock.calls.every(([input, options]) => new Request(input, options).method === 'GET')).toBe(true);
+		expect(created.content).toEqual(before.content);
+		expect(created.headRevisionId).toBe(before.revision);
+	});
+
+	it.each([
+		{ label: 'earlier date', headers: { 'If-Unmodified-Since': 'Sat, 03 Feb 2024 04:05:05 GMT' }, status: 412 },
+		{ label: 'same HTTP second', headers: { 'If-Unmodified-Since': 'Sat, 03 Feb 2024 04:05:06 GMT' }, status: 204 },
+		{ label: 'later date', headers: { 'If-Unmodified-Since': 'Sat, 03 Feb 2024 04:05:07 GMT' }, status: 204 },
+		{ label: 'invalid date', headers: { 'If-Unmodified-Since': 'invalid' }, status: 204 },
+		{ label: 'matching If-Match overrides an earlier date', headers: { 'If-Match': '*', 'If-Unmodified-Since': 'Sat, 03 Feb 2024 04:05:05 GMT' }, status: 204 },
+		{ label: 'failing If-Match precedes a later date', headers: { 'If-Match': '"stale"', 'If-Unmodified-Since': 'Sat, 03 Feb 2024 04:05:07 GMT' }, status: 412 },
+		{ label: 'If-Modified-Since is ignored on writes', headers: { 'If-Modified-Since': 'Sat, 03 Feb 2024 04:05:07 GMT' }, status: 204 },
+	] as Array<{ label: string; headers: Record<string, string>; status: number }>)('PUT evaluates $label', async ({ headers, status }) => {
+		drive.findById('file-a')!.modifiedTime = '2024-02-03T04:05:06.987Z';
+		const response = await request('/webdav/a.txt', { method: 'PUT', headers, body: 'accepted' });
+		expect(response.status).toBe(status);
+		expect(drive.findById('file-a')?.size).toBe(status === 204 ? 8 : 123);
+	});
+
+	it.each(['DELETE', 'PROPPATCH', 'COPY', 'MOVE'])('%s checks live source validators before any mutation', async method => {
+		const cached = await request('/webdav/a.txt', { method: 'HEAD' });
+		const cachedEtag = cached.headers.get('ETag')!;
+		drive.replaceContent('file-a', new TextEncoder().encode('external update'));
+		const current = drive.findById('file-a')!;
+		const liveEtag = `"${current.id}-${current.headRevisionId}"`;
+		const mutations = recordMutations(drive);
+		const init = {
+			method,
+			body: method === 'PROPPATCH' ? patchBody : undefined,
+			headers: { Destination: ORIGIN + '/webdav/dest.txt' },
+		};
+		for (const headers of [{ 'If-Match': cachedEtag }, { 'If-None-Match': `W/${liveEtag}` }] as Array<Record<string, string>>) {
+			expect((await request('/webdav/a.txt', { ...init, headers: { ...init.headers, ...headers } })).status).toBe(412);
+			expect(mutations).toEqual([]);
+			expect(drive.findById('file-a')).toMatchObject({ name: 'a.txt', content: new TextEncoder().encode('external update') });
+			expect(drive.findById('file-dest')).toMatchObject({ name: 'dest.txt', size: 456 });
+		}
+		expect((await request('/webdav/a.txt', { ...init, headers: { ...init.headers, 'If-Match': liveEtag } })).status)
+			.toBe(method === 'PROPPATCH' ? 207 : 204);
+	});
+
+	it.each(['COPY', 'MOVE'])('%s applies HTTP conditions to the source while Overwrite governs the destination', async method => {
+		const sourceEtag = (await request('/webdav/a.txt', { method: 'HEAD' })).headers.get('ETag')!;
+		const destEtag = (await request('/webdav/dest.txt', { method: 'HEAD' })).headers.get('ETag')!;
+		const mutations = recordMutations(drive);
+		const headers = { Destination: ORIGIN + '/webdav/dest.txt' };
+		expect((await request('/webdav/a.txt', { method, headers: { ...headers, 'If-Match': destEtag } })).status).toBe(412);
+		expect((await request('/webdav/a.txt', { method, headers: { ...headers, 'If-Match': sourceEtag, Overwrite: 'F' } })).status).toBe(412);
+		expect(mutations).toEqual([]);
+		expect((await request('/webdav/a.txt', { method, headers: { ...headers, 'If-None-Match': destEtag, Overwrite: 'T' } })).status).toBe(204);
+		expect(drive.findById('file-dest')?.trashed).toBe(true);
+		expect(drive.children('root').find(file => file.name === 'dest.txt' && !file.trashed)?.size).toBe(123);
+	});
+
+	it('evaluates the source precondition before a no-op MOVE', async () => {
+		const path = '/webdav/a.txt';
+		const mutations = recordMutations(drive);
+		const response = await request(path, { method: 'MOVE', headers: { Destination: ORIGIN + path, 'If-None-Match': '*' } });
+		expect(response.status).toBe(412);
+		expect(mutations).toEqual([]);
+	});
+
+	it('MKCOL checks a missing target before creating the collection', async () => {
+		const mutations = recordMutations(drive);
+		expect((await request('/webdav/conditional-folder', { method: 'MKCOL', headers: { 'If-Match': '*' } })).status).toBe(412);
+		expect(mutations).toEqual([]);
+		expect((await request('/webdav/conditional-folder', { method: 'MKCOL', headers: { 'If-None-Match': '*' } })).status).toBe(201);
+	});
+
+	it.each([
+		{ method: 'PUT', path: '/webdav/missing/file', body: 'x', headers: {}, status: 409 },
+		{ method: 'PUT', path: '/webdav/docs', body: 'x', headers: {}, status: 405 },
+		{ method: 'MKCOL', path: '/webdav/docs', headers: {}, status: 405 },
+		{ method: 'DELETE', path: '/webdav/missing', headers: {}, status: 404 },
+		{ method: 'DELETE', path: '/webdav/', headers: {}, status: 403 },
+		{ method: 'COPY', path: '/webdav/a.txt', headers: { Destination: ORIGIN + '/webdav/missing/file' }, status: 409 },
+		{ method: 'COPY', path: '/webdav/a.txt', headers: { Destination: ORIGIN + '/webdav/new.txt', Depth: '1' }, status: 400 },
+		{ method: 'PROPPATCH', path: '/webdav/a.txt', body: '<broken', headers: {}, status: 400 },
+	] as Array<{ method: string; path: string; body?: string; headers: Record<string, string>; status: number }>)('$method preserves normal $status errors at $path ahead of HTTP preconditions', async ({ method, path, body, headers, status }) => {
+		const mutations = recordMutations(drive);
+		const response = await request(path, { method, body, headers: { ...headers, 'If-Match': '"stale"' } });
+		expect(response.status).toBe(status);
+		expect(mutations).toEqual([]);
+	});
+});

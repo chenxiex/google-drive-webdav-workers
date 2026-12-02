@@ -4,7 +4,6 @@ import { UPLOAD_RESULT_FIELDS } from '../../src/drive/types';
 import { StatusError } from '../../src/http';
 import {
     EMPTY_CHECKSUMS,
-    matchesIfMatch,
     mergeExpectedChecksums,
     parseOcChecksum,
     parseTusChecksumMetadata,
@@ -99,24 +98,6 @@ describe('checksum parsers and verifiers', () => {
         expect(verifyDriveChecksums([{ algorithm: 'sha1', hex: EMPTY_CHECKSUMS.sha1 }], null, true)).toBe(true);
         expect(verifyDriveChecksums([{ algorithm: 'sha256', hex: EMPTY_CHECKSUMS.sha256 }], null, true)).toBe(true);
         expect(verifyDriveChecksums([{ algorithm: 'sha1', hex: '0'.repeat(40) }], null, true)).toBe(false);
-    });
-});
-
-describe('matchesIfMatch', () => {
-    it.each<[string | null, string | undefined, boolean, boolean]>([
-        [null, undefined, false, true],
-        ['*', '"f-r1"', true, true],
-        ['*', undefined, false, false],
-        ['"f-r1"', '"f-r1"', true, true],
-        ['"other", "f-r1"', '"f-r1"', true, true],
-        ['W/"f-r1", "f-r1"', '"f-r1"', true, true],
-        ['W/"f-r1"', '"f-r1"', true, false],
-        ['"stale"', '"f-r1"', true, false],
-        ['"f-r1"', undefined, false, false],
-        ['unquoted', '"f-r1"', true, false],
-        ['', '"f-r1"', true, false],
-    ])('evaluates %j against etag=%j (exists=%s) -> %s', (header, etag, exists, expected) => {
-        expect(matchesIfMatch(header, etag, exists)).toBe(expected);
     });
 });
 

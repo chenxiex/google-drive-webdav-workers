@@ -20,6 +20,7 @@ import { type AuthPrincipal, handleOcisDavOptions, handleStatusPhp } from './oci
 import { SyncIndexClient } from './sync/client';
 import { handleTusCreate, handleTusUpload } from './tus/handler';
 import { handleDelete, handleGet, handleHead, handleLock, handleMkcol, handleOptions } from './webdav/handler';
+import { evaluateIfHeader } from './webdav/if-header';
 import { classifyDavPrefix, resolveDavMount } from './webdav/mount';
 import { handlePropfind, handleProppatch } from './webdav/properties';
 import { handleCopy, handleMove } from './webdav/transfer';
@@ -229,6 +230,20 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
         const owner = auth.owner;
         const drive = createDriveClient(config, env);
 
+        const evaluatesDavIf = method === 'PROPFIND'
+            || method === 'PROPPATCH'
+            || method === 'MKCOL'
+            || method === 'GET'
+            || (method === 'HEAD' && !mount.isTusPath)
+            || method === 'PUT'
+            || method === 'MOVE'
+            || method === 'COPY'
+            || method === 'DELETE';
+
+        if (evaluatesDavIf && !(await evaluateIfHeader(drive, request, mount, auth))) {
+            return new Response(method === 'HEAD' ? null : 'Precondition Failed', { status: 412 });
+        }
+
         switch (method) {
             case 'OPTIONS':
                 return handleOptions(mount.isTusPath);
@@ -247,7 +262,7 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             case 'PUT':
                 return await handlePut(drive, request, mount);
             case 'POST':
-                return await handleTusCreate(drive, env, owner, request, mount);
+                return await handleTusCreate(drive, env, auth, request, mount);
             case 'PATCH':
                 if (mount.isTusPath) return await handleTusUpload(drive, env, owner, request, mount);
                 break;

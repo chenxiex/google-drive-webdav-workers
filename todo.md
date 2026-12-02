@@ -4,7 +4,7 @@
 
 ## 现有 WebDAV 待决项与已知缺口
 
-- [ ] **实现 WebDAV `If` 请求头的条件求值**
+- [x] **实现 WebDAV `If` 请求头的条件求值**
   - 复用现有资源解析和 ETag。支持带 URI 标签和不带标签的条件列表、`Not` 及列表的 AND / OR 求值。在鉴权后、执行业务操作前检查，条件为假时返回 `412 Precondition Failed`。当前没有可匹配的锁令牌或目录同步令牌。 [RFC 4918 §10.4](https://www.rfc-editor.org/rfc/rfc4918.html#section-10.4)
   - 在 TUS 会话创建阶段处理 `If`，区分请求 URI 与 `Upload-Metadata` 指定的上传目标。无标签条件按请求 URI 求值，带标签的条件按指定 URI 求值。
 

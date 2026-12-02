@@ -1,6 +1,8 @@
 import { type DriveClient } from '../drive/client';
 import { FOLDER_MIME, type UploadedDriveFile, fileEtag } from '../drive/types';
 import { StatusError, pathJoin, splitPath } from '../http';
+import { type AuthPrincipal } from '../ocis/profile';
+import { evaluateIfHeader } from '../webdav/if-header';
 import { type DavMount } from '../webdav/mount';
 import { putEmpty } from '../webdav/upload';
 import {
@@ -100,12 +102,21 @@ async function cleanupFailedChecksum(
 export async function handleTusCreate(
     drive: DriveClient,
     env: Env,
-    owner: string,
+    principal: AuthPrincipal,
     request: Request,
     mount: DavMount,
 ): Promise<Response> {
     const version = tusVersion(request);
     if (version) return version;
+    try {
+        if (!(await evaluateIfHeader(drive, request, mount, principal))) {
+            return tusError('Precondition Failed', 412);
+        }
+    } catch (error) {
+        if (error instanceof StatusError) return tusError(error.message, error.status);
+        throw error;
+    }
+    const owner = principal.owner;
     if (request.headers.has('Upload-Defer-Length')) {
         return tusError('Deferred length is not supported', 400);
     }

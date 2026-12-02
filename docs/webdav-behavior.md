@@ -35,6 +35,13 @@
 - Authenticated `LOCK` (including refresh) and `UNLOCK` requests return **501 Not Implemented** without issuing a lock token, creating a resource, or calling Google Drive.
 - Clients must operate without locks; there is no lock-based protection against concurrent overwrites.
 
+## Conditional requests (`If` header)
+
+- Authenticated requests to `PROPFIND`, `PROPPATCH`, `MKCOL`, `GET` (including `?preview=1`), non-TUS `HEAD`, `PUT`, `MOVE`, `COPY`, `DELETE`, and TUS session creation `POST` evaluate the RFC 4918 §10.4 `If` request header before executing the operation (`OPTIONS`, `LOCK`, `UNLOCK`, unsupported methods, and TUS `HEAD`/`PATCH` on `tus_uploads/<sessionId>` ignore `If`).
+- Supports `No-tag-list` (evaluated against the request URI) and `Tagged-list` (`path-absolute` and `absolute-URI` Resource-Tags resolved against active WebDAV mounts), `Not` negation, logical AND within each parenthesized `List`, and logical OR across `List`s and tagged clauses. Syntax errors or malformed encoded tag segments return `400 Bad Request`; unsatisfied conditions return `412 Precondition Failed` (with an empty body on `HEAD`, and `Tus-Resumable` headers on TUS `POST`) without mutating Google Drive.
+- Entity-tags are evaluated using strong comparison against live resource ETags (bypassing the short file leaf cache for files and reading current `SyncIndex` generations for collections); weak tags (`W/"..."`), state tokens (no lock or directory sync tokens exist), unmapped/cross-origin/out-of-mount URIs, and missing or hidden Google Workspace resources evaluate as unmatched unless negated with `Not`.
+- On TUS `POST` creation, untagged lists evaluate against the request URI (typically the collection URL), whereas tagged lists evaluate against the explicit Resource-Tag URI (such as the target file path specified in `Upload-Metadata`).
+
 ## Properties (PROPFIND / PROPPATCH)
 
 - `OPTIONS` includes `PROPPATCH`. `PROPFIND` supports `Depth: 0` and `Depth: 1` (default), rejecting `Depth: infinity` with `403` (`<D:propfind-finite-depth/>`) and other invalid `Depth` headers with `400`. It supports an empty body / `allprop`, `propname`, selected `prop`, and `allprop` with `include`, returning `Content-Type: application/xml; charset=utf-8`. Unknown requested properties receive a separate `404` propstat unless `Prefer: return=minimal` is sent, in which case `404` propstats are omitted (emitting an empty `200 OK` propstat when all requested properties are missing) with `Preference-Applied: return=minimal`. Dead properties are included in listings and can be read back after setting them.

@@ -1,15 +1,20 @@
 import { type RuntimeConfig } from '../config';
 import { StatusError, TransferError, encodeQueryString, escapeQuery, trimString } from '../http';
 import { type SyncIndexClient } from '../sync/client';
-import { type SyncFile, type SyncMutation } from '../sync/types';
+import { type IndexedPathItem, type SyncFile, type SyncMutation } from '../sync/types';
 import { type MemoryCache, isolateCache, scopedCacheKey } from './cache';
 import { getAccessToken } from './oauth';
-import { FOLDER_MIME, PROPERTY_FIELDS, SYNC_FILE_FIELDS, type StorageQuota, UPLOAD_RESULT_FIELDS, isGoogleThumbnailHost, isVisibleDriveItem, parseThumbnailUrl } from './types';
+import { FOLDER_MIME, PROPERTY_FIELDS, SYNC_FILE_FIELDS, type StorageQuota, UPLOAD_RESULT_FIELDS, fileEtag, isGoogleThumbnailHost, isVisibleDriveItem, parseThumbnailUrl } from './types';
 
 const FOLDER_META_TTL = 300000;
 const FILE_META_TTL = 30000;
 const MAX_THUMBNAIL_REDIRECTS = 2;
 const THUMBNAIL_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+function normalizeMetadataPath(path: string): string {
+    path = path.startsWith('/') ? path : '/' + path;
+    return path.endsWith('/') ? path : path + '/';
+}
 
 function parseNonNegativeBigInt(value: unknown): bigint | undefined {
     if (typeof value === 'string') {
@@ -204,11 +209,13 @@ export class DriveClient {
     }
 
     async getMetadata(path: string, options?: { bypassLeafCache?: boolean }): Promise<any> {
-        path = path.startsWith('/') ? path : '/' + path;
-        path = path.endsWith('/') ? path : path + '/';
-        if (this.sync) return this.getIndexedMetadata(path, options?.bypassLeafCache ?? false);
-        if (path === '/') return this.rootMetadata();
+        path = normalizeMetadataPath(path);
         const bypassLeafCache = options?.bypassLeafCache ?? false;
+        if (this.sync) {
+            const { item } = await this.resolveIndexedPath(path);
+            return item ? this.getIndexedMetadata(path, item, bypassLeafCache) : null;
+        }
+        if (path === '/') return this.rootMetadata();
         if (!bypassLeafCache) {
             const cached = await this.cache.get(path);
             if (cached) return cached;
@@ -253,7 +260,23 @@ export class DriveClient {
         return metadata;
     }
 
-    private async getIndexedMetadata(path: string, bypassLeafCache: boolean): Promise<any> {
+    /** Reads a collection validator from the path snapshot or a file validator from Drive. */
+    async getResourceEtag(path: string): Promise<string | undefined> {
+        path = normalizeMetadataPath(path);
+        if (this.sync) {
+            const { item, folderEtag } = await this.resolveIndexedPath(path);
+            if (!item) return undefined;
+            if (item.mimeType === FOLDER_MIME) return folderEtag;
+            const metadata = await this.getIndexedMetadata(path, item, true);
+            return metadata ? fileEtag(metadata) : undefined;
+        }
+
+        const metadata = await this.getMetadata(path, { bypassLeafCache: true });
+        if (!metadata) return undefined;
+        return fileEtag(path === '/' ? await this.getPropertyMetadata(metadata.id) : metadata);
+    }
+
+    private async resolveIndexedPath(path: string) {
         const sync = this.sync!;
         const fragments = trimString(path, '/').split('/').filter(Boolean);
         const selections: Record<string, string> = {};
@@ -272,14 +295,17 @@ export class DriveClient {
                 chosen = result.files?.find((file: SyncFile) => ids.includes(file.id) && isVisibleDriveItem(file))?.id;
                 pageToken = result.nextPageToken;
             } while (!chosen && pageToken);
-            if (!chosen) return null;
+            if (!chosen) return { item: null };
             selections[String(segmentIndex)] = chosen;
             resolved = await sync.resolve(fragments, selections);
         }
-        const item = resolved.item;
-        if (!item) return null;
-        if (fragments.length === 0) return { ...this.rootMetadata(), id: item.id };
+        return resolved;
+    }
 
+    private async getIndexedMetadata(path: string, item: IndexedPathItem, bypassLeafCache: boolean): Promise<any> {
+        if (!trimString(path, '/')) return { ...this.rootMetadata(), id: item.id };
+
+        const sync = this.sync!;
         const scope = await sync.getGeneration(item.parentId ?? item.id);
         const cacheKey = scopedCacheKey(path, scope);
         let metadata = scope && !bypassLeafCache ? await this.cache.get(cacheKey) : null;

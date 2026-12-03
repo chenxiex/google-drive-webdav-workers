@@ -87,8 +87,17 @@ export class SyncIndexClient {
         return snapshot;
     }
 
-    async resolve(segments: string[], selections: Record<string, string> = {}): Promise<PathResolution> {
-        return await this.ready<Snapshot & PathResolution>('/resolve', { segments, selections }) ?? { item: null };
+    async resolve(segments: string[], selections: Record<string, string> = {}): Promise<PathResolution & { folderEtag?: string }> {
+        const snapshot = await this.ready<Snapshot & PathResolution>('/resolve', { segments, selections });
+        if (!snapshot) return { item: null };
+        const { item, ambiguity } = snapshot;
+        // Use the generation that resolved this path, even if the request pinned an earlier one.
+        const gen = item ? snapshot.generations?.[item.id] : undefined;
+        return {
+            item,
+            ambiguity,
+            folderEtag: item && typeof gen === 'number' ? folderEtag(item.id, snapshot.epoch, gen) : undefined,
+        };
     }
 
     async getCopySubtree(id: string): Promise<IndexedCopyItem[] | null> {

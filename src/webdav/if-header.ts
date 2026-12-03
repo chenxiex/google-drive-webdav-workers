@@ -1,10 +1,8 @@
 import { type RuntimeConfig } from '../config';
 import { type DriveClient } from '../drive/client';
-import { FOLDER_MIME, fileEtag } from '../drive/types';
 import { StatusError } from '../http';
 import { type AuthPrincipal } from '../ocis/profile';
 import { type DavMount, resolveDavMount } from './mount';
-import { davResourceEtag } from './preconditions';
 
 export type IfCondition =
     | { kind: 'state-token'; not: boolean; token: string }
@@ -236,23 +234,6 @@ export function resolveIfResourcePath(
 }
 
 /**
- * Resolves the current strong ETag for a WebDAV path, using `SyncIndex` folder
- * generations for collections when enabled and bypassing the short file leaf cache.
- */
-export async function resolveResourceEtag(drive: DriveClient, fpath: string): Promise<string | undefined> {
-    const normalized = canonicalizeFpath(fpath);
-    const metadata = await drive.getMetadata(normalized, { bypassLeafCache: true });
-    if (!metadata) return undefined;
-
-    const etag = await davResourceEtag(drive, metadata);
-    if (!etag && normalized === '/' && metadata.mimeType === FOLDER_MIME) {
-        const rootMeta = await drive.getPropertyMetadata(metadata.id);
-        return fileEtag(rootMeta);
-    }
-    return etag;
-}
-
-/**
  * Evaluates a parsed RFC 4918 `If` header using strong ETag comparison and
  * no active state tokens (locks/sync tokens always evaluate to unmatched).
  */
@@ -331,7 +312,7 @@ export async function evaluateIfHeader(
         if (etagCache.has(fpath)) {
             return etagCache.get(fpath);
         }
-        const etag = await resolveResourceEtag(drive, fpath);
+        const etag = await drive.getResourceEtag(fpath);
         etagCache.set(fpath, etag);
         return etag;
     };

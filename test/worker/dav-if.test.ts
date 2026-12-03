@@ -109,12 +109,16 @@ describe('WebDAV If header evaluation', () => {
             body: 'one',
         })).status).toBe(201);
 
-        const mutations = recordMutations(drive);
-        expect((await request('/webdav/docs/second.txt', {
-            method: 'MKCOL',
-            headers: { If: `</webdav/docs/> ([${docsEtag}])` },
-        })).status).toBe(412);
-        expect(mutations).toEqual([]);
+        const driveCalls = vi.spyOn(drive, 'handle');
+        try {
+            expect((await request('/webdav/docs/second.txt', {
+                method: 'MKCOL',
+                headers: { If: `</webdav/docs/> ([${docsEtag}])` },
+            })).status).toBe(412);
+            expect(driveCalls).not.toHaveBeenCalled();
+        } finally {
+            driveCalls.mockRestore();
+        }
 
         const refreshedDocsEtag = await propfindEtag('/webdav/docs/');
         expect(refreshedDocsEtag).not.toBe(docsEtag);

@@ -396,6 +396,9 @@ describe('durable TUS (5A + 13B + 14A)', () => {
     });
 
     it('rejects invalid PATCH without consuming bytes, hides sessions from other owners, and expires receipts', async () => {
+        drive.add({ id: 'nested-folder', name: 'folder', mimeType: FOLDER, parents: ['root'] });
+        drive.add({ id: 'nested-tus-folder', name: 'tus_uploads', mimeType: FOLDER, parents: ['nested-folder'] });
+        drive.add({ id: 'nested-file', name: 'file', mimeType: 'text/plain', parents: ['nested-tus-folder'], size: 7 });
         const { url } = await create(3);
         expect((await patch(url, 0, bytes(1), { 'Content-Type': 'text/plain' })).status).toBe(415);
         expect((await patch(url, 0, bytes(1), { 'Upload-Offset': '0oops' })).status).toBe(400);
@@ -410,9 +413,6 @@ describe('durable TUS (5A + 13B + 14A)', () => {
             await state.storage.put('upload', record);
         });
         expect((await head(url)).status).toBe(404);
-        drive.add({ id: 'nested-folder', name: 'folder', mimeType: FOLDER, parents: ['root'] });
-        drive.add({ id: 'nested-tus-folder', name: 'tus_uploads', mimeType: FOLDER, parents: ['nested-folder'] });
-        drive.add({ id: 'nested-file', name: 'file', mimeType: 'text/plain', parents: ['nested-tus-folder'], size: 7 });
         const ordinary = await head('/webdav/folder/tus_uploads/file');
         expect(ordinary.status).toBe(200);
         expect(ordinary.headers.get('Content-Length')).toBe('7');

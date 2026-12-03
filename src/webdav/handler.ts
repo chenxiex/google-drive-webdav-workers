@@ -1,5 +1,5 @@
 import { type DriveClient } from '../drive/client';
-import { FOLDER_MIME, fileEtag } from '../drive/types';
+import { FOLDER_MIME, type UploadedDriveFile, fileEtag } from '../drive/types';
 import { StatusError, errorStatus, splitPath } from '../http';
 import { evaluateHttpPreconditions, hasHttpPreconditions, lastModifiedTimestamp } from '../http-preconditions';
 import { TUS_CHECKSUM_ALGORITHMS, TUS_EXTENSIONS, TUS_VERSION } from '../tus/protocol';
@@ -60,10 +60,11 @@ export async function handleMkcol(drive: DriveClient, request: Request, mount: D
     const response = await drive.createFolder(name, parentMetadata.id);
 
     if (response.ok) {
-        const created = await response.json<{ id?: string }>().catch(() => null);
-        await drive.notifySync(created?.id
-            ? { type: 'upsert', id: created.id, parentId: parentMetadata.id, isFolder: true }
-            : { type: 'touch', id: parentMetadata.id, isFolder: true });
+        const created = await response.json<UploadedDriveFile>().catch(() => null);
+        await drive.notifySync({
+            items: created?.id ? [{ ...created, id: created.id }] : [],
+            ...(!created?.id ? { invalidate: [parentMetadata.id] } : {}),
+        });
         await drive.cache.invalidateFileAndParent(fpath, parentMetadata.id);
         return new Response(null, { status: 201 });
     }
@@ -192,12 +193,13 @@ export async function handleDelete(drive: DriveClient, request: Request, mount: 
         if (precondition) return precondition;
 
         let confirmed = false;
+        let deleted: UploadedDriveFile | null = null;
         let uncertain = false;
         try {
             const response = await drive.trashFile(metadata.id);
             if (response.ok) {
                 confirmed = true;
-                await response.body?.cancel();
+                deleted = await response.json<UploadedDriveFile>().catch(() => null);
                 return new Response(null, { status: 204 });
             }
             return new Response(await response.text(), { status: response.status });
@@ -207,15 +209,13 @@ export async function handleDelete(drive: DriveClient, request: Request, mount: 
         } finally {
             if (confirmed) {
                 await drive.notifySync({
-                    type: 'delete',
-                    id: metadata.id,
-                    parentId: metadata.parents?.[0],
+                    items: deleted?.id ? [{ ...deleted, id: deleted.id }] : [],
+                    ...(!deleted?.id ? { invalidate: [metadata.parents?.[0] ?? drive.config.rootId] } : {}),
                 }).catch(error => console.error('DELETE sync update failed:', error));
             } else if (uncertain) {
                 await drive.notifySync({
-                    type: 'touch',
-                    id: metadata.parents?.[0] ?? drive.config.rootId,
-                    isFolder: true,
+                    items: [],
+                    invalidate: [metadata.parents?.[0] ?? drive.config.rootId],
                 }).catch(error => console.error('DELETE sync touch failed:', error));
             }
             // Evict even after an ambiguous upstream failure. Clear local paths

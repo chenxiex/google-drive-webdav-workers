@@ -12,7 +12,6 @@ import {
 } from './auth/oidc';
 import { type RuntimeConfig, resolveConfig } from './config';
 import { DriveClient } from './drive/client';
-import { getAccessToken, invalidateAccessToken } from './drive/oauth';
 import { errorStatus } from './http';
 import { handleGraphMeDrives } from './ocis/graph';
 import { handleOcsCapabilities, handleOcsUser } from './ocis/ocs';
@@ -128,15 +127,7 @@ function assertDriveConfigured(config: RuntimeConfig): Response | null {
 
 function createDriveClient(config: RuntimeConfig, env: Env): DriveClient {
     const sync = env.SYNC_INDEX
-        ? new SyncIndexClient(
-            env.SYNC_INDEX,
-            config.rootId,
-            () => getAccessToken(config),
-            () => {
-                invalidateAccessToken(config);
-                return getAccessToken(config);
-            },
-        )
+        ? new SyncIndexClient(env.SYNC_INDEX, config.rootId)
         : null;
     return new DriveClient(config, sync);
 }

@@ -77,7 +77,7 @@ describe('top-level error handling', () => {
         const fetch = vi.fn(async () => { throw thrown; });
         setFetchMock(fetch);
 
-        const response = await invokeWorker(env, '/webdav/err-probe.txt', { method: 'HEAD', headers: AUTH });
+        const response = await invokeWorker({ ...env, SYNC_INDEX: undefined }, '/webdav/err-probe.txt', { method: 'HEAD', headers: AUTH });
         expect(fetch).toHaveBeenCalledOnce();
         expect(response.status).toBe(status);
         expect(await response.text()).toBe(body);
@@ -85,7 +85,7 @@ describe('top-level error handling', () => {
 });
 
 it('records the Worker outbound request even when the handler turns it into a response', async () => {
-    const response = await invokeWorker(env, '/webdav/leak-probe.txt', { method: 'HEAD', headers: AUTH });
+    const response = await invokeWorker({ ...env, SYNC_INDEX: undefined }, '/webdav/leak-probe.txt', { method: 'HEAD', headers: AUTH });
     expect(response.status).toBe(500);
     expect(drainUnmockedFetches()).toEqual(['POST https://www.googleapis.com/oauth2/v4/token']);
 });

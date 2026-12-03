@@ -1,5 +1,5 @@
 import { type DriveClient } from '../drive/client';
-import { FOLDER_MIME, fileEtag, hasUsableThumbnail } from '../drive/types';
+import { FOLDER_MIME, SYNC_FILE_FIELDS, type UploadedDriveFile, fileEtag, hasUsableThumbnail } from '../drive/types';
 import { StatusError, errorStatus, escapeXml, formatDavHref } from '../http';
 import { hasHttpPreconditions } from '../http-preconditions';
 import { PERSONAL_SPACE_NAME, personalSpaceId } from '../ocis/profile';
@@ -279,9 +279,6 @@ export async function handlePropfind(drive: DriveClient, request: Request, mount
     if (depth instanceof Response) return depth;
     const returnMinimal = prefersReturnMinimal(request);
     const { fpath } = mount;
-    if (drive.sync) {
-        await drive.sync.poll();
-    }
     let metadata = await drive.getMetadata(fpath);
     if (!metadata) return new Response(null, { status: 404 });
     // The mapping root is otherwise synthetic; properties belong to the
@@ -392,28 +389,25 @@ export async function handleProppatch(drive: DriveClient, request: Request, moun
     try {
         // One metadata PATCH is the atomic boundary. No split native/dead
         // writes, post-write checks, retries, or speculative rollback.
-        const response = await drive.updateFileMetadata(metadata.id, patch, 'supportsAllDrives=true&fields=id');
+        const response = await drive.updateFileMetadata(metadata.id, patch, 'fields=' + encodeURIComponent(SYNC_FILE_FIELDS));
         if (!response.ok) {
             const error: any = await response.json().catch(() => ({}));
             const reason = error.error?.errors?.[0]?.reason;
             const status = ['propertyLengthLimitExceeded', 'propertyCountLimitExceeded'].includes(reason) ? 507 : response.status;
             return result(status);
         }
+        const updated = await response.json<UploadedDriveFile>().catch(() => null);
         await drive.notifySync({
-            type: 'touch',
-            id: metadata.id,
-            parentId: metadata.parents?.[0],
-            isFolder: metadata.mimeType === FOLDER_MIME,
+            items: updated?.id ? [{ ...updated, id: updated.id }] : [],
+            ...(!updated?.id ? { invalidate: [metadata.parents?.[0] ?? metadata.id] } : {}),
         });
         return result(200);
     } catch {
         // A lost response does not prove the PATCH failed. Do not claim
         // success or undo a potentially completed operation.
         await drive.notifySync({
-            type: 'touch',
-            id: metadata.id,
-            parentId: metadata.parents?.[0],
-            isFolder: metadata.mimeType === FOLDER_MIME,
+            items: [],
+            invalidate: [metadata.parents?.[0] ?? metadata.id],
         }).catch(error => console.error('PROPPATCH sync invalidation failed:', error));
         return new Response('Drive property update outcome uncertain; read properties before retrying', { status: 502 });
     } finally {

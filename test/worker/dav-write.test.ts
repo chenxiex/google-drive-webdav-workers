@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { env } from 'cloudflare:test';
+import { env, runDurableObjectAlarm } from 'cloudflare:test';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { SYNC_FILE_FIELDS } from '../../src/drive/types';
 import { UPLOAD_CHUNK_SIZE } from '../../src/webdav/upload-stream';
 import { AUTH, FOLDER, ORIGIN, recordMutations, seedStandardDrive } from '../support/client';
 import type { MockDrive } from '../support/mock-drive';
@@ -398,7 +399,7 @@ describe('DELETE trash, cache invalidation, and restore semantics', () => {
 		expect((await request('/webdav' + path + suffix, { method: 'DELETE' })).status).toBe(204);
 		expect(calls).toHaveLength(1);
 		expect(calls[0]).toMatchObject({ method: 'PATCH', path: '/drive/v3/files/delete-tree', body: { trashed: true } });
-		expect(calls[0].url.searchParams.get('supportsAllDrives')).toBe('true');
+		expect(calls[0].url.searchParams.get('fields')).toBe(SYNC_FILE_FIELDS);
 		expect(drive.findById('delete-tree')).toMatchObject({ trashed: true, explicitlyTrashed: true });
 		expect(drive.findById('delete-sub')?.trashed).toBe(true);
 		expect(drive.findById('delete-leaf')).toMatchObject({ trashed: true, content: new TextEncoder().encode('abc') });
@@ -450,12 +451,20 @@ describe('DELETE trash, cache invalidation, and restore semantics', () => {
 		expect(drive.findById(targetId)?.trashed).toBe(true);
 		expect(drive.findById('delete-leaf')?.modifiedTime).toBe(before);
 
-		const restore = await drive.handle('https://www.googleapis.com/drive/v3/files/' + targetId + '?supportsAllDrives=true', {
+		const restore = await drive.handle('https://www.googleapis.com/drive/v3/files/' + targetId, {
 			method: 'PATCH',
 			headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' },
 			body: JSON.stringify({ trashed: false }),
 		});
 		expect(restore.status).toBe(200);
+		expect((await head()).status).toBe(404);
+		const namespace = (env as Env).SYNC_INDEX!;
+		const index = namespace.get(namespace.idFromName('sync:root'));
+		await index.fetch('https://sync.internal/refresh', {
+			method: 'POST',
+			body: JSON.stringify({ rootId: 'root' }),
+		});
+		await runDurableObjectAlarm(index);
 		expect((await head()).status).toBe(200);
 		const get = await request('/webdav' + path + '/nested/leaf.txt');
 		expect(get.status).toBe(200);
@@ -582,6 +591,31 @@ describe('oCIS PUT headers (X-OC-Mtime, OC-Checksum, If-Match, completion metada
 		expect(res.headers.get('ETag')).toBe(`"${file.id}-${file.headRevisionId}"`);
 		expect(res.headers.get('OC-FileID')).toBe(file.id);
 		expect(res.headers.get('OC-Perm')).toBe('RDNVW');
+	});
+
+	it.each([0, 7])('preserves completion metadata for a %i-byte overwrite when the mtime response body is lost', async size => {
+		recordMutations(drive, async (call, commit) => {
+			if (call.method !== 'PATCH' || call.body.modifiedTime === undefined) return;
+			await commit();
+			return new Response('{', { status: 200, headers: { 'Content-Type': 'application/json' } });
+		});
+		const body = new Uint8Array(size).fill(65);
+		const response = await request('/webdav/a.txt', {
+			method: 'PUT',
+			headers: {
+				'Content-Length': String(size),
+				'X-OC-Mtime': '1700000000.25',
+				'OC-Checksum': 'SHA1:' + sha1Hex(body),
+			},
+			body,
+		});
+		expect(response.status).toBe(204);
+		const file = drive.findById('file-a')!;
+		expect(file.content).toEqual(body);
+		expect(file.modifiedTime).toBe('2023-11-14T22:13:20.250Z');
+		expect(response.headers.get('ETag')).toBe(`"${file.id}-${file.headRevisionId}"`);
+		expect(response.headers.get('OC-FileID')).toBe(file.id);
+		expect(response.headers.get('OC-Perm')).toBe('RDNVW');
 	});
 
 	it.each([

@@ -312,7 +312,7 @@ describe('MockDrive OC-06 upload & recovery contract', () => {
         });
 
         const patchMtime = await drive.handle(
-            `https://www.googleapis.com/drive/v3/files/${empty.id}?supportsAllDrives=true&fields=${encodeURIComponent(UPLOAD_RESULT_FIELDS + ',modifiedTime,mimeType')}`,
+            `https://www.googleapis.com/drive/v3/files/${empty.id}?fields=${encodeURIComponent(UPLOAD_RESULT_FIELDS + ',modifiedTime,mimeType')}`,
             {
                 method: 'PATCH',
                 headers: { ...authHeaders, 'Content-Type': 'application/json' },

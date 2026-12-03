@@ -307,6 +307,7 @@ describe('persisted WebDAV properties', () => {
     });
 
     it('computes oc:checksums dynamically from Drive digests across uploads and folders', async () => {
+        drive.add({ id: 'no-digest', name: 'no-digest.bin', mimeType: 'application/octet-stream', size: 12, parents: ['root'] });
         const abcExpected = 'SHA1:a9993e364706816aba3e25717850c26c9cd0d89d MD5:900150983cd24fb0d6963f7d28e17f72 SHA256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
         const abcdExpected = 'SHA1:81fe8bfe87576c3ecb22426f8e57847382917acf MD5:e2fc714c4727ee9395f324cd2e7f331f SHA256:88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589';
         const emptyExpected = 'SHA1:da39a3ee5e6b4b0d3255bfef95601890afd80709 MD5:d41d8cd98f00b204e9800998ecf8427e SHA256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
@@ -320,7 +321,6 @@ describe('persisted WebDAV properties', () => {
         expect(xml(propnameBody).getElementsByTagNameNS(OC, 'checksums').length).toBe(1);
         expect(propnameBody).not.toContain(abcExpected);
 
-        drive.add({ id: 'no-digest', name: 'no-digest.bin', mimeType: 'application/octet-stream', size: 12, parents: ['root'] });
         expect(propStatus(await (await find('<oc:checksums/>', '/webdav/docs/')).text(), OC, 'checksums')).toBe('HTTP/1.1 404 Not Found');
         expect(xml(await (await find(undefined, '/webdav/docs/')).text()).getElementsByTagNameNS(OC, 'checksums').length).toBe(0);
         expect(propStatus(await (await find('<oc:checksums/>', '/webdav/no-digest.bin')).text(), OC, 'checksums')).toBe('HTTP/1.1 404 Not Found');

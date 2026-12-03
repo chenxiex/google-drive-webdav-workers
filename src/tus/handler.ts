@@ -91,9 +91,7 @@ async function cleanupFailedChecksum(
     if (isNew && fileId) {
         await drive.trashFile(fileId).catch(() => undefined);
     }
-    await drive.notifySync(!isNew && fileId
-        ? { type: 'touch', id: fileId, parentId, isFolder: false }
-        : { type: 'touch', id: parentId, isFolder: true })
+    await drive.notifySync({ items: [], invalidate: [parentId] })
         .catch(() => console.error('TUS sync update failed'));
     await drive.cache.invalidateFileAndParent(targetPath, parentId)
         .catch(() => console.error('TUS cache invalidation failed'));
@@ -266,9 +264,10 @@ export async function handleTusCreate(
             return tusError('Checksum mismatch', 460);
         }
 
-        await drive.notifySync(fileId
-            ? { type: 'upsert', id: fileId, parentId: parentMetadata.id, isFolder: false }
-            : { type: 'touch', id: parentMetadata.id, isFolder: true })
+        await drive.notifySync({
+            items: completedFile.id ? [{ ...completedFile, id: completedFile.id }] : [],
+            ...(!completedFile.id ? { invalidate: [parentMetadata.id] } : {}),
+        })
             .catch(() => console.error('TUS sync update failed'));
         await drive.cache.invalidateFileAndParent(targetPath, parentMetadata.id)
             .catch(() => console.error('TUS cache invalidation failed'));
@@ -349,10 +348,14 @@ export async function handleTusUpload(
     if (response.headers.get('x-tus-complete') === '1') {
         const targetPath = decodeURIComponent(response.headers.get('x-tus-target-path')!);
         const parentId = response.headers.get('x-tus-parent-id')!;
-        const fileId = response.headers.get('x-tus-file-id');
-        await drive.notifySync(fileId
-            ? { type: 'upsert', id: fileId, parentId, isFolder: false }
-            : { type: 'touch', id: parentId, isFolder: true })
+        let file: UploadedDriveFile | null = null;
+        try {
+            file = JSON.parse(decodeURIComponent(response.headers.get('x-tus-file') ?? '')) as UploadedDriveFile;
+        } catch { /* An unreadable completion still reconciles through the change feed. */ }
+        await drive.notifySync({
+            items: file?.id ? [{ ...file, id: file.id }] : [],
+            ...(!file?.id ? { invalidate: [parentId] } : {}),
+        })
             .catch(() => console.error('TUS sync update failed'));
         await drive.cache.invalidateFileAndParent(targetPath, parentId)
             .catch(() => console.error('TUS cache invalidation failed'));

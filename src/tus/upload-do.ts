@@ -107,6 +107,7 @@ export class TusUpload extends DurableObject {
             'Upload-Offset': String(state.totalSize),
             'Upload-Length': String(state.totalSize),
             'x-tus-complete': '1',
+            'x-tus-file': encodeURIComponent(JSON.stringify(file)),
             'x-tus-target-path': encodeURIComponent(state.targetPath),
             'x-tus-parent-id': state.parentId,
         });

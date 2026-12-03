@@ -1,8 +1,9 @@
 import { type BatchBudget, type DriveBatchRequest, type DriveBatchResponse, MAX_BATCH_SIZE, executeBatchWithRetry } from '../drive/batch';
 import { type DriveClient } from '../drive/client';
-import { FOLDER_MIME, isVisibleDriveItem } from '../drive/types';
+import { FOLDER_MIME, SYNC_FILE_FIELDS, isVisibleDriveItem } from '../drive/types';
 import { StatusError, TransferError, encodeQueryString, errorStatus, escapeQuery, splitPath } from '../http';
 import { hasHttpPreconditions } from '../http-preconditions';
+import { type SyncFile } from '../sync/types';
 import { type AuthPrincipal } from '../ocis/profile';
 import { type DavMount, resolveDestinationMount } from './mount';
 import { checkWritePreconditions } from './preconditions';
@@ -54,9 +55,9 @@ async function populateFolderCopy(
     sourceId: string,
     stageId: string,
     budget: BatchBudget,
-): Promise<Array<{ id: string; parentId: string; isFolder: boolean }>> {
+): Promise<SyncFile[]> {
     const visited = new Set<string>([sourceId, stageId]);
-    const copiedItems: Array<{ id: string; parentId: string; isFolder: boolean }> = [];
+    const copiedItems: SyncFile[] = [];
     let totalItems = 0;
     let frontier: Array<{ srcId: string; dstId: string }> = [{ srcId: sourceId, dstId: stageId }];
     let reqCounter = 0;
@@ -71,8 +72,6 @@ async function populateFolderCopy(
                 id: 'r' + (reqCounter++),
                 method: 'GET',
                 path: '/drive/v3/files?' + encodeQueryString({
-                    includeItemsFromAllDrives: 'true',
-                    supportsAllDrives: 'true',
                     pageSize: '1000',
                     q: `'${escapeQuery(item.srcId)}' in parents and trashed = false`,
                     fields: BATCH_LIST_FIELDS,
@@ -113,13 +112,13 @@ async function populateFolderCopy(
                 ? {
                     id: 'r' + (reqCounter++),
                     method: 'POST',
-                    path: '/drive/v3/files?supportsAllDrives=true&fields=id',
+                    path: '/drive/v3/files?fields=' + encodeURIComponent(SYNC_FILE_FIELDS),
                     body: folderCopyBody(child, child.name, dstParentId),
                 }
                 : {
                     id: 'r' + (reqCounter++),
                     method: 'POST',
-                    path: `/drive/v3/files/${encodeURIComponent(child.id)}/copy?supportsAllDrives=true&fields=id`,
+                    path: `/drive/v3/files/${encodeURIComponent(child.id)}/copy?fields=${encodeURIComponent(SYNC_FILE_FIELDS)}`,
                     body: fileCopyBody(child, child.name, dstParentId),
                 },
         );
@@ -138,7 +137,7 @@ async function populateFolderCopy(
                 throw new TransferError('Drive batch write returned no valid ID', 502, false);
             }
             const childIsFolder = child.mimeType === FOLDER_MIME;
-            copiedItems.push({ id: createdId, parentId: discovered[i].dstParentId, isFolder: childIsFolder });
+            copiedItems.push({ ...res.json, id: createdId });
             if (childIsFolder) {
                 visited.add(child.id);
                 visited.add(createdId);
@@ -219,31 +218,32 @@ async function handleTransfer(
     let targetTrashed = false;
     let publishAttempted = false;
     let stageId: string | undefined;
-    let createdRootId: string | undefined;
-    let copiedItems: Array<{ id: string; parentId: string; isFolder: boolean }> = [];
+    let published: SyncFile | undefined;
+    let replaced: SyncFile | undefined;
+    let copiedItems: SyncFile[] = [];
     let completed = false;
     const stageName = needsStage ? '.webdav-copy-' + crypto.randomUUID() : undefined;
     try {
         if (copy && isFolder) {
             const created = await drive.transferCreate(folderCopyBody(source, stageName || name, parentId), headers);
-            createdRootId = created.id;
+            published = created;
             if (needsStage) stageId = created.id;
             if (isRecursiveFolderCopy) {
                 copiedItems = await populateFolderCopy(drive, source.id, stageId!, { usedBatches: 0, maxBatches: FOLDER_COPY_LIMITS.maxBatches });
             }
         } else if (copy) {
             const staged = await drive.transferWrite(source.id, fileCopyBody(source, stageName || name, parentId), headers, true);
-            createdRootId = staged.id;
+            published = staged;
             if (needsStage) stageId = staged.id;
         }
         if (target) {
-            await drive.transferWrite(target.id, { trashed: true }, headers);
+            replaced = await drive.transferWrite(target.id, { trashed: true }, headers);
             targetTrashed = true;
         }
         if (copy) {
             if (needsStage) {
                 publishAttempted = true;
-                await drive.transferWrite(stageId!, {
+                published = await drive.transferWrite(stageId!, {
                     name,
                     ...(isFolder && source.modifiedTime ? { modifiedTime: source.modifiedTime } : {}),
                 }, headers);
@@ -252,30 +252,13 @@ async function handleTransfer(
             const parents = sourceParentId !== parentId
                 ? '&addParents=' + encodeURIComponent(parentId) + (sourceParentId ? '&removeParents=' + encodeURIComponent(sourceParentId) : '')
                 : '';
-            await drive.transferWrite(source.id, { name }, headers, false, parents);
+            published = await drive.transferWrite(source.id, { name }, headers, false, parents);
         }
         completed = true;
-        if (!copy) {
-            await drive.notifySync({
-                type: 'move',
-                id: source.id,
-                oldParentId: sourceParentId,
-                newParentId: parentId,
-                isFolder,
-                replacedId: target?.id,
-            });
-        } else if (isFolder) {
-            await drive.notifySync({
-                type: 'upsert_tree',
-                parentId,
-                replacedId: target?.id,
-                items: [{ id: createdRootId!, parentId, isFolder: true }, ...copiedItems],
-            });
-        } else {
-            await drive.notifySync(target
-                ? { type: 'upsert_tree', parentId, replacedId: target.id, items: [{ id: createdRootId!, parentId, isFolder: false }] }
-                : { type: 'upsert', id: createdRootId!, parentId, isFolder: false });
-        }
+        await drive.notifySync({
+            items: [...(replaced ? [replaced] : []), ...(published ? [published] : []), ...copiedItems],
+            ...(!published ? { invalidate: [parentId] } : {}),
+        });
         return new Response(null, {
             status: target ? 204 : 201,
             ...(!copy && !target ? { headers: { Location: destination } } : {}),
@@ -317,11 +300,10 @@ async function handleTransfer(
         // Cache failures must not hide the Drive outcome/recovery IDs or
         // prevent invalidating the other path. Local subtree eviction comes first.
         if (!completed && (targetTrashed || publishAttempted)) {
-            const touches = [drive.notifySync({ type: 'touch', id: parentId, isFolder: true })];
-            if (!copy && sourceParentId && sourceParentId !== parentId) {
-                touches.push(drive.notifySync({ type: 'touch', id: sourceParentId, isFolder: true }));
-            }
-            await Promise.all(touches.map(promise => promise.catch(error => console.error('Transfer sync invalidation failed:', error))));
+            await drive.notifySync({
+                items: [],
+                invalidate: [...new Set([parentId, ...(!copy && sourceParentId ? [sourceParentId] : [])])],
+            }).catch(error => console.error('Transfer sync invalidation failed:', error));
         }
         const invalidations = [drive.cache.invalidateTransferPath(destPath, parentId, target?.mimeType === FOLDER_MIME || isFolder)];
         if (!copy) invalidations.push(drive.cache.invalidateTransferPath(fpath, sourceParentId, isFolder));

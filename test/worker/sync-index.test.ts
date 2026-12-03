@@ -1,5 +1,5 @@
 import { DOMParser } from '@xmldom/xmldom';
-import { abortAllDurableObjects, env, runInDurableObject } from 'cloudflare:test';
+import { abortAllDurableObjects, env, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { SYNC_POLL_INTERVAL_MS } from '../../src/sync/index-do';
 import { FOLDER, ORIGIN } from '../support/client';
@@ -8,24 +8,66 @@ import { basicHeaders, invokeWorker, request, useMockDrive } from '../support/wo
 
 const DAV = 'DAV:';
 let drive: MockDrive;
+let now: number;
+
+function syncStub(rootId = 'root') {
+    const namespace = (env as Env).SYNC_INDEX!;
+    return namespace.get(namespace.idFromName(`sync:${rootId}`));
+}
+
+function syncCall(path: string, body: Record<string, unknown> = {}, rootId = 'root'): Promise<Response> {
+    return syncStub(rootId).fetch(`https://sync.internal${path}`, {
+        method: 'POST',
+        body: JSON.stringify({ rootId, ...body }),
+    });
+}
+
+async function nextAlarm(rootId = 'root'): Promise<number | null> {
+    return runInDurableObject(syncStub(rootId), (_instance, state) => state.storage.getAlarm());
+}
+
+async function runAlarm(rootId = 'root'): Promise<void> {
+    const scheduled = await nextAlarm(rootId);
+    expect(scheduled).not.toBeNull();
+    now = Math.max(now, scheduled!);
+    expect(await runDurableObjectAlarm(syncStub(rootId))).toBe(true);
+}
+
+async function readyIndex(rootId = 'root'): Promise<Response> {
+    for (let attempt = 0; attempt < 100; attempt++) {
+        const response = await syncCall('/poll', {}, rootId);
+        if (response.status !== 202) return response;
+        await response.body?.cancel();
+        await runAlarm(rootId);
+    }
+    throw new Error('Index did not become ready after 100 alarms');
+}
+
+async function refreshIndex(rootId = 'root'): Promise<void> {
+    now += SYNC_POLL_INTERVAL_MS;
+    await runAlarm(rootId);
+}
+
+async function cursor(rootId = 'root'): Promise<string | undefined> {
+    return runInDurableObject(syncStub(rootId), (_instance, state) =>
+        JSON.parse(state.storage.sql.exec<{ value: string }>("SELECT value FROM sync_meta WHERE key = 'path_index_v2'").toArray()[0]?.value ?? '{}').cursor as string | undefined,
+    );
+}
 
 async function callWorker(path: string, init: RequestInit = {}, bindings: Env = env as Env): Promise<Response> {
+    expect((await readyIndex(bindings.ROOT_ID || 'root')).status).toBe(200);
     return bindings === env
         ? request(path, init)
         : invokeWorker(bindings, path, { ...init, headers: basicHeaders(init.headers) });
 }
 
 async function propfindTree(path: string, depth = '1', bindings: Env = env as Env): Promise<{ status: number; etags: Map<string, string>; names: string[] }> {
-    const res = await callWorker(path, {
-        method: 'PROPFIND',
-        headers: { Depth: depth },
-    }, bindings);
+    const res = await callWorker(path, { method: 'PROPFIND', headers: { Depth: depth } }, bindings);
     const etags = new Map<string, string>();
     const names: string[] = [];
     if (res.status !== 207) return { status: res.status, etags, names };
     const doc = new DOMParser().parseFromString(await res.text(), 'application/xml');
-    const responses = Array.from(doc.getElementsByTagNameNS(DAV, 'response'));
-    for (const node of responses) {
+    for (const node of Array.from(doc.getElementsByTagNameNS(DAV, 'response'))) {
         const href = node.getElementsByTagNameNS(DAV, 'href')[0]?.textContent ?? '';
         const etag = node.getElementsByTagNameNS(DAV, 'getetag')[0]?.textContent ?? '';
         const displayName = node.getElementsByTagNameNS(DAV, 'displayname')[0]?.textContent ?? '';
@@ -38,16 +80,14 @@ async function propfindTree(path: string, depth = '1', bindings: Env = env as En
 async function getFolderEtag(path: string, bindings: Env = env as Env): Promise<string> {
     const { status, etags } = await propfindTree(path, '0', bindings);
     expect(status).toBe(207);
-    const etag = etags.get(path);
-    expect(etag).toBeTruthy();
-    return etag!;
+    expect(etags.get(path)).toBeTruthy();
+    return etags.get(path)!;
 }
 
 async function snapshotFolderEtags(bindings: Env = env as Env): Promise<Map<string, string>> {
     const rootTree = await propfindTree('/webdav/', '1', bindings);
-    expect(rootTree.status).toBe(207);
     const aTree = await propfindTree('/webdav/a/', '1', bindings);
-    expect(aTree.status).toBe(207);
+    expect([rootTree.status, aTree.status]).toEqual([207, 207]);
     return new Map([...rootTree.etags, ...aTree.etags]);
 }
 
@@ -60,11 +100,8 @@ async function getGraphRootEtag(bindings: Env = env as Env): Promise<string> {
 }
 
 async function getFolderGenerations(rootId: string, ids: string[]): Promise<Record<string, number>> {
-    const namespace = (env as Env).SYNC_INDEX!;
-    const response = await namespace.get(namespace.idFromName(`sync:${rootId}`)).fetch('https://sync.internal/generations', {
-        method: 'POST',
-        body: JSON.stringify({ rootId, ids, accessToken: 'test-access-token' }),
-    });
+    expect((await readyIndex(rootId)).status).toBe(200);
+    const response = await syncCall('/generations', { ids }, rootId);
     expect(response.status).toBe(200);
     return (await response.json<{ generations: Record<string, number> }>()).generations;
 }
@@ -85,99 +122,16 @@ function parseGen(etag: string): { id: string; epoch: string; gen: number } {
     return { id: match[1], epoch: match[2], gen: Number(match[3]) };
 }
 
+function requestUrl(input: string | Request | URL): URL {
+    return new URL(typeof input === 'string' ? input : input instanceof Request ? input.url : input.href);
+}
+
 const fixture = useMockDrive(seedTree);
-beforeEach(() => { drive = fixture.drive; });
-
-describe('SyncIndex hot root.eTag and 30s throttle', () => {
-    it('seeds the account file tree in pages and keeps the configured root as the DAV boundary', async () => {
-        drive.add({ id: 'space-folder', name: 'Space', mimeType: FOLDER, parents: ['root'] });
-        drive.add({ id: 'space-child', name: 'Inside', mimeType: FOLDER, parents: ['space-folder'] });
-        drive.add({ id: 'outside-folder', name: 'Outside', mimeType: FOLDER, parents: ['root'] });
-        const customEnv = { ...env, ROOT_ID: 'space-folder' } as unknown as Env;
-        const original = drive.handle.bind(drive);
-        const listingQueries: string[] = [];
-        vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
-            const url = new URL(typeof input === 'string' ? input : input instanceof Request ? input.url : input.href);
-            if (url.pathname === '/drive/v3/files' && (init?.method ?? 'GET') === 'GET') {
-                listingQueries.push(url.searchParams.get('q') ?? '');
-                if (listingQueries.length === 1) return Response.json({ nextPageToken: 'next-after-empty-page' });
-                if (url.searchParams.get('pageToken') === 'next-after-empty-page') url.searchParams.delete('pageToken');
-                url.searchParams.set('pageSize', '2');
-                return original(url.toString(), init);
-            }
-            return original(input, init);
-        });
-
-        await getGraphRootEtag(customEnv);
-        expect(listingQueries.length).toBeGreaterThan(1);
-        expect(listingQueries.every(query => query === 'trashed = false' || query === 'trashed=false')).toBe(true);
-
-        const tree = await propfindTree('/webdav/', '1', customEnv);
-        expect(tree.names).toContain('Inside');
-        expect(tree.names).not.toContain('Outside');
-        expect(await getFolderGenerations('space-folder', ['space-folder', 'space-child', 'outside-folder']))
-            .toEqual({ 'space-folder': 1, 'space-child': 1 });
-    });
-
-    it.each([true, false])('handles injected shared-drive enumeration with drive-wide access %s', async canListDrive => {
-        const rootId = 'shared-folder';
-        const driveId = 'shared-drive';
-        const childId = 'shared-child';
-        drive.add({ id: rootId, name: 'Shared', mimeType: FOLDER, parents: [] });
-        drive.add({ id: childId, name: 'Child', mimeType: FOLDER, parents: [rootId] });
-        const original = drive.handle.bind(drive);
-        const listCalls: URL[] = [];
-        vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
-            const url = new URL(typeof input === 'string' ? input : input instanceof Request ? input.url : input.href);
-            if (url.pathname === `/drive/v3/files/${rootId}`) {
-                const response = await original(input, init);
-                return Response.json({ ...await response.json<object>(), driveId });
-            }
-            if (url.pathname !== '/drive/v3/files') return original(input, init);
-            listCalls.push(url);
-            const corpus = url.searchParams.get('corpora');
-            if (corpus === 'drive') {
-                if (!canListDrive) return new Response(null, { status: 403 });
-                return Response.json({ files: [{ id: childId, mimeType: FOLDER, parents: [rootId] }], incompleteSearch: false });
-            }
-            const response = await original(input, init);
-            if (corpus !== 'user') return response;
-            const page = await response.json<{ files: { id: string }[] }>();
-            return Response.json({ ...page, files: page.files.filter(file => file.id !== childId) });
-        });
-
-        expect(await getFolderGenerations(rootId, [rootId, childId])).toEqual({ [rootId]: 1, [childId]: 1 });
-        expect(listCalls.map(url => url.searchParams.get('driveId') ?? url.searchParams.get('q'))).toEqual(canListDrive
-            ? ['trashed = false', driveId]
-            : ['trashed = false', driveId, `'${rootId}' in parents and trashed = false`, `'${childId}' in parents and trashed = false`]);
-    });
-
-    it('shares consistent root.eTag across Graph and PROPFIND and throttles changes.list for 30s', async () => {
-        let now = 1_700_000_000_000;
-        vi.spyOn(Date, 'now').mockImplementation(() => now);
-        const spy = vi.spyOn(drive, 'handle');
-        const changesCalls = () => spy.mock.calls.filter(([input]) => new URL(String(input)).pathname === '/drive/v3/changes').length;
-
-        const graph1 = await getGraphRootEtag();
-        const dav1 = await getFolderEtag('/webdav/');
-        expect(graph1).toBe(dav1);
-        expect(parseGen(graph1).gen).toBe(1);
-        expect(changesCalls()).toBe(0);
-
-        drive.add({ id: 'ext-1', name: 'ext.txt', mimeType: 'text/plain', size: 3, content: new Uint8Array([7, 8, 9]), parents: ['folder-a'] });
-
-        now += SYNC_POLL_INTERVAL_MS - 1;
-        expect(await getGraphRootEtag()).toBe(graph1);
-        expect(await getFolderEtag('/webdav/')).toBe(dav1);
-        expect(changesCalls()).toBe(0);
-
-        now += 1;
-        const graph2 = await getGraphRootEtag();
-        const dav2 = await getFolderEtag('/webdav/');
-        expect(graph2).toBe(dav2);
-        expect(parseGen(graph2).gen).toBeGreaterThan(1);
-        expect(changesCalls()).toBe(1);
-    });
+beforeEach(() => {
+    drive = fixture.drive;
+    // Keep native alarms in the future so tests advance them explicitly.
+    now = Date.now() + 24 * 60 * 60 * 1000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
 });
 
 interface LocalMutationCase {
@@ -361,449 +315,375 @@ describe('SyncIndex local mutations and selective bubbling', () => {
     });
 });
 
-describe('SyncIndex external Drive changes via changes.list', () => {
-    it.each([
-        'file-edit',
-        'new-file',
-        'new-folder',
-        'move-inside',
-        'trash',
-        'permanent-delete',
-        'removed-subfolder',
-    ] as const)('bubbles external change (%s) selectively after throttle window', async scenario => {
-        let now = 1_700_000_000_000;
-        vi.spyOn(Date, 'now').mockImplementation(() => now);
 
-        const before = await snapshotFolderEtags();
+describe('SyncIndex background lifecycle', () => {
+    it('coalesces cold requests and publishes one flat account scan including Trash', async () => {
+        drive.add({ id: 'space-folder', name: 'Space', mimeType: FOLDER, parents: ['root'] });
+        drive.add({ id: 'space-child', name: 'Inside', mimeType: FOLDER, parents: ['space-folder'] });
+        drive.add({ id: 'trash-folder', name: 'Trashed', mimeType: FOLDER, parents: ['space-folder'], trashed: true, explicitlyTrashed: true });
+        drive.add({ id: 'trash-child', name: 'old.txt', mimeType: 'text/plain', parents: ['trash-folder'] });
+        const rootId = 'space-folder';
+        const bindings = { ...env, ROOT_ID: rootId } as Env;
+        const original = drive.handle.bind(drive);
+        const queries: URL[] = [];
+        vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
+            const url = requestUrl(input);
+            if (url.pathname !== '/drive/v3/files') return original(input, init);
+            queries.push(url);
+            url.searchParams.set('pageSize', '2');
+            return original(url, init);
+        });
+        const cold = await Promise.all(Array.from({ length: 10 }, () => syncCall('/poll', {}, rootId)));
+        expect(cold.map(response => response.status)).toEqual(Array(10).fill(202));
+        expect(queries).toHaveLength(0);
+        expect((await readyIndex(rootId)).status).toBe(200);
+        expect(queries.length).toBeGreaterThan(1);
+        expect(queries.every(url => url.searchParams.get('corpora') === 'user' && !url.searchParams.has('q'))).toBe(true);
+        const rows = await runInDurableObject(syncStub(rootId), (_instance, state) =>
+            state.storage.sql.exec<{ id: string; parent_id: string | null }>("SELECT id, parent_id FROM path_items WHERE id IN ('trash-folder', 'trash-child') ORDER BY id").toArray(),
+        );
+        expect(rows).toEqual([{ id: 'trash-child', parent_id: 'trash-folder' }, { id: 'trash-folder', parent_id: rootId }]);
+        const tree = await propfindTree('/webdav/', '1', bindings);
+        expect(tree.names).toContain('Inside');
+        expect(tree.names).not.toContain('Trashed');
+        expect((await callWorker('/webdav/Trashed/old.txt', {}, bindings)).status).toBe(404);
+        expect(await getFolderGenerations(rootId, [rootId, 'space-child', 'folder-a'])).toEqual({ [rootId]: expect.any(Number), 'space-child': expect.any(Number) });
+    });
 
-        if (scenario === 'file-edit') {
-            drive.replaceContent('file-a1', new Uint8Array([9, 9, 9]));
-        } else if (scenario === 'new-file') {
-            drive.add({ id: 'ext-file', name: 'ext.txt', mimeType: 'text/plain', size: 1, content: new Uint8Array([1]), parents: ['folder-a-sub'] });
-        } else if (scenario === 'new-folder') {
-            drive.add({ id: 'ext-dir', name: 'extdir', mimeType: FOLDER, parents: ['folder-a-sub'] });
-        } else if (scenario === 'move-inside') {
-            await drive.handle('https://www.googleapis.com/drive/v3/files/file-a1?addParents=folder-b&removeParents=folder-a-sub', {
-                method: 'PATCH',
-                headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' },
-                body: '{}',
-            });
-        } else if (scenario === 'trash') {
-            await drive.handle('https://www.googleapis.com/drive/v3/files/file-a1', {
-                method: 'PATCH',
-                headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' },
-                body: JSON.stringify({ trashed: true }),
-            });
-        } else if (scenario === 'permanent-delete') {
-            drive.remove('file-a1');
-        } else if (scenario === 'removed-subfolder') {
-            const original = drive.handle.bind(drive);
-            const unavailableIds = new Set(['folder-a-sub', 'file-a1']);
-            vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
-                const url = new URL(typeof input === 'string' ? input : input instanceof Request ? input.url : input.href);
-                if ([...unavailableIds].some(id => url.pathname === `/drive/v3/files/${id}`)) {
-                    return new Response(null, { status: 404 });
-                }
-                const response = await original(input, init);
-                if (url.pathname === '/drive/v3/changes') {
-                    const page = await response.json<{ changes?: object[] }>();
-                    return Response.json({ ...page, changes: [{ changeType: 'file', fileId: 'folder-a-sub', removed: true }] });
-                }
-                if (url.pathname === '/drive/v3/files') {
-                    const page = await response.json<{ files?: { id: string }[] }>();
-                    return Response.json({ ...page, files: (page.files ?? []).filter(file => !unavailableIds.has(file.id)) });
-                }
-                return response;
-            });
-        }
+    it('keeps parentless shared records detached while allowing one as ROOT_ID', async () => {
+        drive.add({ id: 'shared-folder', name: 'Shared', mimeType: FOLDER, parents: [] });
+        drive.add({ id: 'shared-leaf', name: 'leaf.txt', mimeType: 'text/plain', parents: ['shared-folder'], content: new Uint8Array([1]) });
+        await readyIndex();
+        const detached = await runInDurableObject(syncStub(), (_instance, state) =>
+            state.storage.sql.exec<{ parent_id: string | null }>("SELECT parent_id FROM path_items WHERE id = 'shared-folder'").toArray()[0],
+        );
+        expect(detached).toEqual({ parent_id: null });
+        expect((await callWorker('/webdav/Shared/leaf.txt')).status).toBe(404);
+        const custom = { ...env, ROOT_ID: 'shared-folder' } as Env;
+        const readable = await callWorker('/webdav/leaf.txt', {}, custom);
+        expect(readable.status).toBe(200);
+        await readable.body?.cancel();
+    });
 
+    it('restores a baseline Trash subtree by reusing stored parent relations', async () => {
+        await drive.handle('https://www.googleapis.com/drive/v3/files/folder-a', {
+            method: 'PATCH', headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' }, body: JSON.stringify({ trashed: true }),
+        });
+        await readyIndex();
+        expect((await callWorker('/webdav/a/sub/f1.txt')).status).toBe(404);
+        const spy = vi.spyOn(drive, 'handle');
+        await drive.handle('https://www.googleapis.com/drive/v3/files/folder-a', {
+            method: 'PATCH', headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' }, body: JSON.stringify({ trashed: false }),
+        });
+        await refreshIndex();
+        const readable = await callWorker('/webdav/a/sub/f1.txt');
+        expect(readable.status).toBe(200);
+        await readable.body?.cancel();
+        expect(spy.mock.calls.map(([input]) => requestUrl(input)).filter(url => url.pathname === '/drive/v3/files')).toEqual([]);
+    });
+
+    it('serves a fresh snapshot while an alarm refreshes external changes and shares Graph and DAV ETags', async () => {
+        const root1 = await getGraphRootEtag();
+        expect(await getFolderEtag('/webdav/')).toBe(root1);
+        const original = drive.handle.bind(drive);
+        let changesCalls = 0;
+        vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
+            if (requestUrl(input).pathname === '/drive/v3/changes') changesCalls++;
+            return original(input, init);
+        });
+        drive.add({ id: 'ext', name: 'ext.txt', mimeType: 'text/plain', parents: ['folder-a'] });
         now += SYNC_POLL_INTERVAL_MS;
-        const after = await snapshotFolderEtags();
-        expect(parseGen(after.get('/webdav/')!).gen).toBeGreaterThan(parseGen(before.get('/webdav/')!).gen);
-        expect(parseGen(after.get('/webdav/a/')!).gen).toBeGreaterThan(parseGen(before.get('/webdav/a/')!).gen);
-        if (scenario === 'removed-subfolder') {
-            expect((await callWorker('/webdav/a/sub/', { method: 'PROPFIND', headers: { Depth: '0' } })).status).toBe(404);
-        } else {
-            expect(parseGen(after.get('/webdav/a/sub/')!).gen).toBeGreaterThan(parseGen(before.get('/webdav/a/sub/')!).gen);
+        expect(await getGraphRootEtag()).toBe(root1);
+        expect(changesCalls).toBe(0);
+        await runAlarm();
+        const root2 = await getGraphRootEtag();
+        expect(root2).toBe(await getFolderEtag('/webdav/'));
+        expect(parseGen(root2).gen).toBeGreaterThan(parseGen(root1).gen);
+        expect(changesCalls).toBe(1);
+        expect((await propfindTree('/webdav/a/')).names).toContain('ext.txt');
+    });
+
+    it('requires refresh after five minutes and stops polling after ten idle minutes', async () => {
+        await getGraphRootEtag();
+        now += 300_001;
+        expect((await syncCall('/poll')).status).toBe(202);
+        await runAlarm();
+        expect((await syncCall('/poll')).status).toBe(200);
+        now += 600_001;
+        await runAlarm();
+        expect(await nextAlarm()).toBeNull();
+    });
+
+    it('resolves deep file paths without ancestor Drive listings', async () => {
+        await readyIndex();
+        const spy = vi.spyOn(drive, 'handle');
+        const response = await callWorker('/webdav/a/sub/f1.txt');
+        expect(response.status).toBe(200);
+        await response.body?.cancel();
+        expect(spy.mock.calls.map(([input]) => requestUrl(input)).filter(url => url.pathname === '/drive/v3/files')).toEqual([]);
+    });
+});
+
+describe('SyncIndex incremental publication', () => {
+    it.each(['edit', 'create', 'move', 'trash', 'remove'] as const)('bubbles affected ancestors for external %s', async scenario => {
+        const before = await snapshotFolderEtags();
+        if (scenario === 'edit') drive.replaceContent('file-a1', new Uint8Array([9, 9, 9]));
+        if (scenario === 'create') drive.add({ id: 'external', name: 'external.txt', mimeType: 'text/plain', parents: ['folder-a-sub'] });
+        if (scenario === 'move' || scenario === 'trash') {
+            const suffix = scenario === 'move' ? '?addParents=folder-b&removeParents=folder-a-sub' : '';
+            await drive.handle('https://www.googleapis.com/drive/v3/files/file-a1' + suffix, {
+                method: 'PATCH', headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' },
+                body: JSON.stringify(scenario === 'trash' ? { trashed: true } : {}),
+            });
         }
-        if (scenario === 'move-inside') {
-            expect(parseGen(after.get('/webdav/b/')!).gen).toBeGreaterThan(parseGen(before.get('/webdav/b/')!).gen);
-        } else {
-            expect(after.get('/webdav/b/')).toBe(before.get('/webdav/b/'));
+        if (scenario === 'remove') drive.remove('file-a1');
+        await refreshIndex();
+        const after = await snapshotFolderEtags();
+        for (const path of ['/webdav/', '/webdav/a/', '/webdav/a/sub/']) {
+            expect(parseGen(after.get(path)!).gen).toBeGreaterThan(parseGen(before.get(path)!).gen);
         }
         expect(after.get('/webdav/c/')).toBe(before.get('/webdav/c/'));
+        if (scenario === 'move') expect(parseGen(after.get('/webdav/b/')!).gen).toBeGreaterThan(parseGen(before.get('/webdav/b/')!).gen);
+        else expect(after.get('/webdav/b/')).toBe(before.get('/webdav/b/'));
     });
 
-    it('handles populated folder move into and out of ROOT_ID and tracks moved-in descendants', async () => {
-        let now = 1_700_000_000_000;
-        vi.spyOn(Date, 'now').mockImplementation(() => now);
-        drive.add({ id: 'space-root', name: 'Space', mimeType: FOLDER, parents: ['root'] });
-        seedTree(drive, 'space-root');
-        drive.add({ id: 'outside-dir', name: 'outside', mimeType: FOLDER, parents: ['root'] });
-        drive.add({ id: 'outside-nested', name: 'nested', mimeType: FOLDER, parents: ['outside-dir'] });
-        drive.add({ id: 'outside-leaf', name: 'deep.txt', mimeType: 'text/plain', size: 2, content: new Uint8Array([4, 5]), parents: ['outside-nested'] });
-
-        const customEnv = { ...env, ROOT_ID: 'space-root' } as unknown as Env;
-
-        const root1 = await getFolderEtag('/webdav/', customEnv);
-        const a1 = await getFolderEtag('/webdav/a/', customEnv);
-        const b1 = await getFolderEtag('/webdav/b/', customEnv);
-        const spy = vi.spyOn(drive, 'handle');
-        const listCalls = () => spy.mock.calls.filter(([input]) => new URL(String(input)).pathname === '/drive/v3/files').length;
-
-        // Move populated folder INTO space-root.
-        await drive.handle('https://www.googleapis.com/drive/v3/files/outside-dir?addParents=folder-a&removeParents=root', {
-            method: 'PATCH',
-            headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' },
-            body: '{}',
-        });
-        now += SYNC_POLL_INTERVAL_MS;
-        spy.mockClear();
-        await getGraphRootEtag(customEnv);
-        expect(listCalls()).toBe(0);
-        const root2 = await getFolderEtag('/webdav/', customEnv);
-        const a2 = await getFolderEtag('/webdav/a/', customEnv);
-        const outside2 = await getFolderEtag('/webdav/a/outside/', customEnv);
-        const nested2 = await getFolderEtag('/webdav/a/outside/nested/', customEnv);
-        expect(parseGen(root2).gen).toBeGreaterThan(parseGen(root1).gen);
-        expect(parseGen(a2).gen).toBeGreaterThan(parseGen(a1).gen);
-        expect(await getFolderEtag('/webdav/b/', customEnv)).toBe(b1);
-
-        // Permanent deletion of a grandchild inside the newly moved-in folder must bubble cleanly.
-        drive.remove('outside-leaf');
-        now += SYNC_POLL_INTERVAL_MS;
-        const root3 = await getFolderEtag('/webdav/', customEnv);
-        expect(parseGen(root3).gen).toBeGreaterThan(parseGen(root2).gen);
-        expect(parseGen(await getFolderEtag('/webdav/a/', customEnv)).gen).toBeGreaterThan(parseGen(a2).gen);
-        expect(parseGen(await getFolderEtag('/webdav/a/outside/', customEnv)).gen).toBeGreaterThan(parseGen(outside2).gen);
-        expect(parseGen(await getFolderEtag('/webdav/a/outside/nested/', customEnv)).gen).toBeGreaterThan(parseGen(nested2).gen);
-
-        // Move folder OUT of space-root: bubbles old parents, then further external edits are ignored.
-        await drive.handle('https://www.googleapis.com/drive/v3/files/outside-dir?addParents=root&removeParents=folder-a', {
-            method: 'PATCH',
-            headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' },
-            body: '{}',
-        });
-        now += SYNC_POLL_INTERVAL_MS;
-        const root4 = await getFolderEtag('/webdav/', customEnv);
-        expect(parseGen(root4).gen).toBeGreaterThan(parseGen(root3).gen);
-
-        drive.add({ id: 'after-exit', name: 'after.txt', mimeType: 'text/plain', size: 1, content: new Uint8Array([1]), parents: ['outside-nested'] });
-        now += SYNC_POLL_INTERVAL_MS;
-        expect(await getFolderEtag('/webdav/', customEnv)).toBe(root4);
-
-        await drive.handle('https://www.googleapis.com/drive/v3/files/outside-dir?addParents=folder-a&removeParents=root', {
-            method: 'PATCH',
-            headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' },
-            body: '{}',
-        });
-        now += SYNC_POLL_INTERVAL_MS;
-        spy.mockClear();
-        const root5 = await getGraphRootEtag(customEnv);
-        expect(parseGen(root5).gen).toBeGreaterThan(parseGen(root4).gen);
-        expect(listCalls()).toBe(0);
-        const nested = await propfindTree('/webdav/a/outside/nested/', '1', customEnv);
-        expect(nested.names).toContain('after.txt');
-
-        drive.remove('after-exit');
-        now += SYNC_POLL_INTERVAL_MS;
-        expect(parseGen(await getGraphRootEtag(customEnv)).gen).toBeGreaterThan(parseGen(root5).gen);
-    });
-
-    it('handles out-of-order folder+child changes and multi-page changes.list pagination', async () => {
-        let now = 1_700_000_000_000;
-        vi.spyOn(Date, 'now').mockImplementation(() => now);
-        await getFolderEtag('/webdav/');
-
-        drive.add({ id: 'ooo-parent', name: 'ooo', mimeType: FOLDER, parents: ['folder-a'] });
-        drive.add({ id: 'ooo-child', name: 'child', mimeType: FOLDER, parents: ['ooo-parent'] });
-        drive.add({ id: 'ooo-file', name: 'leaf.txt', mimeType: 'text/plain', size: 1, content: new Uint8Array([7]), parents: ['ooo-child'] });
-
-        const original = drive.handle.bind(drive);
-        const changeCalls: string[] = [];
-        vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
-            const url = new URL(typeof input === 'string' ? input : input instanceof Request ? input.url : input.href);
-            if (url.pathname === '/drive/v3/changes') {
-                url.searchParams.set('pageSize', '1');
-                changeCalls.push(url.searchParams.get('pageToken') ?? '');
-                const res = await original(url.toString(), init);
-                const payload = await res.json<any>();
-                if (Array.isArray(payload.changes)) {
-                    payload.changes = [...payload.changes].reverse();
-                }
-                return new Response(JSON.stringify(payload), res);
-            }
-            return original(input, init);
-        });
-
-        now += SYNC_POLL_INTERVAL_MS;
-        const tree = await propfindTree('/webdav/a/ooo/child/');
-        expect(tree.status).toBe(207);
-        expect(tree.names).toContain('leaf.txt');
-        expect(changeCalls.length).toBeGreaterThanOrEqual(3);
-    });
-
-    it('defers scanning new root-external folders until a known ancestor moves into ROOT_ID', async () => {
-        let now = 1_700_000_000_000;
-        vi.spyOn(Date, 'now').mockImplementation(() => now);
-        const rootId = 'space-root';
+    it('indexes external folders before moving them into ROOT_ID without subtree scans', async () => {
+        const rootId = 'space';
         drive.add({ id: rootId, name: 'Space', mimeType: FOLDER, parents: ['root'] });
-        drive.add({ id: 'outside-parent', name: 'Outside', mimeType: FOLDER, parents: ['root'] });
+        drive.add({ id: 'outside', name: 'Outside', mimeType: FOLDER, parents: ['root'] });
         const bindings = { ...env, ROOT_ID: rootId } as Env;
-        const oldEtag = await getGraphRootEtag(bindings);
-
-        drive.add({ id: 'new-folder', name: 'New', mimeType: FOLDER, parents: ['outside-parent'] });
+        const root1 = await getGraphRootEtag(bindings);
+        drive.add({ id: 'new-folder', name: 'New', mimeType: FOLDER, parents: ['outside'] });
+        drive.add({ id: 'new-file', name: 'new.txt', mimeType: 'text/plain', parents: ['new-folder'] });
         const spy = vi.spyOn(drive, 'handle');
-        now += SYNC_POLL_INTERVAL_MS;
-        expect(await getGraphRootEtag(bindings)).toBe(oldEtag);
-        const listQueries = () => spy.mock.calls.map(([input]) => new URL(String(input)))
-            .filter(url => url.pathname === '/drive/v3/files').map(url => url.searchParams.get('q'));
-        expect(listQueries()).toEqual([]);
-
-        await drive.handle('https://www.googleapis.com/drive/v3/files/outside-parent?addParents=space-root&removeParents=root', {
-            method: 'PATCH',
-            headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' },
-            body: '{}',
+        await refreshIndex(rootId);
+        expect(await getGraphRootEtag(bindings)).toBe(root1);
+        await drive.handle('https://www.googleapis.com/drive/v3/files/outside?addParents=space&removeParents=root', {
+            method: 'PATCH', headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' }, body: '{}',
         });
-        spy.mockClear();
-        now += SYNC_POLL_INTERVAL_MS;
-        expect(parseGen(await getGraphRootEtag(bindings)).gen).toBeGreaterThan(parseGen(oldEtag).gen);
-        expect(listQueries()).toEqual(["'new-folder' in parents and trashed = false"]);
+        await refreshIndex(rootId);
+        expect(parseGen(await getGraphRootEtag(bindings)).gen).toBeGreaterThan(parseGen(root1).gen);
         expect(await getFolderGenerations(rootId, ['new-folder'])).toHaveProperty('new-folder');
+        expect(spy.mock.calls.map(([input]) => requestUrl(input)).filter(url => url.pathname === '/drive/v3/files')).toEqual([]);
+        expect((await propfindTree('/webdav/Outside/New/', '1', bindings)).names).toContain('new.txt');
     });
-});
 
-describe('SyncIndex outside-ROOT_ID and hidden-item isolation', () => {
-    it('ignores edits outside custom ROOT_ID and hidden Workspace items while advancing pageToken', async () => {
-        let now = 1_700_000_000_000;
-        vi.spyOn(Date, 'now').mockImplementation(() => now);
-        drive.add({ id: 'space-folder', name: 'Space', mimeType: FOLDER, parents: ['root'] });
-        seedTree(drive, 'space-folder');
-        drive.add({ id: 'other-folder', name: 'Other', mimeType: FOLDER, parents: ['root'] });
-
-        const customEnv = { ...env, ROOT_ID: 'space-folder' } as unknown as Env;
-
-        const stub = (env as Env).SYNC_INDEX!.get((env as Env).SYNC_INDEX!.idFromName('sync:space-folder'));
-        const getToken = () => runInDurableObject(stub, (_instance, state) =>
-            state.storage.sql.exec<{ value: string }>("SELECT value FROM sync_meta WHERE key = 'page_token'").toArray()[0]?.value,
-        );
-
-        const root1 = await getGraphRootEtag(customEnv);
-        const a1 = await getFolderEtag('/webdav/a/', customEnv);
-        const token1 = await getToken();
-
-        // External mutations outside space-folder + hidden Workspace docs/shortcuts inside space-folder.
-        drive.add({ id: 'out-1', name: 'outside.txt', mimeType: 'text/plain', size: 3, content: new Uint8Array([1, 2, 3]), parents: ['other-folder'] });
-        drive.add({ id: 'ws-doc', name: 'Plan', mimeType: 'application/vnd.google-apps.document', parents: ['space-folder'] });
-        drive.add({ id: 'ws-short', name: 'Link', mimeType: 'application/vnd.google-apps.shortcut', parents: ['folder-a'] });
-
-        now += SYNC_POLL_INTERVAL_MS;
-        expect(await getGraphRootEtag(customEnv)).toBe(root1);
-        expect(await getFolderEtag('/webdav/a/', customEnv)).toBe(a1);
-        const token2 = await getToken();
-        expect(Number(token2)).toBeGreaterThan(Number(token1));
-    });
-});
-
-describe('SyncIndex recovery and error handling', () => {
-    it('rejects an incomplete account scan and succeeds on a subsequent complete scan', async () => {
+    it('resumes more than fifty change pages across alarms and a DO restart before publishing', async () => {
+        const root1 = await getGraphRootEtag();
+        const startCursor = await cursor();
         const original = drive.handle.bind(drive);
-        let incomplete = true;
+        let calls = 0;
+        const listSpy = vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
+            const url = requestUrl(input);
+            if (url.pathname !== '/drive/v3/changes') return original(input, init);
+            const index = url.searchParams.get('pageToken') === startCursor ? 0 : Number(url.searchParams.get('pageToken')?.replace('pending-', ''));
+            calls++;
+            return Response.json({
+                changes: [{ changeType: 'file', fileId: `backlog-${index}`, removed: false, file: {
+                    id: `backlog-${index}`, name: `backlog-${index}.txt`, mimeType: 'text/plain', parents: ['folder-a'], version: '1', trashed: false, explicitlyTrashed: false,
+                } }],
+                ...(index === 54 ? { newStartPageToken: 'finished' } : { nextPageToken: `pending-${index + 1}` }),
+            });
+        });
+        now += SYNC_POLL_INTERVAL_MS;
+        await runAlarm();
+        expect(calls).toBeGreaterThan(0);
+        expect(calls).toBeLessThanOrEqual(8);
+        expect(await cursor()).toBe(startCursor);
+        expect(await getGraphRootEtag()).toBe(root1);
+        await abortAllDurableObjects();
+        while (calls < 55) {
+            const before = calls;
+            await runAlarm();
+            expect(calls - before).toBeLessThanOrEqual(8);
+        }
+        expect(calls).toBe(55);
+        expect(await cursor()).toBe('finished');
+        expect(parseGen(await getGraphRootEtag()).gen).toBeGreaterThan(parseGen(root1).gen);
+        expect(listSpy.mock.calls.map(([input]) => requestUrl(input)).filter(url => url.pathname === '/drive/v3/files')).toEqual([]);
+    });
+
+    it('backs off at the failed page while keeping the usable snapshot', async () => {
+        const root1 = await getGraphRootEtag();
+        const token1 = await cursor();
+        drive.add({ id: 'queued', name: 'queued.txt', mimeType: 'text/plain', parents: ['folder-a'] });
+        const original = drive.handle.bind(drive);
+        let fail = true;
+        const tokens: Array<string | null> = [];
         vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
-            const url = new URL(typeof input === 'string' ? input : input instanceof Request ? input.url : input.href);
-            if (incomplete && url.pathname === '/drive/v3/files' && url.searchParams.get('q')?.replaceAll(' ', '') === 'trashed=false') {
-                return new Response(JSON.stringify({ files: [], incompleteSearch: true }), {
-                    headers: { 'Content-Type': 'application/json' },
-                });
+            const url = requestUrl(input);
+            if (url.pathname === '/drive/v3/changes') {
+                tokens.push(url.searchParams.get('pageToken'));
+                if (fail) return Response.json({ error: { message: 'Temporary failure' } }, { status: 503, headers: { 'Retry-After': '120' } });
             }
             return original(input, init);
         });
-
-        const failed = await callWorker('/graph/v1.0/me/drives');
-        expect(failed.status).toBeGreaterThanOrEqual(500);
-        incomplete = false;
-        await getGraphRootEtag();
-        expect((await propfindTree('/webdav/a/', '1')).names).toContain('sub');
+        now += SYNC_POLL_INTERVAL_MS;
+        const failedAt = now;
+        await runAlarm();
+        expect(await cursor()).toBe(token1);
+        expect(await getGraphRootEtag()).toBe(root1);
+        expect(await nextAlarm()).toBeGreaterThanOrEqual(failedAt + 120_000);
+        expect(tokens).toEqual([token1]);
+        fail = false;
+        await runAlarm();
+        expect(tokens).toEqual([token1, token1]);
+        expect(parseGen(await getGraphRootEtag()).gen).toBeGreaterThan(parseGen(root1).gen);
     });
 
-    it('rebuilds legacy root-scoped storage once after upgrade', async () => {
+    it.each(['older-version', 'removed'] as const)('keeps a local rename when a previously fetched change is %s', async changeKind => {
+        await readyIndex();
+        const startCursor = await cursor();
+        const original = drive.handle.bind(drive);
+        let injected = 0;
+        vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
+            const url = requestUrl(input);
+            if (url.pathname !== '/drive/v3/changes' || injected >= 9) return original(input, init);
+            const index = injected++;
+            if (index === 8) {
+                url.searchParams.set('pageToken', startCursor!);
+                const actual = await original(url, init);
+                const page = await actual.json<object>();
+                return Response.json({ ...page, changes: [] });
+            }
+            const change = changeKind === 'removed'
+                ? { changeType: 'file', fileId: 'file-a1', removed: true }
+                : { changeType: 'file', fileId: 'file-a1', removed: false, file: {
+                    id: 'file-a1', name: 'f1.txt', mimeType: 'text/plain', parents: ['folder-a-sub'], version: '1', trashed: false, explicitlyTrashed: false,
+                } };
+            return Response.json({ changes: index === 0 ? [change] : [], nextPageToken: `race-${index + 1}` });
+        });
+        await refreshIndex();
+        expect(injected).toBe(8);
+        const moved = await callWorker('/webdav/a/sub/f1.txt', { method: 'MOVE', headers: { Destination: ORIGIN + '/webdav/a/sub/renamed.txt' } });
+        expect(moved.status).toBe(201);
+        await runAlarm();
+        expect(injected).toBe(9);
+        expect((await callWorker('/webdav/a/sub/f1.txt')).status).toBe(404);
+        const renamed = await callWorker('/webdav/a/sub/renamed.txt');
+        expect(renamed.status).toBe(200);
+        await renamed.body?.cancel();
+        await drive.handle('https://www.googleapis.com/drive/v3/files/file-a1', {
+            method: 'PATCH', headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'external.txt' }),
+        });
+        await refreshIndex();
+        const external = await callWorker('/webdav/a/sub/external.txt');
+        expect(external.status).toBe(200);
+        await external.body?.cancel();
+    });
+});
+
+describe('SyncIndex write notification recovery', () => {
+    it.each(['unavailable', 'lost-reply'] as const)('preserves Drive success and retries the index idempotently when %s', async mode => {
+        const before = await getGraphRootEtag();
+        const namespace = (env as Env).SYNC_INDEX!;
+        const operationIds: string[] = [];
+        const wrapped = {
+            idFromName: (name: string) => namespace.idFromName(name),
+            get: (id: DurableObjectId) => ({
+                fetch: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+                    const forwarded = new Request(input, init);
+                    if (new URL(forwarded.url).pathname === '/mutate') {
+                        operationIds.push((await forwarded.clone().json<{ operationId: string }>()).operationId);
+                        if (mode === 'unavailable') return new Response(null, { status: 503 });
+                        const committed = await namespace.get(id).fetch(forwarded);
+                        if (operationIds.length === 1) {
+                            await committed.body?.cancel();
+                            return new Response(null, { status: 503 });
+                        }
+                        return committed;
+                    }
+                    return namespace.get(id).fetch(forwarded);
+                },
+            }),
+        } as unknown as DurableObjectNamespace;
+        const bindings = { ...env, SYNC_INDEX: wrapped } as Env;
+        const response = await callWorker('/webdav/a/sub/confirmed.txt', { method: 'PUT', body: 'confirmed' }, bindings);
+        expect(response.status).toBe(201);
+        expect(operationIds).toHaveLength(2);
+        expect(operationIds[0]).toBe(operationIds[1]);
+        expect(drive.children('folder-a-sub').filter(file => file.name === 'confirmed.txt')).toHaveLength(1);
+        if (mode === 'unavailable') await runAlarm();
+        expect(parseGen(await getGraphRootEtag()).gen).toBe(parseGen(before).gen + 1);
+        const readable = await callWorker('/webdav/a/sub/confirmed.txt');
+        expect(readable.status).toBe(200);
+        await readable.body?.cancel();
+    });
+});
+
+describe('SyncIndex snapshot recovery', () => {
+    it('rebuilds legacy topology once and replaces its epoch', async () => {
         const root1 = await getGraphRootEtag();
-        const stub = (env as Env).SYNC_INDEX!.get((env as Env).SYNC_INDEX!.idFromName('sync:root'));
-        await runInDurableObject(stub, (_instance, state) => {
+        await runInDurableObject(syncStub(), (_instance, state) => {
             state.storage.sql.exec("DELETE FROM sync_meta WHERE key NOT IN ('config_root_id', 'resolved_root_id', 'page_token', 'epoch', 'gen_seq', 'last_poll_at')");
         });
         await abortAllDurableObjects();
-
         const spy = vi.spyOn(drive, 'handle');
         const root2 = await getGraphRootEtag();
         expect(parseGen(root2).epoch).not.toBe(parseGen(root1).epoch);
-        expect(spy.mock.calls.some(([input]) => new URL(String(input)).pathname === '/drive/v3/files')).toBe(true);
+        expect(spy.mock.calls.some(([input]) => requestUrl(input).pathname === '/drive/v3/files')).toBe(true);
         spy.mockClear();
         expect(await getGraphRootEtag()).toBe(root2);
-        expect(spy.mock.calls.some(([input]) => new URL(String(input)).pathname === '/drive/v3/files')).toBe(false);
+        expect(spy.mock.calls.some(([input]) => requestUrl(input).pathname === '/drive/v3/files')).toBe(false);
     });
 
-    it.each([400, 410] as const)('re-seeds with a new epoch when injected changes.list returns %s', async status => {
-        let now = 1_700_000_000_000;
-        vi.spyOn(Date, 'now').mockImplementation(() => now);
-        const root1 = await getGraphRootEtag();
-        const { epoch: epoch1 } = parseGen(root1);
-
+    it.each([400, 410])('rebuilds for a confirmed rejected change cursor (%s)', async status => {
+        const before = await getGraphRootEtag();
         const original = drive.handle.bind(drive);
-        let injected = false;
+        let rejected = false;
         vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
-            if (!injected && String(input).includes('/drive/v3/changes?')) {
-                injected = true;
-                return Response.json({ error: { message: 'Injected change cursor rejection' } }, { status });
+            if (!rejected && requestUrl(input).pathname === '/drive/v3/changes') {
+                rejected = true;
+                return Response.json({ error: { message: 'Injected invalid change cursor', errors: [{ reason: 'invalid', location: 'pageToken' }] } }, { status });
             }
             return original(input, init);
         });
-        drive.add({ id: 'recovered-file', name: 'recovered.txt', mimeType: 'text/plain', size: 1, content: new Uint8Array([1]), parents: ['folder-a'] });
-
-        now += SYNC_POLL_INTERVAL_MS;
-        const root2 = await getGraphRootEtag();
-        const { epoch: epoch2, gen: gen2 } = parseGen(root2);
-        expect(epoch2).not.toBe(epoch1);
-        expect(gen2).toBe(1);
-        expect((await propfindTree('/webdav/a/')).names).toContain('recovered.txt');
+        await refreshIndex();
+        expect(parseGen(await getGraphRootEtag()).epoch).not.toBe(parseGen(before).epoch);
     });
 
-    it('re-seeds with a new epoch when DO storage is wiped and evicted', async () => {
+    it('rebuilds after storage loss and eviction', async () => {
         const root1 = await getGraphRootEtag();
-        const { epoch: epoch1 } = parseGen(root1);
-
-        const stub = (env as Env).SYNC_INDEX!.get((env as Env).SYNC_INDEX!.idFromName('sync:root'));
-        await runInDurableObject(stub, async (_instance, state) => {
-            await state.storage.deleteAll();
-        });
+        await runInDurableObject(syncStub(), (_instance, state) => state.storage.deleteAll());
         await abortAllDurableObjects();
-
-        const root2 = await getGraphRootEtag();
-        const { epoch: epoch2, gen: gen2 } = parseGen(root2);
-        expect(epoch2).not.toBe(epoch1);
-        expect(gen2).toBe(1);
+        expect(parseGen(await getGraphRootEtag()).epoch).not.toBe(parseGen(root1).epoch);
     });
 
-    it('preserves cursor on persistent 503 and catches up on subsequent poll', async () => {
-        let now = 1_700_000_000_000;
-        vi.spyOn(Date, 'now').mockImplementation(() => now);
-        const root1 = await getGraphRootEtag();
-        drive.add({ id: 'queued-file', name: 'queued.txt', mimeType: 'text/plain', size: 1, content: new Uint8Array([2]), parents: ['folder-a'] });
-
-        const original = drive.handle.bind(drive);
-        let failChanges = true;
-        vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
-            if (failChanges && String(input).includes('/drive/v3/changes?')) {
-                return new Response(JSON.stringify({ error: { message: 'Temporary error' } }), {
-                    status: 503,
-                    headers: { 'Retry-After': '0' },
-                });
-            }
-            return original(input, init);
-        });
-
-        now += SYNC_POLL_INTERVAL_MS;
-        const failedRes = await callWorker('/graph/v1.0/me/drives');
-        expect(failedRes.status).toBe(503);
-
-        failChanges = false;
-        const root2 = await getGraphRootEtag();
-        expect(parseGen(root2).gen).toBeGreaterThan(parseGen(root1).gen);
-        expect((await propfindTree('/webdav/a/')).names).toContain('queued.txt');
-    });
-
-    it.each(['revoked', 'trashed'] as const)('surfaces 404 cleanly when custom ROOT_ID is %s externally', async mode => {
-        let now = 1_700_000_000_000;
-        vi.spyOn(Date, 'now').mockImplementation(() => now);
-        drive.add({ id: 'space-lost', name: 'Space', mimeType: FOLDER, parents: ['root'] });
-        const customEnv = { ...env, ROOT_ID: 'space-lost' } as unknown as Env;
-
-        await getGraphRootEtag(customEnv);
-        if (mode === 'revoked') {
-            const original = drive.handle.bind(drive);
-            vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
-                const url = new URL(typeof input === 'string' ? input : input instanceof Request ? input.url : input.href);
-                if (url.pathname === '/drive/v3/files/space-lost') return new Response(null, { status: 404 });
-                return original(input, init);
-            });
-        } else {
-            await drive.handle('https://www.googleapis.com/drive/v3/files/space-lost', {
-                method: 'PATCH',
-                headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' },
-                body: JSON.stringify({ trashed: true }),
-            });
-        }
-
-        now += SYNC_POLL_INTERVAL_MS;
-        expect((await callWorker('/graph/v1.0/me/drives', {}, customEnv)).status).toBe(404);
-    });
-});
-
-describe('SyncIndex cache-generation pinning and race prevention', () => {
-    it('prevents an in-flight PROPFIND from pairing a newer folder ETag with an older listing', async () => {
+    it('pins the starting directory ETag while a concurrent PUT completes', async () => {
         await getGraphRootEtag();
-        const beforeAEtag = await getFolderEtag('/webdav/a/');
-
-        let resolveListStarted!: () => void;
-        const listStarted = new Promise<void>(resolve => { resolveListStarted = resolve; });
-        let releaseList!: () => void;
-        const listGate = new Promise<void>(resolve => { releaseList = resolve; });
-
+        const before = await getFolderEtag('/webdav/a/');
+        let started!: () => void;
+        const startedPromise = new Promise<void>(resolve => { started = resolve; });
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => { release = resolve; });
         const original = drive.handle.bind(drive);
         let intercepted = false;
         vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
-            const url = String(input);
-            if (!intercepted && url.includes('/drive/v3/files?') && url.includes('orderBy=') && url.includes('folder-a')) {
+            const url = requestUrl(input);
+            if (!intercepted && url.pathname === '/drive/v3/files' && url.searchParams.get('q')?.includes("'folder-a'")) {
                 intercepted = true;
                 const snapshot = await original(input, init);
-                const snapshotBody = await snapshot.text();
-                resolveListStarted();
-                await listGate;
-                return new Response(snapshotBody, { status: snapshot.status, headers: snapshot.headers });
+                const text = await snapshot.text();
+                started();
+                await gate;
+                return new Response(text, { status: snapshot.status, headers: snapshot.headers });
             }
             return original(input, init);
         });
-
-        const directEnv = { ...env } as Env;
-        const inflightPropfind = propfindTree('/webdav/a/', '1', directEnv);
-        await listStarted;
-
-        // Complete a concurrent PUT inside /a/ while PROPFIND Depth: 1's files.list is suspended.
-        const putRes = await callWorker('/webdav/a/concurrent.txt', { method: 'PUT', body: 'new-bytes' }, directEnv);
-        expect(putRes.status).toBe(201);
-
-        releaseList();
-        const inflightResult = await inflightPropfind;
-        expect(inflightResult.status).toBe(207);
-        // The in-flight response keeps the starting ETag matching its pre-PUT listing.
-        expect(inflightResult.etags.get('/webdav/a/')).toBe(beforeAEtag);
-        expect(inflightResult.names).not.toContain('concurrent.txt');
-
-        // Next PROPFIND sees the bumped generation, misses the old cached listing, and returns fresh state.
-        const nextResult = await propfindTree('/webdav/a/', '1');
-        expect(nextResult.status).toBe(207);
-        expect(parseGen(nextResult.etags.get('/webdav/a/')!).gen).toBeGreaterThan(parseGen(beforeAEtag).gen);
-        expect(nextResult.names).toContain('concurrent.txt');
-    });
-
-    it('invalidates cached listings on external changes as soon as the 30s poll runs', async () => {
-        let now = 1_700_000_000_000;
-        vi.spyOn(Date, 'now').mockImplementation(() => now);
-        const first = await propfindTree('/webdav/a/', '1');
-        expect(first.names).not.toContain('late-ext.txt');
-
-        drive.add({ id: 'late-ext', name: 'late-ext.txt', mimeType: 'text/plain', size: 4, content: new Uint8Array([1, 2, 3, 4]), parents: ['folder-a'] });
-
-        // Within 30s throttle window, cached listing and ETag remain pinned.
-        now += SYNC_POLL_INTERVAL_MS - 1;
-        const cached = await propfindTree('/webdav/a/', '1');
-        expect(cached.etags.get('/webdav/a/')).toBe(first.etags.get('/webdav/a/'));
-        expect(cached.names).not.toContain('late-ext.txt');
-
-        // After 30s, changes.list bumps folder-a's generation and bypasses the old cache entry.
-        now += 1;
-        const refreshed = await propfindTree('/webdav/a/', '1');
-        expect(parseGen(refreshed.etags.get('/webdav/a/')!).gen).toBeGreaterThan(parseGen(first.etags.get('/webdav/a/')!).gen);
-        expect(refreshed.names).toContain('late-ext.txt');
+        const bindings = { ...env } as Env;
+        const inflight = propfindTree('/webdav/a/', '1', bindings);
+        await startedPromise;
+        try {
+            expect((await callWorker('/webdav/a/concurrent.txt', { method: 'PUT', body: 'new-bytes' }, bindings)).status).toBe(201);
+        } finally {
+            release();
+        }
+        const older = await inflight;
+        expect(older.status).toBe(207);
+        expect(older.etags.get('/webdav/a/')).toBe(before);
+        expect(older.names).not.toContain('concurrent.txt');
+        const after = await propfindTree('/webdav/a/', '1');
+        expect(parseGen(after.etags.get('/webdav/a/')!).gen).toBeGreaterThan(parseGen(before).gen);
+        expect(after.names).toContain('concurrent.txt');
     });
 });

@@ -1,7 +1,8 @@
+import { env } from 'cloudflare:test';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { FOLDER, ORIGIN, type Mutation, recordMutations, seedStandardDrive } from '../support/client';
+import { AUTH, FOLDER, ORIGIN, type Mutation, recordMutations, seedStandardDrive } from '../support/client';
 import type { MockDrive } from '../support/mock-drive';
-import { request, useMockDrive } from '../support/worker';
+import { invokeWorker, request, useMockDrive } from '../support/worker';
 
 const fixture = useMockDrive(seedStandardDrive);
 let drive: MockDrive;
@@ -248,7 +249,7 @@ describe('recoverable overwrite operations', () => {
 });
 
 describe('MOVE / COPY destructive-operation guards', () => {
-	it.each(['MOVE', 'COPY'])('%s protects an identical Drive ID resolved through a different path', async method => {
+	it.each(['MOVE', 'COPY'])('%s protects an identical Drive ID returned by legacy path resolution', async method => {
 		const handle = drive.handle.bind(drive);
 		const mutations: string[] = [];
 		vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
@@ -265,7 +266,11 @@ describe('MOVE / COPY destructive-operation guards', () => {
 			}
 			return response;
 		});
-		expect((await overwrite(method)).status).toBe(method === 'MOVE' ? 204 : 403);
+		const response = await invokeWorker({ ...env, SYNC_INDEX: undefined } as unknown as Env, '/webdav/a.txt', {
+			method,
+			headers: { ...AUTH, Destination: ORIGIN + '/webdav/dest.txt' },
+		});
+		expect(response.status).toBe(method === 'MOVE' ? 204 : 403);
 		expect(mutations).toEqual([]);
 		expect(drive.findById('file-a')?.name).toBe('a.txt');
 		expect(drive.findById('file-dest')?.trashed).not.toBe(true);
@@ -436,14 +441,6 @@ describe('folder COPY (RFC 4918)', () => {
 		fileB.content = new TextEncoder().encode('hello-b');
 		fileB.size = 7;
 
-		await request('/webdav/docs/', {
-			method: 'PROPPATCH',
-			body: '<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:test"><D:set><D:prop><X:folderTag>shallow-val</X:folderTag><D:getlastmodified>Mon, 04 Mar 2024 05:06:07 GMT</D:getlastmodified></D:prop></D:set><D:remove><D:prop><D:displayname/></D:prop></D:remove></D:propertyupdate>',
-		});
-		await request('/webdav/docs/b%20%26%20c.txt', {
-			method: 'PROPPATCH',
-			body: '<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:test"><D:set><D:prop><X:fileTag>leaf-val</X:fileTag></D:prop></D:set></D:propertyupdate>',
-		});
 
 		drive.add({
 			id: 'file-deep',
@@ -457,6 +454,16 @@ describe('folder COPY (RFC 4918)', () => {
 		drive.add({ id: 'file-pwd', name: '.password', mimeType: 'text/plain', parents: ['folder-docs'], content: new Uint8Array([1]), size: 1 });
 		drive.add({ id: 'gdoc-hidden', name: 'Workspace Doc', mimeType: 'application/vnd.google-apps.document', parents: ['folder-docs'] });
 		drive.add({ id: 'shortcut-hidden', name: 'Link', mimeType: 'application/vnd.google-apps.shortcut', parents: ['folder-sub'] });
+
+		await request('/webdav/docs/', {
+			method: 'PROPPATCH',
+			body: '<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:test"><D:set><D:prop><X:folderTag>shallow-val</X:folderTag><D:getlastmodified>Mon, 04 Mar 2024 05:06:07 GMT</D:getlastmodified></D:prop></D:set><D:remove><D:prop><D:displayname/></D:prop></D:remove></D:propertyupdate>',
+		});
+		await request('/webdav/docs/b%20%26%20c.txt', {
+			method: 'PROPPATCH',
+			body: '<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:test"><D:set><D:prop><X:fileTag>leaf-val</X:fileTag></D:prop></D:set></D:propertyupdate>',
+		});
+
 	}
 
 	it.each(['1', 'invalid', ''])('rejects invalid Depth "%s" on COPY with 400 before any mutation', async depth => {
@@ -487,7 +494,6 @@ describe('folder COPY (RFC 4918)', () => {
 		{ mode: 'overwrite-folder', expectedStatus: 204 },
 		{ mode: 'overwrite-file', expectedStatus: 204 },
 	] as const)('Depth: 0 shallow copies folder metadata and properties without batching or children ($mode -> $expectedStatus)', async ({ mode, expectedStatus }) => {
-		await seedRichDocsTree();
 		const destName = `shallow-${mode}-${crypto.randomUUID()}`;
 		const destination = mode === 'overwrite-file' ? `/webdav/${destName}` : `/webdav/${destName}/`;
 		const targetId = mode === 'new' ? undefined : `target-${crypto.randomUUID()}`;
@@ -497,6 +503,7 @@ describe('folder COPY (RFC 4918)', () => {
 		} else if (mode === 'overwrite-file') {
 			drive.add({ id: targetId!, name: destName, mimeType: 'text/plain', parents: ['root'], content: new Uint8Array([9]), size: 1 });
 		}
+		await seedRichDocsTree();
 		const batches = spyBatches();
 		const res = await request('/webdav/docs/', {
 			method: 'COPY',
@@ -527,12 +534,12 @@ describe('folder COPY (RFC 4918)', () => {
 	});
 
 	it('Depth: infinity copies full nested tree, bytes, and dead properties while skipping hidden items', async () => {
-		await seedRichDocsTree();
 		const targetName = 'target-' + crypto.randomUUID();
 		drive.add({ id: 'old-tree', name: targetName, mimeType: FOLDER, parents: ['root'] });
 		drive.add({ id: 'old-sub', name: 'nested', mimeType: FOLDER, parents: ['old-tree'] });
 		drive.add({ id: 'old-leaf', name: 'keep.bin', mimeType: 'application/octet-stream', parents: ['old-sub'], content: new Uint8Array([1, 2]), size: 2 });
 		drive.add({ id: 'old-trash', name: 'already-trashed', mimeType: 'text/plain', parents: ['old-tree'], trashed: true });
+		await seedRichDocsTree();
 		expect((await request(`/webdav/${targetName}/nested/keep.bin`, { method: 'HEAD' })).status).toBe(200);
 
 		const batches = spyBatches();

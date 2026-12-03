@@ -66,15 +66,15 @@
 
 设计文档：[协议边界](docs/ocis-compatibility.md)。参考探测证据：[探测报告](docs/ocis-probe-report.md)；锁定源码合同与 fixtures：[客户端合同](docs/ocis-client-contracts.json)。
 
-目标客户端：ownCloud Desktop 7.1.1（Linux/Windows）、OpenCloud Android 1.3.1、rclone 1.76.0（兼容参照 Cyberduck CLI 9.6.0、ownCloud CLI 6.0.3）。
+目标客户端：ownCloud Desktop 7.1.1（Linux/Windows）、rclone 1.76.0（兼容参照 Cyberduck CLI 9.6.0、ownCloud CLI 6.0.3）。
 
 - [x] **OC-02：基于锁定源码与上游测试核定目标客户端协议合同与精确 fixtures**
-  - 已完成 `owncloud/client@9525d7331115d04ab0dd7646db3d0c084c7a1599`（含 `OAIDrive.cpp`）与 `opencloud-eu/android@958f6a8c4142f621989f616b66d3906f08ddc669` 的定向源码及上游单测 fixtures 审计，消除无 GUI 沙箱阻塞，结果固化至 [docs/ocis-client-contracts.json](docs/ocis-client-contracts.json)、[docs/ocis-compatibility.md](docs/ocis-compatibility.md) 与 [docs/ocis-probe-report.md](docs/ocis-probe-report.md)；真机运行时抓包与浏览器/Custom Tabs 交互验证已并入 `OC-10` Staging 联调。
-  - 核定关键边界：单实例 Worker 对 `/.well-known/webfinger` 返回 `404`（Desktop/Android 均直接回退单实例 OIDC 发现）；OIDC discovery 需支持 `none`（Android `OpenCloudAndroid` 公有客户端）、省略 `registration_endpoint` 并采用 `RS256` 签发 `id_token`；`/oauth/token` 需含 `expires_in` 与含身份 claim 的 `id_token`；`status.php` 需非空 `version` + `productversion`；`capabilities` 保持 `core.webdav-root="webdav"` 与小写 `checksums`，显式关闭 `files_sharing.api_enabled`/`public.enabled` 并提供 `spaces.projects: false`；Graph `/me/drives` 需同步填充顶层 `eTag` 与 `root.eTag` 且 `root.webDavUrl` 用字面 `$` 且无尾斜杠；`PROPFIND` 需 `application/xml; charset=utf-8` 与 `oc:has-preview` `"1"`/`"0"`；TUS 宣告 `checksum` 扩展、`HEAD` 容忍省略 `Tus-Resumable`、带体 `POST`/`PATCH` 经 Web Crypto 校验 `Upload-Checksum`（`460`）、`PUT`/TUS `POST` 校验 `OC-Checksum`，且两端原生将 `If-Match` `412` 映射为冲突。
+  - 已完成 `owncloud/client@9525d7331115d04ab0dd7646db3d0c084c7a1599`（含 `OAIDrive.cpp`）的定向源码及上游单测 fixtures 审计，消除无 GUI 沙箱阻塞，结果固化至 [docs/ocis-client-contracts.json](docs/ocis-client-contracts.json)、[docs/ocis-compatibility.md](docs/ocis-compatibility.md) 与 [docs/ocis-probe-report.md](docs/ocis-probe-report.md)；真机运行时抓包与浏览器交互验证已并入 `OC-10` Staging 联调。
+  - 核定关键边界：单实例 Worker 对 `/.well-known/webfinger` 返回 `404`（Desktop 直接回退单实例 OIDC 发现）；OIDC discovery 需省略 `registration_endpoint` 并采用 `RS256` 签发 `id_token`；`/oauth/token` 需含 `expires_in` 与含身份 claim 的 `id_token`；`status.php` 需非空 `version` + `productversion`；`capabilities` 保持 `core.webdav-root="webdav"` 与小写 `checksums`，显式关闭 `files_sharing.api_enabled`/`public.enabled` 并提供 `spaces.projects: false`；Graph `/me/drives` 需同步填充顶层 `eTag` 与 `root.eTag` 且 `root.webDavUrl` 用字面 `$` 且无尾斜杠；`PROPFIND` 需 `application/xml; charset=utf-8` 与 `oc:has-preview` `"1"`/`"0"`；TUS 宣告 `checksum` 扩展、`HEAD` 容忍省略 `Tus-Resumable`、带体 `POST`/`PATCH` 经 Web Crypto 校验 `Upload-Checksum`（`460`）、`PUT`/TUS `POST` 校验 `OC-Checksum`，且 Desktop 原生将 `If-Match` `412` 映射为冲突。
 
 - [x] **OC-03：实现 Cloudflare Access + 薄 OAuth/OIDC 适配器**
   - 实现 `/.well-known/webfinger` 单实例 `404`（保留 `/.well-known/` 前缀占用校验）、OIDC discovery（支持 `client_secret_basic`/`client_secret_post`/`none`，省略 `registration_endpoint`，`id_token_signing_alg_values_supported: ["RS256"]`）、`/oauth/authorize`（仅该路径受 Cloudflare Access 保护，Worker 校验 `Cf-Access-Jwt-Assertion` 与 `CF_ACCESS_AUD`/Access JWKS）、`/oauth/token`（返回 `expires_in` 与带 `preferred_username`/`email`/`sub` 的 `id_token`）、`/oauth/userinfo`、`/oauth/jwks`。
-  - 支持 PKCE `S256`、短效一次性授权码及客户端/回调白名单绑定（Desktop 机密客户端 `127.0.0.1`/`localhost` 变端口、Android 公有客户端 `OpenCloudAndroid` `oc://android.opencloud.eu`）；Auth DO 保存 opaque `access_token` 与可撤销、可重复使用的 `refresh_token`。
+  - 支持 PKCE `S256`、短效一次性授权码及客户端/回调白名单绑定（Desktop 机密客户端 `127.0.0.1`/`localhost` 变端口）；Auth DO 保存 opaque `access_token` 与可撤销、可重复使用的 `refresh_token`。
   - 使用 Worker Secret 中的静态 `RS256` 非对称密钥（固定 `kid`）签发 `id_token`；在其余路径保留 `USERS` Basic Auth，并明确共享 `ROOT_ID` 的视图语义；`/oauth/*` 路由随 Cloudflare Access 配置（如 `CF_ACCESS_AUD`）存在而自动启用，未配置时仅运行 HTTP Basic `USERS` 模式。
 
 - [x] **OC-04：实现引导发现、OCS 与单 personal Space**
@@ -89,16 +89,16 @@
 
 - [x] **OC-06：在现有 DO TUS 基础上补齐 oCIS 上传需求**
   - 将 `TusUpload` DO 从当前 `1 MiB` 整块 `pending` 落盘重构为 `5A`（单次发往 Google 上限 `10 MiB` 的 256 KiB 整倍数，SQLite 仅存 `< 256 KiB` `tail` 与 `inflight` 恢复标记，崩溃时通过 `bytes */<total>` 对齐 Drive 真实偏移）。
-  - 补齐 `creation-with-upload`（POST 带首块）、两类 `filename` 路径解析（Desktop 相对全路径 vs Android basename）、浮点 `mtime` / `X-OC-Mtime` 协调、按 `14A` 宽松解析 `Upload-Metadata`（核心字段严格校验；容忍尾逗号与 Cyberduck 9.6.0 明文 `filetype`，非法 `filetype` 回退 `application/octet-stream`，忽略未使用未知 key）、独立于公告块大小的请求上限；TUS `OPTIONS`/响应宣告 `Tus-Extension: creation,creation-with-upload,checksum` 与 `Tus-Checksum-Algorithm: sha1,md5,sha256`（仍不宣告 `termination`/`expiration`），`HEAD` 容忍省略 `Tus-Resumable`（Desktop 续传行为），并在带体 `POST`/`PATCH` 落盘/发往 Drive 前用原生 Web Crypto 校验分块 `Upload-Checksum`（不匹配返回 `460`）。
-  - 利用 Google Drive 最终提交返回的原生摘要字段校验客户端声明的 whole-file `checksum`（及 TUS `POST` / 普通 `PUT` 的 `OC-Checksum` 头）；已于 2026-11-24 实测 `resumable` 终块 `200` 与 `multipart`/`media`/0 字节截断均立刻返回匹配的 `md5Checksum`/`sha1Checksum`/`sha256Checksum`；仅元数据创建空文件 `POST /drive/v3/files` 只返回 `md5Checksum`，故 0 字节上传直接在 Worker 侧比对空字节摘要常量；不匹配时新建文件移入回收站并返回 `400`/`460`（触发 Android 立即清理 TUS 状态）、覆盖文件返回 `400`/`460` 并由 Drive Revisions 兜底；处理条件覆盖（`If-Match` 失配按标准返回 `412 Precondition Failed`，`#11`，不照搬 oCIS 8.2.3 的 `409`），并在完成响应返回实际 `ETag`/`OC-FileID`/`OC-Perm`；上传完成后立即清理 DO 状态与闹钟（`deleteAll()` + `deleteAlarm()`，`13B`），后续 `HEAD`/`PATCH` 返回 `404`（与 TUS 规范及 oCIS 8.2.3 一致），0 字节 `POST` 免建 DO，24h 闹钟仅清理未完成孤儿会话。
-  - 通过实际 Worker 兼容层验证 `10,000,000` 字节 POST（余 `38,528` mod 256 KiB）、Android `10,240,000` 字节块（余 `16,384` mod 256 KiB）及 10 MiB / 不规则 / 变块续传的跨块对齐与尾块持久恢复。
+  - 补齐 `creation-with-upload`（POST 带首块）、`filename` 路径解析（basename 或 Desktop 相对路径）、浮点 `mtime` / `X-OC-Mtime` 协调、按 `14A` 宽松解析 `Upload-Metadata`（核心字段严格校验；容忍尾逗号与 Cyberduck 9.6.0 明文 `filetype`，非法 `filetype` 回退 `application/octet-stream`，忽略未使用未知 key）、独立于公告块大小的请求上限；TUS `OPTIONS`/响应宣告 `Tus-Extension: creation,creation-with-upload,checksum` 与 `Tus-Checksum-Algorithm: sha1,md5,sha256`（仍不宣告 `termination`/`expiration`），`HEAD` 容忍省略 `Tus-Resumable`（Desktop 续传行为），并在带体 `POST`/`PATCH` 落盘/发往 Drive 前用原生 Web Crypto 校验分块 `Upload-Checksum`（不匹配返回 `460`）。
+  - 利用 Google Drive 最终提交返回的原生摘要字段校验客户端声明的 whole-file `checksum`（及 TUS `POST` / 普通 `PUT` 的 `OC-Checksum` 头）；已于 2026-11-24 实测 `resumable` 终块 `200` 与 `multipart`/`media`/0 字节截断均立刻返回匹配的 `md5Checksum`/`sha1Checksum`/`sha256Checksum`；仅元数据创建空文件 `POST /drive/v3/files` 只返回 `md5Checksum`，故 0 字节上传直接在 Worker 侧比对空字节摘要常量；不匹配时新建文件移入回收站并返回 `400`/`460`、覆盖文件返回 `400`/`460` 并由 Drive Revisions 兜底；处理条件覆盖（`If-Match` 失配按标准返回 `412 Precondition Failed`，`#11`，不照搬 oCIS 8.2.3 的 `409`），并在完成响应返回实际 `ETag`/`OC-FileID`/`OC-Perm`；上传完成后立即清理 DO 状态与闹钟（`deleteAll()` + `deleteAlarm()`，`13B`），后续 `HEAD`/`PATCH` 返回 `404`（与 TUS 规范及 oCIS 8.2.3 一致），0 字节 `POST` 免建 DO，24h 闹钟仅清理未完成孤儿会话。
+  - 通过实际 Worker 兼容层验证 `10,000,000` 字节 POST（余 `38,528` mod 256 KiB）及 10 MiB / 不规则 / 变块续传的跨块对齐与尾块持久恢复。
   - 已于 2026-11-28 补测真实 Google Drive resumable 恢复与边界契约（确认已完成会话重复 `bytes */<total>` 与末块重放均稳定返回 `200` 及完整 `UPLOAD_RESULT_FIELDS`、offset 跳块返回 `503` 且不毒化会话、未知 `upload_id` 返回 `404`、`bytes */<错误总长>` 返回 `308` 不毒化、空建/续传/`multipart` 均剥离 MIME 参数、`PATCH ?uploadType=resumable` 覆盖对非 `application/octet-stream` 更新 `mimeType`、以及 `PATCH ?uploadType=media` 后接 `modifiedTime` 更新保留 `headRevisionId` 与三项摘要），并已同步对齐 `MockDrive` 与 [mock-drive.md](test/support/mock-drive.md)。
 
 - [x] **OC-07：按矩阵验收统一路由与 DAV 语义**
   - 实现并验收统一路由（`9.3`）：通用 WebDAV 默认 `/webdav/`（校验 `WEBDAV_PATH` 不与 `/` 或 oCIS 保留前缀冲突）、常驻 `/dav/spaces/<spaceId>/...`、`/remote.php/webdav/...`、`/remote.php/dav/files/<username>/...`，单次段解码、`$`/`%24` 等价、全站缺父统一返回 409（`9.2B`）、全站非 TUS `PATCH` 统一返回 405（`9.1A`）。
   - 验收 `4A-1` 统一 v3 ETag（`GET`/`HEAD`/`PROPFIND` 共用 `headRevisionId`、`revisions/{headRevisionId}?alt=media` 不可变读取与实时 `If-Range`）、`PROPFIND` `Content-Type: application/xml; charset=utf-8`、`Prefer: return=minimal`、`oc:*` 属性（含 `10.2A` `oc:checksums` 真实摘要动态计算与 `PROPPATCH` 静默忽略、非空 `oc:permissions`、`oc:has-preview` `"1"`/`"0"`）、`7A` 原生文档过滤；验收 `PUT`/`TUS` `If-Match` 失配返回 `412`（`#11`）、`PUT` `OC-Checksum` 校验（`400`）及 `8B` 文件夹 COPY（`Depth: 0` / `infinity` 与预算上限）。
 
-- [x] **OC-08：实现 Android 预览代理**
+- [x] **OC-08：实现预览代理**
   - 已于 2026-11-28 实测 Google Drive `thumbnailLink`（确认实盘返回 `https://lh3.googleusercontent.com/drive-storage/...=s220` 直出 `200 image/png` 且带/不带 Bearer 均可访问、未知 `/drive-storage/` 路径返回 `400 text/html`、覆写内容会推进 `thumbnailVersion` 并轮换链接、文本文件异步生成缩略图而二进制文件/文件夹无缩略图），并已将契约建模至 `MockDrive` 与 [mock-drive.md](test/support/mock-drive.md)。
   - 支持认证 DAV GET `?preview=1` 及 `x/y/c` 参数校验（`x`/`y` 为 `1..4096`、`c` 最长 512 且非空失配时绕过 30s 叶子缓存）与一致的 `oc:has-preview` 属性（仅对可见文件的有效 `https://` `thumbnailLink` 返回 `"1"`，否则 `"0"`）。
   - 由 Worker 无状态流式代理请求 Drive `thumbnailLink`（当前不附带 Google 访问令牌（实测预签名链接免鉴权）、最多跟随 2 跳受信任 Google HTTPS 重定向、前置 `If-None-Match` `304` 短路、校验非 SVG `image/*` 并直接流式透传且不做 Worker 内存缓冲/上限与自动重试、不回退原文件字节、不向客户端暴露 Google URL），复用现有 30s 元数据缓存并返回客户端缓存头（`Cache-Control: private, max-age=300`、`ETag`、`Vary: Authorization`），按语义映射 `404`/`429`/`502`。
@@ -108,7 +108,7 @@
   - [Worker 故障测试](test/worker/tus.test.ts) 覆盖 Drive 已接收数据或已提交文件后响应丢失、客户端确认丢失、offset 冲突、部分确认及限流。验证 `HEAD` 与 Drive `Range` 恢复到正确偏移、按不同块大小续传、已确认字节不重发，并通过 DAV 下载校验 SHA-256。Drive 已提交但响应体中断时，保留会话供 `HEAD` 重新获取提交结果。
 
 - [ ] **OC-10：多端实机同步与真实部署验收**
-  - 通过 Staging Worker + `wrangler tail`/脱敏日志完成 Linux/Windows Desktop 7.1.1 双向同步（含单实例 WebFinger `404` 回退、实际 OAuth 回环、轮询节奏与 VFS）及 OpenCloud Android 1.3.1 上传/下载/预览/Custom Tabs 登录实机流量采集与验收，保留 rclone 回归。
+  - 通过 Staging Worker + `wrangler tail`/脱敏日志完成 Linux/Windows Desktop 7.1.1 双向同步（含单实例 WebFinger `404` 回退、实际 OAuth 回环、轮询节奏与 VFS），保留 rclone 回归。
   - 在真实部署的 Cloudflare 环境中实测超过单次入口上限的大文件上传及 DO 请求/存储成本。
 
 - [ ] **OC-11：固化兼容矩阵与上线文档**

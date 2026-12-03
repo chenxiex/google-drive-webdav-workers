@@ -491,13 +491,15 @@ export class MockDrive {
 		file.parents = nextParents;
 		if (meta.name) file.name = meta.name;
 		if (meta.trashed !== undefined) file.explicitlyTrashed = meta.trashed;
-		if (meta.trashed === false && file.mimeType === FOLDER) {
-			// Live settled behavior: restoring a folder also restores descendants
-			// that had been explicitly trashed before the ancestor was trashed.
-			const restored = new Set([file.id]);
-			for (const parent of restored) for (const child of this.children(parent)) {
-				child.explicitlyTrashed = false;
-				restored.add(child.id);
+		const descendantTrash = new Map<DriveFile, { trashed?: boolean; explicitlyTrashed?: boolean }>();
+		if (meta.trashed !== undefined && file.mimeType === FOLDER && meta.trashed !== file.trashed) {
+			// Drive emits versioned changes for descendants whose Trash flags
+			// change. Restoring also clears a descendant's explicit Trash flag.
+			const descendants = new Set([file.id]);
+			for (const parent of descendants) for (const child of this.children(parent)) {
+				descendantTrash.set(child, { trashed: child.trashed, explicitlyTrashed: child.explicitlyTrashed });
+				if (!meta.trashed) child.explicitlyTrashed = false;
+				descendants.add(child.id);
 			}
 		}
 		if (meta.modifiedTime !== undefined) file.modifiedTime = new Date(meta.modifiedTime).toISOString();
@@ -520,6 +522,12 @@ export class MockDrive {
 			if (meta.modifiedTime === undefined) file.modifiedTime = new Date().toISOString();
 		}
 		this.recordChange(file.id, false);
+		for (const [child, previous] of descendantTrash) {
+			if (child.trashed !== previous.trashed || child.explicitlyTrashed !== previous.explicitlyTrashed) {
+				child.version = (BigInt(child.version ?? '1') + 1n).toString();
+				this.recordChange(child.id, false);
+			}
+		}
 	}
 	private list(url: URL): Response {
 		const q = url.searchParams.get('q') ?? '';

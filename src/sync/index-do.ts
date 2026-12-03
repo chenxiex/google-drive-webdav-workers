@@ -1,755 +1,735 @@
 import { DurableObject } from 'cloudflare:workers';
-import { FOLDER_MIME, isVisibleDriveItem } from '../drive/types';
-import { StatusError, encodeQueryString, errorStatus, escapeQuery } from '../http';
-import { type SyncMutation, folderEtag } from './types';
+import { resolveConfig } from '../config';
+import { DriveOAuthError, getAccessToken, invalidateAccessToken } from '../drive/oauth';
+import { FOLDER_MIME, SYNC_FILE_FIELDS, isVisibleDriveItem } from '../drive/types';
+import { errorStatus } from '../http';
+import { type IndexedPathItem, type SyncFile, type SyncMutation, folderEtag } from './types';
 
-export { type SyncMutation, folderEtag } from './types';
+export const SYNC_POLL_INTERVAL_MS = 150_000;
+export const SYNC_MAX_AGE_MS = 300_000;
+export const SYNC_IDLE_MS = 600_000;
 
-export const SYNC_POLL_INTERVAL_MS = 30_000;
-const MAX_CHANGE_PAGES = 50;
-const SCAN_CONCURRENCY = 6;
-const MAX_RETRIES = 2;
-const MAX_RETRY_DELAY_MS = 1000;
-const CHANGES_FIELDS = 'nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(mimeType,parents,trashed))';
-const INDEX_LIST_FIELDS = 'nextPageToken,incompleteSearch,files(id,mimeType,parents)';
-const INDEX_SCOPE = 'account';
+const ALARM_REQUEST_LIMIT = 8;
+const ALARM_TIME_MS = 10_000;
+const DRIVE_TIMEOUT_MS = 8000;
+const RETRY_MAX_MS = 300_000;
+const MUTATION_HISTORY_MS = 24 * 60 * 60 * 1000;
+const DRIVE = 'https://www.googleapis.com/drive/v3/';
+const STATE_KEY = 'path_index_v2';
 
 interface ItemRow extends Record<string, SqlStorageValue> {
     id: string;
     parent_id: string | null;
-    is_folder: number;
+    name: string;
+    mime_type: string;
+    version: string;
+    trashed: number;
+    explicitly_trashed: number;
     etag_gen: number;
 }
 
-interface MetaRow extends Record<string, SqlStorageValue> {
-    key: string;
-    value: string;
+interface SnapshotState {
+    mountId: string;
+    rootId: string | null;
+    epoch: string;
+    generation: number;
+    localSeq: number;
+    cursor: string | null;
+    publishedAt: number;
+    activeUntil: number;
+    dueAt: number | null;
+    job: RefreshJob | null;
+    issue: { status: number; message: string } | null;
 }
 
-interface DriveChangeFile {
-    mimeType?: string;
-    parents?: string[];
-    trashed?: boolean;
+interface RefreshJob {
+    kind: 'seed' | 'changes';
+    phase: 'start' | 'root' | 'list' | 'changes' | 'verify';
+    rootId: string | null;
+    cursor: string | null;
+    listPage: string | null;
+    retries: number;
+    pages: number;
+    startedAt: number;
 }
 
-interface DriveChange {
-    changeType?: string;
-    fileId?: string;
-    removed?: boolean;
-    file?: DriveChangeFile;
+interface DrivePayload {
+    error?: { error?: string; errors?: Array<{ reason?: string; location?: string }> };
+    startPageToken?: string;
+    nextPageToken?: string;
+    newStartPageToken?: string;
+    incompleteSearch?: boolean;
+    files?: SyncFile[];
+    changes?: Array<{ changeType?: string; fileId?: string; removed?: boolean; file?: SyncFile }>;
 }
 
-interface IndexedItem {
-    id: string;
-    parentId: string | null;
-    isFolder: boolean;
+interface Budget {
+    remaining: number;
+    deadline: number;
+    refreshedToken: boolean;
 }
 
-function generateEpoch(previousEpoch: string): string {
-    for (let attempt = 0; attempt < 8; attempt++) {
-        const bytes = new Uint8Array(4);
-        crypto.getRandomValues(bytes);
-        const candidate = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
-        if (candidate !== previousEpoch) return candidate;
+const ITEM_COLUMNS = 'id, parent_id, name, mime_type, version, trashed, explicitly_trashed, etag_gen';
+const ITEM_VALUES = '?, ?, ?, ?, ?, ?, ?, ?';
+const ITEM_UPDATE = `
+    parent_id = excluded.parent_id, name = excluded.name, mime_type = excluded.mime_type,
+    version = excluded.version, trashed = excluded.trashed, explicitly_trashed = excluded.explicitly_trashed
+`;
+const REQUIRED_COLUMNS = `
+    id TEXT PRIMARY KEY,
+    parent_id TEXT,
+    name TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    version TEXT NOT NULL,
+    trashed INTEGER NOT NULL,
+    explicitly_trashed INTEGER NOT NULL,
+    etag_gen INTEGER NOT NULL
+`;
+
+type ItemTable = 'path_items' | 'path_seed' | 'path_delta';
+
+class DriveFailure extends Error {
+    constructor(
+        readonly status: number,
+        readonly reason: string,
+        readonly retryable: boolean,
+        readonly retryAfter = 0,
+        readonly location?: string,
+    ) {
+        super(`Drive index request failed (${status} ${reason})`);
     }
-    return ((Date.now() >>> 0).toString(16)).padStart(8, '0');
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
-    return new Response(JSON.stringify(body), {
-        status,
-        headers: {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': 'no-store',
-        },
-    });
-}
+class YieldAlarm extends Error {}
 
-function retryDelayMs(attempt: number, retryAfter: string | null): number {
-    if (retryAfter && /^\d+$/.test(retryAfter.trim())) {
-        return Math.min(MAX_RETRY_DELAY_MS, Number(retryAfter.trim()) * 1000);
+function retryAfterMs(value: string | null): number {
+    if (!value) return 0;
+    if (/^\d+$/.test(value)) {
+        const milliseconds = Number(value) * 1000;
+        return Number.isSafeInteger(milliseconds) ? milliseconds : 0;
     }
-    return Math.min(MAX_RETRY_DELAY_MS, 50 * (attempt + 1));
+    return Math.max(0, (Date.parse(value) || 0) - Date.now());
 }
 
-async function fetchDriveJson<T = any>(
-    url: string,
-    accessToken: string,
-    attempt = 0,
-): Promise<{ status: number; ok: boolean; data: T | null }> {
-    const response = await fetch(url, {
-        headers: { Authorization: 'Bearer ' + accessToken },
-    });
-    if (response.status === 401) {
-        await response.body?.cancel().catch(() => undefined);
-        throw new StatusError('Drive unauthorized', 401);
-    }
-    if ((response.status === 429 || response.status >= 500) && attempt < MAX_RETRIES) {
-        const delayMs = retryDelayMs(attempt, response.headers.get('Retry-After'));
-        await response.body?.cancel().catch(() => undefined);
-        if (delayMs > 0) {
-            await new Promise(resolve => setTimeout(resolve, delayMs));
-        }
-        return fetchDriveJson<T>(url, accessToken, attempt + 1);
-    }
-    const data = await response.json<T>().catch(() => null);
-    return { status: response.status, ok: response.ok, data };
+function fileVersion(value: SyncFile['version']): string | null {
+    const text = typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : value;
+    return typeof text === 'string' && /^\d{1,19}$/.test(text) ? text.padStart(19, '0') : null;
 }
 
-function extractDriveError(data: any, fallback: string): string {
-    const message = data?.error?.message;
-    return typeof message === 'string' && message ? message : fallback;
+function indexItem(file: SyncFile, rootAlias: string, rootId: string | null): ItemRow | null {
+    const version = fileVersion(file.version);
+    if (!file.id || typeof file.name !== 'string' || !file.mimeType || version === null
+        || typeof file.trashed !== 'boolean' || typeof file.explicitlyTrashed !== 'boolean') return null;
+    const parent = file.parents?.[0] ?? null;
+    return {
+        id: file.id,
+        parent_id: parent === rootAlias && rootId ? rootId : parent,
+        name: file.name,
+        mime_type: file.mimeType,
+        version,
+        trashed: Number(file.trashed === true),
+        explicitly_trashed: Number(file.explicitlyTrashed === true),
+        etag_gen: 1,
+    };
 }
 
-/**
- * SQLite-backed Durable Object maintaining a lightweight visible folder/file
- * index and Drive changes cursor with selective ancestor ETag bubbling.
- */
-export class SyncIndex extends DurableObject {
-    private queue: Promise<unknown> = Promise.resolve();
-    private loaded = false;
-    private configRootId = '';
-    private resolvedRootId = '';
-    private indexScope = '';
-    private pageToken = '';
-    private epoch = '';
-    private genSeq = 0;
-    private rootEtagGen = 1;
-    private lastPollAt = 0;
+function pathItem(row: ItemRow): IndexedPathItem {
+    return { id: row.id, name: row.name, mimeType: row.mime_type, parentId: row.parent_id };
+}
+
+/** Durable Drive refresh checkpoints and the published, mount-scoped SQLite view. */
+export class SyncIndex extends DurableObject<Env> {
+    private readonly config: ReturnType<typeof resolveConfig>;
+    private running = false;
+    private alarmUpdates: Promise<unknown> = Promise.resolve();
 
     constructor(ctx: DurableObjectState, env: Env) {
         super(ctx, env);
+        this.config = resolveConfig(env);
         this.ctx.storage.sql.exec(`
-            CREATE TABLE IF NOT EXISTS sync_meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
+            CREATE TABLE IF NOT EXISTS sync_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS path_items (${REQUIRED_COLUMNS});
+            CREATE INDEX IF NOT EXISTS path_items_children ON path_items(parent_id, name);
+            CREATE TABLE IF NOT EXISTS path_seed (${REQUIRED_COLUMNS});
+            CREATE TABLE IF NOT EXISTS path_delta (
+                ${REQUIRED_COLUMNS}, removed INTEGER NOT NULL, checked_seq INTEGER, verified INTEGER NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS items (
-                id TEXT PRIMARY KEY,
-                parent_id TEXT,
-                is_folder INTEGER NOT NULL,
-                etag_gen INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_items_parent ON items(parent_id);
-            CREATE TABLE IF NOT EXISTS pending_folders (
-                id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE
-            );
-            CREATE TABLE IF NOT EXISTS seed_items (
-                id TEXT PRIMARY KEY,
-                parent_id TEXT,
-                is_folder INTEGER NOT NULL,
-                etag_gen INTEGER NOT NULL
-            );
+            CREATE TABLE IF NOT EXISTS path_changed_ids (id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS path_local (id TEXT PRIMARY KEY, seq INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS path_mutations (id TEXT PRIMARY KEY, committed_at INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS path_mutations_committed ON path_mutations(committed_at);
         `);
     }
 
-    fetch(request: Request): Promise<Response> {
-        const result = this.queue.then(() => this.handle(request));
-        this.queue = result.catch(() => undefined);
-        return result;
-    }
-
-    private loadFromStorage(): void {
-        const currentEpoch = this.ctx.storage.sql.exec<{ value: string }>(
-            "SELECT value FROM sync_meta WHERE key = 'epoch'",
-        ).toArray()[0]?.value ?? '';
-        if (this.loaded && currentEpoch === this.epoch) return;
-        const rows = this.ctx.storage.sql.exec<MetaRow>('SELECT key, value FROM sync_meta').toArray();
-        const meta = new Map(rows.map(row => [row.key, row.value]));
-        this.configRootId = meta.get('config_root_id') ?? '';
-        this.resolvedRootId = meta.get('resolved_root_id') ?? '';
-        this.indexScope = meta.get('index_scope') ?? '';
-        this.pageToken = meta.get('page_token') ?? '';
-        this.epoch = meta.get('epoch') ?? '';
-        const genSeq = Number(meta.get('gen_seq') ?? '0');
-        this.genSeq = Number.isSafeInteger(genSeq) && genSeq >= 0 ? genSeq : 0;
-        const lastPoll = Number(meta.get('last_poll_at') ?? '0');
-        this.lastPollAt = Number.isFinite(lastPoll) && lastPoll >= 0 ? lastPoll : 0;
-        this.refreshRootEtagGen();
-        this.loaded = true;
-    }
-
-    private refreshRootEtagGen(): void {
-        if (!this.resolvedRootId) {
-            this.rootEtagGen = 1;
-            return;
-        }
-        const row = this.getItemRow(this.resolvedRootId);
-        this.rootEtagGen = row?.etag_gen ?? 1;
-    }
-
-    private setMeta(key: string, value: string): void {
-        this.ctx.storage.sql.exec(
-            'INSERT INTO sync_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-            key,
-            value,
-        );
-    }
-
-    private getItemRow(id: string): ItemRow | undefined {
-        return this.ctx.storage.sql.exec<ItemRow>(
-            'SELECT id, parent_id, is_folder, etag_gen FROM items WHERE id = ?',
-            id,
+    private state(): SnapshotState {
+        const row = this.ctx.storage.sql.exec<{ value: string }>(
+            'SELECT value FROM sync_meta WHERE key = ?', STATE_KEY,
         ).toArray()[0];
+        if (row) return JSON.parse(row.value) as SnapshotState;
+        return {
+            mountId: this.config.rootId, rootId: null, epoch: '', generation: 1, localSeq: 0, cursor: null,
+            publishedAt: 0, activeUntil: 0, dueAt: null, job: null, issue: null,
+        };
     }
 
-    private putItem(table: 'items' | 'seed_items', item: IndexedItem, folderGen: number): void {
+    private save(state: SnapshotState): void {
+        this.ctx.storage.sql.exec('INSERT OR REPLACE INTO sync_meta(key, value) VALUES (?, ?)', STATE_KEY, JSON.stringify(state));
+    }
+
+    private item(id: string | null, table: ItemTable = 'path_items'): ItemRow | undefined {
+        if (id === null) return undefined;
+        return this.ctx.storage.sql.exec<ItemRow>(`SELECT ${ITEM_COLUMNS} FROM ${table} WHERE id = ?`, id).toArray()[0];
+    }
+
+    private put(table: 'path_items' | 'path_seed', row: ItemRow): void {
         this.ctx.storage.sql.exec(
-            `INSERT INTO ${table} (id, parent_id, is_folder, etag_gen) VALUES (?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET parent_id = excluded.parent_id, is_folder = excluded.is_folder`,
-            item.id,
-            item.parentId,
-            item.isFolder ? 1 : 0,
-            item.isFolder ? folderGen : 0,
+            `INSERT INTO ${table} (${ITEM_COLUMNS}) VALUES (${ITEM_VALUES}) ON CONFLICT(id) DO UPDATE SET ${ITEM_UPDATE}
+             WHERE excluded.version >= ${table}.version`,
+            row.id, row.parent_id, row.name, row.mime_type, row.version, row.trashed, row.explicitly_trashed, row.etag_gen,
         );
     }
 
-    private normalizeId(id: string): string {
-        if (id === this.configRootId && this.resolvedRootId) {
-            return this.resolvedRootId;
+    private stage(id: string, row: ItemRow | null, checkedSeq: number | null = null): void {
+        this.ctx.storage.sql.exec(`
+            INSERT INTO path_delta (${ITEM_COLUMNS}, removed, checked_seq, verified)
+            VALUES (${ITEM_VALUES}, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET ${ITEM_UPDATE}, removed = excluded.removed,
+                checked_seq = excluded.checked_seq, verified = excluded.verified
+            WHERE excluded.verified OR excluded.removed OR path_delta.removed OR excluded.version >= path_delta.version
+        `, id, row?.parent_id ?? null, row?.name ?? '', row?.mime_type ?? '', row?.version ?? '',
+        row?.trashed ?? 0, row?.explicitly_trashed ?? 0, row?.etag_gen ?? 1, Number(row === null), checkedSeq, Number(checkedSeq !== null));
+    }
+
+    private fresh(state: SnapshotState, now: number): boolean {
+        return state.cursor !== null && now - state.publishedAt < SYNC_MAX_AGE_MS;
+    }
+
+    private activate(state: SnapshotState, force = false): void {
+        const now = Date.now();
+        state.activeUntil = now + SYNC_IDLE_MS;
+        if (!state.job && (force || !this.fresh(state, now))) {
+            if (state.issue === null) state.dueAt = Math.min(state.dueAt ?? now, now);
+        } else if (state.dueAt === null) {
+            state.dueAt = state.publishedAt + SYNC_POLL_INTERVAL_MS;
         }
-        return id;
+        this.save(state);
     }
 
-    private collectAncestors(startId: string | null | undefined, out: Set<string>): void {
-        let current = startId ? this.normalizeId(startId) : null;
-        while (current && !out.has(current)) {
-            const row = this.getItemRow(current);
-            if (!row || !row.is_folder) break;
-            out.add(row.id);
-            if (current === this.resolvedRootId) break;
-            current = row.parent_id;
+    private schedule(): Promise<unknown> {
+        const update = this.alarmUpdates.then(async () => {
+            if (this.running) return;
+            const state = this.state();
+            if (state.dueAt === null || ((!state.job || state.issue) && Date.now() >= state.activeUntil)) return;
+            const due = state.dueAt;
+            const previous = await this.ctx.storage.getAlarm();
+            if (!this.running && previous !== due) await this.ctx.storage.setAlarm(due);
+        });
+        this.alarmUpdates = update.catch(() => undefined);
+        return update;
+    }
+
+    private startJob(state: SnapshotState, reseed = false): void {
+        this.ctx.storage.sql.exec('DELETE FROM path_delta; DELETE FROM path_seed');
+        const kind = !reseed && state.cursor ? 'changes' : 'seed';
+        state.job = {
+            kind, phase: kind === 'seed' ? 'start' : 'changes',
+            rootId: state.rootId, cursor: state.cursor, listPage: null,
+            retries: 0, pages: 0, startedAt: Date.now(),
+        };
+        state.dueAt = Date.now();
+        this.save(state);
+    }
+
+    private async drive<T extends DrivePayload | SyncFile>(path: string, params: Record<string, string>, budget: Budget): Promise<T> {
+        if (budget.remaining <= 0 || Date.now() >= budget.deadline) throw new YieldAlarm();
+        const getToken = async () => {
+            try {
+                return await getAccessToken(this.config, {
+                    timeoutMs: DRIVE_TIMEOUT_MS,
+                    onFetch: () => {
+                        if (budget.remaining <= 0 || Date.now() >= budget.deadline) throw new YieldAlarm();
+                        budget.remaining--;
+                    },
+                });
+            } catch (error) {
+                if (error instanceof YieldAlarm) throw error;
+                const status = errorStatus(error);
+                const retryable = status === 429 || status >= 500;
+                const retryAfter = error instanceof DriveOAuthError ? retryAfterMs(error.retryAfter) : 0;
+                throw new DriveFailure(status, 'oauth', retryable, retryAfter);
+            }
+        };
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const token = await getToken();
+            if (budget.remaining <= 0 || Date.now() >= budget.deadline) throw new YieldAlarm();
+            budget.remaining--;
+            let response: Response;
+            try {
+                response = await fetch(DRIVE + path + '?' + new URLSearchParams(params), {
+                    headers: { Authorization: 'Bearer ' + token },
+                    signal: AbortSignal.timeout(DRIVE_TIMEOUT_MS),
+                });
+            } catch (error) {
+                if (error instanceof DriveFailure) throw error;
+                throw new DriveFailure(502, 'transport', true);
+            }
+            if (response.status === 401 && !budget.refreshedToken) {
+                await response.body?.cancel();
+                invalidateAccessToken(this.config);
+                budget.refreshedToken = true;
+                continue;
+            }
+            const payload = await response.json<T>().catch(() => null);
+            if (response.ok && payload) return payload;
+            const details = (payload as DrivePayload | null)?.error?.errors?.[0];
+            const reason = details?.reason ?? 'unknown';
+            const status = response.ok ? 502 : response.status;
+            const retryable = status === 429 || status >= 500
+                || (status === 403 && ['rateLimitExceeded', 'userRateLimitExceeded'].includes(reason));
+            throw new DriveFailure(status, reason, retryable, retryAfterMs(response.headers.get('Retry-After')), details?.location);
         }
+        throw new DriveFailure(401, 'credentials', false);
     }
 
-    private folderInRoot(
-        id: string,
-        membership: Map<string, boolean>,
-        parentOf = (folderId: string): string | null => {
-            const row = this.getItemRow(folderId);
-            return row?.is_folder ? row.parent_id : null;
-        },
-    ): boolean {
-        const traversed = new Set<string>();
-        let current: string | null = id;
-        let inside = false;
-        while (current && !traversed.has(current)) {
-            const cached = membership.get(current);
-            if (cached !== undefined) {
-                inside = cached;
-                break;
-            }
-            traversed.add(current);
-            current = parentOf(current);
-        }
-        for (const folderId of traversed) membership.set(folderId, inside);
-        return inside;
+    private checkpoint(job: RefreshJob, mutate: () => void = () => undefined): void {
+        this.ctx.storage.transactionSync(() => {
+            const state = this.state();
+            mutate();
+            job.retries = 0;
+            state.job = job;
+            state.dueAt = Date.now();
+            state.issue = null;
+            this.save(state);
+        });
     }
 
-    private deleteSubtree(rootId: string): void {
-        const stack = [rootId];
-        const seen = new Set<string>();
-        while (stack.length > 0) {
-            const current = stack.pop()!;
-            if (seen.has(current)) continue;
-            seen.add(current);
-            const children = this.ctx.storage.sql.exec<{ id: string }>(
-                'SELECT id FROM items WHERE parent_id = ?',
-                current,
-            ).toArray();
-            for (const child of children) {
-                stack.push(child.id);
+    private async seedPage(job: RefreshJob, budget: Budget): Promise<void> {
+        const mountId = this.state().mountId;
+        if (job.phase === 'start') {
+            const result = await this.drive<DrivePayload>('changes/startPageToken', { fields: 'startPageToken' }, budget);
+            if (!result.startPageToken) throw new DriveFailure(502, 'missing-start-token', true);
+            job.cursor = result.startPageToken;
+            job.phase = 'root';
+            this.checkpoint(job);
+        } else if (job.phase === 'root') {
+            const file = await this.drive<SyncFile>('files/' + encodeURIComponent(mountId), { fields: SYNC_FILE_FIELDS }, budget);
+            const row = indexItem(file, mountId, file.id);
+            if (!row) throw new DriveFailure(502, 'invalid-root', true);
+            if (row.mime_type !== FOLDER_MIME) throw new DriveFailure(422, 'root-not-folder', false);
+            job.rootId = row.id;
+            job.phase = 'list';
+            this.checkpoint(job, () => this.put('path_seed', row));
+        } else {
+            let page: DrivePayload;
+            try {
+                page = await this.drive<DrivePayload>('files', {
+                    corpora: 'user', spaces: 'drive', pageSize: '1000',
+                    fields: `nextPageToken,incompleteSearch,files(${SYNC_FILE_FIELDS})`,
+                    ...(job.listPage ? { pageToken: job.listPage } : {}),
+                }, budget);
+            } catch (error) {
+                if (job.listPage && error instanceof DriveFailure && error.status === 400 && error.location === 'pageToken') {
+                    this.ctx.storage.transactionSync(() => this.startJob(this.state(), true));
+                    return;
+                }
+                throw error;
             }
-            this.ctx.storage.sql.exec('DELETE FROM items WHERE id = ?', current);
-        }
-    }
-
-    private bumpTargets(targets: Set<string>): number {
-        if (targets.size === 0) return this.genSeq;
-        const nextGen = this.genSeq + 1;
-        for (const folderId of targets) {
-            this.ctx.storage.sql.exec(
-                'UPDATE items SET etag_gen = ? WHERE id = ? AND is_folder = 1',
-                nextGen,
-                folderId,
-            );
-        }
-        this.genSeq = nextGen;
-        this.setMeta('gen_seq', String(nextGen));
-        this.refreshRootEtagGen();
-        return nextGen;
-    }
-
-    private async *listIndexPages(
-        accessToken: string,
-        scope: { corpora: 'user' } | { corpora: 'drive'; driveId: string } | { parentId: string },
-    ): AsyncGenerator<Array<DriveChangeFile & { id?: string }>> {
-        let pageToken: string | undefined;
-        do {
-            const query = encodeQueryString({
-                includeItemsFromAllDrives: 'true',
-                supportsAllDrives: 'true',
-                spaces: 'drive',
-                pageSize: '1000',
-                ...('parentId' in scope
-                    ? { q: `'${escapeQuery(scope.parentId)}' in parents and trashed = false` }
-                    : { ...scope, q: 'trashed = false' }),
-                fields: INDEX_LIST_FIELDS,
-                ...(pageToken ? { pageToken } : {}),
-            });
-            const res = await fetchDriveJson<{
-                incompleteSearch?: boolean;
-                nextPageToken?: string;
-                files?: Array<DriveChangeFile & { id?: string }>;
-            }>('https://www.googleapis.com/drive/v3/files?' + query, accessToken);
-            if (!res.ok || !res.data || typeof res.data !== 'object' || Array.isArray(res.data)) {
-                throw new StatusError(extractDriveError(res.data, 'Drive index listing failed'), res.ok ? 502 : res.status);
+            if (page.incompleteSearch || (page.files !== undefined && !Array.isArray(page.files))) {
+                throw new DriveFailure(502, 'incomplete-file-list', true);
             }
-            if (res.data.incompleteSearch) {
-                throw new StatusError('Drive index listing was incomplete', 502);
-            }
-            if (res.data.files !== undefined && !Array.isArray(res.data.files)) {
-                throw new StatusError('Drive index listing returned invalid files', 502);
-            }
-            yield res.data.files ?? [];
-            pageToken = typeof res.data.nextPageToken === 'string' && res.data.nextPageToken
-                ? res.data.nextPageToken
-                : undefined;
-        } while (pageToken);
-    }
-
-    private async scanSubtree(
-        startFolderIds: string[],
-        accessToken: string,
-        skipFolder: (id: string) => boolean,
-    ): Promise<IndexedItem[]> {
-        const discovered: IndexedItem[] = [];
-        const visited = new Set(startFolderIds);
-        let frontier = [...visited];
-        while (frontier.length > 0) {
-            const nextFrontier: string[] = [];
-            for (let i = 0; i < frontier.length; i += SCAN_CONCURRENCY) {
-                const batch = frontier.slice(i, i + SCAN_CONCURRENCY);
-                await Promise.all(batch.map(async parentId => {
-                    for await (const children of this.listIndexPages(accessToken, { parentId })) {
-                        for (const child of children) {
-                            if (!child.id || !isVisibleDriveItem(child) || visited.has(child.id)) continue;
-                            visited.add(child.id);
-                            const isFolder = child.mimeType === FOLDER_MIME;
-                            discovered.push({ id: child.id, parentId, isFolder });
-                            if (isFolder && !skipFolder(child.id)) nextFrontier.push(child.id);
-                        }
-                    }
-                }));
-            }
-            frontier = nextFrontier;
-        }
-        return discovered;
-    }
-
-    private async stageIndexPages(
-        accessToken: string,
-        scope: { corpora: 'user' } | { corpora: 'drive'; driveId: string },
-        rootId: string,
-    ): Promise<void> {
-        for await (const files of this.listIndexPages(accessToken, scope)) {
-            this.ctx.storage.transactionSync(() => {
-                for (const file of files) {
-                    if (!file.id || file.id === rootId || !isVisibleDriveItem(file)) continue;
-                    this.putItem('seed_items', {
-                        id: file.id,
-                        parentId: file.parents?.[0] ?? null,
-                        isFolder: file.mimeType === FOLDER_MIME,
-                    }, 1);
+            job.listPage = page.nextPageToken ?? null;
+            job.pages++;
+            if (!job.listPage) job.phase = 'changes';
+            this.checkpoint(job, () => {
+                for (const file of page.files ?? []) {
+                    if (!isVisibleDriveItem(file)) continue;
+                    const row = indexItem(file, mountId, job.rootId);
+                    if (!row) throw new DriveFailure(502, 'invalid-index-item', true);
+                    this.put('path_seed', row);
                 }
             });
         }
     }
 
-    private async seed(configRootId: string, accessToken: string): Promise<void> {
-        // Fetch startPageToken before scanning so any concurrent edits during
-        // the scan are picked up on the next poll without gaps.
-        const tokenRes = await fetchDriveJson<{ startPageToken?: string }>(
-            'https://www.googleapis.com/drive/v3/changes/startPageToken?supportsAllDrives=true&fields=startPageToken',
-            accessToken,
-        );
-        if (!tokenRes.ok || typeof tokenRes.data?.startPageToken !== 'string' || !tokenRes.data.startPageToken) {
-            throw new StatusError(extractDriveError(tokenRes.data, 'Drive changes startPageToken failed'), tokenRes.ok ? 502 : tokenRes.status || 502);
-        }
-        const startPageToken = tokenRes.data.startPageToken;
-
-        const rootRes = await fetchDriveJson<DriveChangeFile & { id?: string; driveId?: string }>(
-            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(configRootId)}?supportsAllDrives=true&fields=id,mimeType,parents,trashed,driveId`,
-            accessToken,
-        );
-        if (!rootRes.ok || !rootRes.data) {
-            throw new StatusError(extractDriveError(rootRes.data, 'Drive root metadata failed'), rootRes.status || 502);
-        }
-        if (rootRes.data.trashed === true) {
-            throw new StatusError('Configured ROOT_ID is trashed', 404);
-        }
-        if (rootRes.data.mimeType !== FOLDER_MIME) {
-            throw new StatusError('Configured ROOT_ID is not a folder', 500);
-        }
-        const resolvedRootId = typeof rootRes.data.id === 'string' && rootRes.data.id ? rootRes.data.id : configRootId;
-        const root: IndexedItem = { id: resolvedRootId, parentId: rootRes.data.parents?.[0] ?? null, isFolder: true };
-        const nextEpoch = generateEpoch(this.epoch);
-        // Stage pages in SQLite so larger accounts do not need to hold their
-        // full file list in Worker memory. Publish the tree and cursor together.
-        this.ctx.storage.sql.exec('DELETE FROM seed_items');
-        let now: number;
+    private async changesPage(job: RefreshJob, budget: Budget): Promise<void> {
+        let page: DrivePayload;
         try {
-            await this.stageIndexPages(accessToken, { corpora: 'user' }, root.id);
-            if (rootRes.data.driveId) {
-                try {
-                    await this.stageIndexPages(accessToken, { corpora: 'drive', driveId: rootRes.data.driveId }, root.id);
-                } catch (error) {
-                    if (!(error instanceof StatusError) || (error.status !== 403 && error.status !== 404)) throw error;
-                    // A user can access a shared-drive folder without being
-                    // allowed to enumerate the shared drive itself.
-                    const subtree = await this.scanSubtree([root.id], accessToken, () => false);
-                    this.ctx.storage.transactionSync(() => {
-                        for (const item of subtree) this.putItem('seed_items', item, 1);
-                    });
-                }
-            }
-            now = Date.now();
-            this.ctx.storage.transactionSync(() => {
-                this.putItem('seed_items', root, 1);
-                this.ctx.storage.sql.exec('DELETE FROM items');
-                this.ctx.storage.sql.exec('INSERT INTO items SELECT id, parent_id, is_folder, etag_gen FROM seed_items');
-                this.setMeta('config_root_id', configRootId);
-                this.setMeta('resolved_root_id', resolvedRootId);
-                this.setMeta('index_scope', INDEX_SCOPE);
-                this.setMeta('page_token', startPageToken);
-                this.setMeta('epoch', nextEpoch);
-                this.setMeta('gen_seq', '1');
-                this.setMeta('last_poll_at', String(now));
-                this.ctx.storage.sql.exec('DELETE FROM seed_items');
-            });
+            page = await this.drive<DrivePayload>('changes', {
+                pageToken: job.cursor ?? '', pageSize: '1000', spaces: 'drive', includeRemoved: 'true',
+                fields: `nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(${SYNC_FILE_FIELDS}))`,
+            }, budget);
         } catch (error) {
-            this.ctx.storage.sql.exec('DELETE FROM seed_items');
+            if (error instanceof DriveFailure && (error.status === 410 || (error.status === 400 && error.location === 'pageToken'))) {
+                this.ctx.storage.transactionSync(() => this.startJob(this.state(), true));
+                return;
+            }
             throw error;
         }
-
-        this.configRootId = configRootId;
-        this.resolvedRootId = resolvedRootId;
-        this.indexScope = INDEX_SCOPE;
-        this.pageToken = startPageToken;
-        this.epoch = nextEpoch;
-        this.genSeq = 1;
-        this.rootEtagGen = 1;
-        this.lastPollAt = now;
-    }
-
-    private async ensureSeeded(configRootId: string, accessToken: string): Promise<boolean> {
-        this.loadFromStorage();
-        if (this.indexScope !== INDEX_SCOPE || !this.pageToken || !this.resolvedRootId || this.configRootId !== configRootId) {
-            await this.seed(configRootId, accessToken);
-            return true;
+        if ((!page.nextPageToken && !page.newStartPageToken) || (page.changes !== undefined && !Array.isArray(page.changes))) {
+            throw new DriveFailure(502, 'invalid-change-page', true);
         }
-        return false;
-    }
-
-    private async pollChanges(
-        configRootId: string,
-        accessToken: string,
-    ): Promise<{ reseeded: boolean; polled: boolean }> {
-        let cursor = this.pageToken;
-        let newStartPageToken = '';
-        const allChanges: DriveChange[] = [];
-
-        for (let page = 0; page < MAX_CHANGE_PAGES; page++) {
-            const query = encodeQueryString({
-                pageToken: cursor,
-                spaces: 'drive',
-                pageSize: '1000',
-                includeItemsFromAllDrives: 'true',
-                supportsAllDrives: 'true',
-                includeRemoved: 'true',
-                fields: CHANGES_FIELDS,
-            });
-            const res = await fetchDriveJson<{
-                nextPageToken?: string;
-                newStartPageToken?: string;
-                changes?: DriveChange[];
-            }>('https://www.googleapis.com/drive/v3/changes?' + query, accessToken);
-
-            if (res.status === 400 || res.status === 410) {
-                await this.seed(configRootId, accessToken);
-                return { reseeded: true, polled: true };
+        job.cursor = page.nextPageToken ?? page.newStartPageToken!;
+        job.pages++;
+        if (!page.nextPageToken) job.phase = 'verify';
+        const mountId = this.state().mountId;
+        this.checkpoint(job, () => {
+            for (const change of page.changes ?? []) {
+                if ((change.changeType && change.changeType !== 'file') || !change.fileId) continue;
+                const file = change.file;
+                if (change.removed || (file && !isVisibleDriveItem(file))) {
+                    this.stage(change.fileId, null);
+                    continue;
+                }
+                const row = file && indexItem({ ...file, id: change.fileId }, mountId, job.rootId);
+                if (!row) throw new DriveFailure(502, 'invalid-change-item', true);
+                this.stage(change.fileId, row);
             }
-            if (!res.ok || !res.data) {
-                throw new StatusError(extractDriveError(res.data, 'Drive changes.list failed'), res.status || 502);
-            }
-            if (Array.isArray(res.data.changes)) {
-                allChanges.push(...res.data.changes);
-            }
-            if (typeof res.data.nextPageToken === 'string' && res.data.nextPageToken) {
-                cursor = res.data.nextPageToken;
-                continue;
-            }
-            if (typeof res.data.newStartPageToken === 'string' && res.data.newStartPageToken) {
-                newStartPageToken = res.data.newStartPageToken;
-                break;
-            }
-            await this.seed(configRootId, accessToken);
-            return { reseeded: true, polled: true };
-        }
-
-        if (!newStartPageToken) {
-            await this.seed(configRootId, accessToken);
-            return { reseeded: true, polled: true };
-        }
-
-        const latestById = new Map<string, DriveChange>();
-        for (const change of allChanges) {
-            if (!change || typeof change.fileId !== 'string' || !change.fileId) continue;
-            if (change.changeType && change.changeType !== 'file') continue;
-            latestById.set(change.fileId, change);
-        }
-
-        const rootChange = latestById.get(this.resolvedRootId);
-        if (rootChange && (rootChange.removed || !rootChange.file || rootChange.file.trashed === true || !isVisibleDriveItem(rootChange.file))) {
-            await this.seed(configRootId, accessToken);
-            return { reseeded: true, polled: true };
-        }
-
-        const removedIds = new Set<string>();
-        const liveItems = new Map<string, IndexedItem>();
-        const newFolders: string[] = [];
-        const oldAncestors = new Set<string>();
-        for (const [id, change] of latestById) {
-            const existing = this.getItemRow(id);
-            if (existing) this.collectAncestors(existing.parent_id, oldAncestors);
-
-            const file = change.file;
-            if (change.removed || !file || file.trashed === true || !isVisibleDriveItem(file)) {
-                removedIds.add(id);
-                continue;
-            }
-            const isFolder = file.mimeType === FOLDER_MIME;
-            liveItems.set(id, { id, parentId: file.parents?.[0] ? this.normalizeId(file.parents[0]) : null, isFolder });
-            if (isFolder && !existing?.is_folder) newFolders.push(id);
-        }
-
-        const pending = new Set(this.ctx.storage.sql.exec<{ id: string }>('SELECT id FROM pending_folders').toArray().map(row => row.id));
-        for (const id of newFolders) pending.add(id);
-        const membership = new Map([[this.resolvedRootId, true]]);
-        const needsScan = new Set([...pending].filter(id => this.folderInRoot(id, membership, folderId => {
-            if (removedIds.has(folderId)) return null;
-            const changed = liveItems.get(folderId);
-            if (changed) return changed.isFolder ? changed.parentId : null;
-            const row = this.getItemRow(folderId);
-            return row?.is_folder ? row.parent_id : null;
-        })));
-        // Defer discovery of previously unseen descendants until the folder is
-        // reachable from ROOT_ID. Known subtrees retain their relationships.
-        const scannedChildren = await this.scanSubtree([...needsScan], accessToken,
-            id => !pending.has(id) && Boolean(this.getItemRow(id)?.is_folder));
-        const now = Date.now();
-        this.ctx.storage.transactionSync(() => {
-            const nextGen = this.genSeq + 1;
-            for (const item of scannedChildren) this.putItem('items', item, nextGen);
-            for (const item of liveItems.values()) this.putItem('items', item, nextGen);
-            for (const id of newFolders) {
-                if (!needsScan.has(id)) this.ctx.storage.sql.exec('INSERT OR IGNORE INTO pending_folders (id) VALUES (?)', id);
-            }
-            for (const id of needsScan) this.ctx.storage.sql.exec('DELETE FROM pending_folders WHERE id = ?', id);
-
-            // Apply reparenting before deleting subtrees so a surviving folder
-            // that moved away keeps the descendants that had no change record.
-            for (const id of removedIds) {
-                if (this.getItemRow(id)) this.deleteSubtree(id);
-            }
-
-            const newAncestors = new Set<string>();
-            for (const item of [...scannedChildren, ...liveItems.values()]) {
-                this.collectAncestors(item.isFolder ? item.id : item.parentId, newAncestors);
-            }
-            for (const id of oldAncestors) newAncestors.add(id);
-            this.bumpTargets(newAncestors);
-            this.setMeta('page_token', newStartPageToken);
-            this.setMeta('last_poll_at', String(now));
-            this.pageToken = newStartPageToken;
-            this.lastPollAt = now;
         });
-
-        return { reseeded: false, polled: true };
     }
 
-    private applyMutation(configRootId: string, mutation: SyncMutation): { initialized: boolean } {
-        this.loadFromStorage();
-        if (this.indexScope !== INDEX_SCOPE || !this.pageToken || !this.resolvedRootId || this.configRootId !== configRootId) {
-            return { initialized: false };
-        }
-
-        this.ctx.storage.transactionSync(() => {
-            const bubbleTargets = new Set<string>();
-            const nextGenCandidate = this.genSeq + 1;
-
-            switch (mutation.type) {
-                case 'upsert': {
-                    const id = this.normalizeId(mutation.id);
-                    const parentId = this.normalizeId(mutation.parentId);
-                    const existing = this.getItemRow(id);
-                    if (existing) this.collectAncestors(existing.parent_id, bubbleTargets);
-                    const parentRow = this.getItemRow(parentId);
-                    if (parentRow?.is_folder) {
-                        this.putItem('items', { id, parentId, isFolder: mutation.isFolder }, nextGenCandidate);
-                        if (mutation.isFolder) bubbleTargets.add(id);
-                        this.collectAncestors(parentId, bubbleTargets);
-                    }
-                    break;
-                }
-                case 'upsert_tree': {
-                    const parentId = this.normalizeId(mutation.parentId);
-                    if (mutation.replacedId) {
-                        const replacedId = this.normalizeId(mutation.replacedId);
-                        const repRow = this.getItemRow(replacedId);
-                        if (repRow) this.collectAncestors(repRow.parent_id, bubbleTargets);
-                        this.deleteSubtree(replacedId);
-                    }
-                    if (this.getItemRow(parentId)?.is_folder) {
-                        for (const item of mutation.items) {
-                            const itemId = this.normalizeId(item.id);
-                            const itemParentId = this.normalizeId(item.parentId);
-                            this.putItem('items', { id: itemId, parentId: itemParentId, isFolder: item.isFolder }, nextGenCandidate);
-                            if (item.isFolder && itemParentId === parentId) {
-                                bubbleTargets.add(itemId);
-                            }
-                        }
-                        this.collectAncestors(parentId, bubbleTargets);
-                    }
-                    break;
-                }
-                case 'touch': {
-                    const id = this.normalizeId(mutation.id);
-                    const existing = this.getItemRow(id);
-                    if (mutation.isFolder) {
-                        if (existing?.is_folder || id === this.resolvedRootId) {
-                            bubbleTargets.add(id);
-                            this.collectAncestors(existing?.parent_id, bubbleTargets);
-                        } else if (mutation.parentId) {
-                            this.collectAncestors(this.normalizeId(mutation.parentId), bubbleTargets);
-                        }
-                    } else {
-                        const pid = existing?.parent_id ?? (mutation.parentId ? this.normalizeId(mutation.parentId) : null);
-                        if (pid) {
-                            this.collectAncestors(pid, bubbleTargets);
-                            if (!existing && this.getItemRow(pid)?.is_folder) {
-                                this.ctx.storage.sql.exec(
-                                    'INSERT OR IGNORE INTO items (id, parent_id, is_folder, etag_gen) VALUES (?, ?, 0, 0)',
-                                    id,
-                                    pid,
-                                );
-                            }
-                        }
-                    }
-                    break;
-                }
-                case 'delete': {
-                    const id = this.normalizeId(mutation.id);
-                    if (id === this.resolvedRootId) break;
-                    const existing = this.getItemRow(id);
-                    const pid = existing?.parent_id ?? (mutation.parentId ? this.normalizeId(mutation.parentId) : null);
-                    if (pid) this.collectAncestors(pid, bubbleTargets);
-                    this.deleteSubtree(id);
-                    break;
-                }
-                case 'move': {
-                    const id = this.normalizeId(mutation.id);
-                    const newParentId = this.normalizeId(mutation.newParentId);
-                    if (mutation.replacedId) {
-                        const replacedId = this.normalizeId(mutation.replacedId);
-                        const repRow = this.getItemRow(replacedId);
-                        if (repRow) this.collectAncestors(repRow.parent_id, bubbleTargets);
-                        this.deleteSubtree(replacedId);
-                    }
-                    const existing = this.getItemRow(id);
-                    const oldParentId = existing?.parent_id ?? (mutation.oldParentId ? this.normalizeId(mutation.oldParentId) : null);
-                    if (oldParentId) this.collectAncestors(oldParentId, bubbleTargets);
-                    if (this.getItemRow(newParentId)?.is_folder) {
-                        this.putItem('items', { id, parentId: newParentId, isFolder: mutation.isFolder }, nextGenCandidate);
-                        if (mutation.isFolder) bubbleTargets.add(id);
-                        this.collectAncestors(newParentId, bubbleTargets);
-                    }
-                    break;
-                }
-            }
-
-            this.bumpTargets(bubbleTargets);
-        });
-
-        return { initialized: true };
+    private needVerification(job: RefreshJob): { id: string; seq: number } | undefined {
+        return this.ctx.storage.sql.exec<{ id: string; seq: number }>(`
+            SELECT l.id, l.seq FROM path_local l
+            LEFT JOIN path_delta d ON d.id = l.id
+            LEFT JOIN path_seed s ON s.id = l.id
+            WHERE (
+                (d.removed = 1 OR d.verified = 1) AND (d.checked_seq IS NULL OR d.checked_seq <> l.seq)
+                OR (? AND s.id IS NULL AND d.id IS NULL)
+            ) LIMIT 1
+        `, Number(job.kind === 'seed')).toArray()[0];
     }
 
-    private async handle(request: Request): Promise<Response> {
-        if (request.method !== 'POST') {
-            return new Response('Method Not Allowed', { status: 405 });
-        }
-        const { pathname } = new URL(request.url);
+    private async verifyOne(job: RefreshJob, entry: { id: string; seq: number }, budget: Budget): Promise<void> {
+        let row: ItemRow | null = null;
         try {
-            switch (pathname) {
-                case '/poll': {
-                    const body = await request.json<{ rootId: string; accessToken: string; force?: boolean }>();
-                    let reseeded = await this.ensureSeeded(body.rootId, body.accessToken);
-                    let polled = reseeded;
-                    if (!reseeded && (body.force || Date.now() - this.lastPollAt >= SYNC_POLL_INTERVAL_MS)) {
-                        const result = await this.pollChanges(body.rootId, body.accessToken);
-                        reseeded = result.reseeded;
-                        polled = result.polled;
-                    }
-                    return jsonResponse({
-                        epoch: this.epoch,
-                        rootId: this.resolvedRootId,
-                        rootGen: this.rootEtagGen,
-                        rootEtag: folderEtag(this.resolvedRootId, this.epoch, this.rootEtagGen),
-                        reseeded,
-                        polled,
-                    });
-                }
-                case '/generations': {
-                    const body = await request.json<{ rootId: string; accessToken: string; ids: string[]; poll?: boolean }>();
-                    const reseeded = await this.ensureSeeded(body.rootId, body.accessToken);
-                    if (!reseeded && body.poll && Date.now() - this.lastPollAt >= SYNC_POLL_INTERVAL_MS) {
-                        await this.pollChanges(body.rootId, body.accessToken);
-                    }
-                    const generations: Record<string, number> = Object.create(null);
-                    const membership = new Map([[this.resolvedRootId, true]]);
-                    for (const rawId of body.ids) {
-                        const id = this.normalizeId(rawId);
-                        const row = this.getItemRow(id);
-                        if (row?.is_folder && this.folderInRoot(id, membership)) {
-                            generations[rawId] = row.etag_gen;
-                        }
-                    }
-                    return jsonResponse({
-                        epoch: this.epoch,
-                        rootId: this.resolvedRootId,
-                        rootGen: this.rootEtagGen,
-                        generations,
-                    });
-                }
-                case '/mutate': {
-                    const body = await request.json<{ rootId: string; mutation: SyncMutation }>();
-                    const result = this.applyMutation(body.rootId, body.mutation);
-                    return jsonResponse({
-                        ...result,
-                        ...(result.initialized ? {
-                            epoch: this.epoch,
-                            rootId: this.resolvedRootId,
-                            rootGen: this.rootEtagGen,
-                        } : {}),
-                    });
-                }
-                default:
-                    return new Response('Not Found', { status: 404 });
+            const file = await this.drive<SyncFile>('files/' + encodeURIComponent(entry.id), { fields: SYNC_FILE_FIELDS }, budget);
+            if (isVisibleDriveItem(file)) {
+                row = indexItem(file, this.state().mountId, job.rootId);
+                if (!row) throw new DriveFailure(502, 'invalid-conflict-item', true);
             }
         } catch (error) {
-            const status = errorStatus(error);
-            const message = error instanceof Error ? error.message : String(error);
-            return jsonResponse({ error: message }, status);
+            if (!(error instanceof DriveFailure) || error.status !== 404) throw error;
         }
+        this.checkpoint(job, () => {
+            const current = this.ctx.storage.sql.exec<{ seq: number }>('SELECT seq FROM path_local WHERE id = ?', entry.id).toArray()[0];
+            if (current?.seq === entry.seq) this.stage(entry.id, row, entry.seq);
+        });
+    }
+
+    private collectAncestors(
+        item: ItemRow | undefined,
+        rootId: string,
+        affected: Set<string>,
+        membership: Map<string, boolean>,
+    ): void {
+        if (!item || item.trashed || item.explicitly_trashed) return;
+        let id = item.mime_type === FOLDER_MIME ? item.id : item.parent_id;
+        const visited = new Set<string>();
+        let reachable = false;
+        while (id && !visited.has(id)) {
+            const known = membership.get(id);
+            if (known !== undefined) {
+                reachable = known;
+                break;
+            }
+            const row = this.item(id);
+            if (!row || row.mime_type !== FOLDER_MIME || row.trashed || row.explicitly_trashed) break;
+            visited.add(id);
+            if (id === rootId) {
+                reachable = true;
+                break;
+            }
+            id = row.parent_id;
+        }
+        for (const folder of visited) {
+            membership.set(folder, reachable);
+            if (reachable) affected.add(folder);
+        }
+    }
+
+    private bump(state: SnapshotState, affected: Set<string>): void {
+        if (!affected.size) return;
+        state.generation++;
+        for (const id of affected) {
+            this.ctx.storage.sql.exec('UPDATE path_items SET etag_gen = ? WHERE id = ?', state.generation, id);
+        }
+    }
+
+    private applyStaged(table: 'path_items' | 'path_seed', rootId: string, state: SnapshotState): void {
+        const sql = this.ctx.storage.sql;
+        const affected = new Set<string>();
+        const incremental = table === 'path_items';
+        if (incremental) {
+            // Keep the exact write set so an equal-version feed entry does not
+            // invalidate the generations already published by a local write.
+            sql.exec(`
+                DELETE FROM path_changed_ids;
+                INSERT INTO path_changed_ids
+                SELECT d.id FROM path_delta d LEFT JOIN path_items i ON i.id = d.id
+                WHERE (d.removed = 1 AND i.id IS NOT NULL) OR (d.removed = 0 AND (
+                    i.id IS NULL OR d.version > i.version OR (
+                        d.version = i.version AND (d.parent_id IS NOT i.parent_id OR d.name <> i.name
+                            OR d.mime_type <> i.mime_type OR d.trashed <> i.trashed
+                            OR d.explicitly_trashed <> i.explicitly_trashed)
+                    )
+                ));
+            `);
+            const membership = new Map<string, boolean>();
+            for (const row of sql.exec<ItemRow>('SELECT i.* FROM path_items i JOIN path_changed_ids c ON c.id = i.id')) {
+                this.collectAncestors(row, rootId, affected, membership);
+            }
+        }
+        sql.exec(`
+            INSERT INTO ${table} (${ITEM_COLUMNS})
+            SELECT ${ITEM_COLUMNS.split(', ').map(column => 'd.' + column).join(', ')} FROM path_delta d
+            LEFT JOIN path_local l ON l.id = d.id
+            LEFT JOIN path_items published ON published.id = l.id
+            WHERE d.removed = 0 AND (l.id IS NULL OR d.version >= published.version)
+            ON CONFLICT(id) DO UPDATE SET ${ITEM_UPDATE}
+            WHERE excluded.version >= ${table}.version
+        `);
+        sql.exec(`DELETE FROM ${table} WHERE id IN (SELECT id FROM path_delta WHERE removed = 1)`);
+        if (incremental) {
+            const membership = new Map<string, boolean>();
+            for (const row of sql.exec<ItemRow>('SELECT i.* FROM path_items i JOIN path_changed_ids c ON c.id = i.id')) {
+                this.collectAncestors(row, rootId, affected, membership);
+            }
+            this.bump(state, affected);
+            sql.exec('DELETE FROM path_changed_ids');
+        }
+    }
+
+    private publish(job: RefreshJob): void {
+        const now = Date.now();
+        let previousAgeMs: number | null = null;
+        this.ctx.storage.transactionSync(() => {
+            const state = this.state();
+            previousAgeMs = state.cursor === null ? null : now - state.publishedAt;
+            const rootId = job.rootId!;
+            if (job.kind === 'seed') {
+                this.applyStaged('path_seed', rootId, state);
+                this.ctx.storage.sql.exec(`
+                    INSERT INTO path_seed (${ITEM_COLUMNS})
+                    SELECT ${ITEM_COLUMNS.split(', ').map(column => 'i.' + column).join(', ')} FROM path_items i
+                    JOIN path_local l ON l.id = i.id
+                    LEFT JOIN path_delta d ON d.id = i.id
+                    WHERE d.removed IS NULL OR d.removed = 0
+                    ON CONFLICT(id) DO UPDATE SET ${ITEM_UPDATE}
+                    WHERE excluded.version > path_seed.version
+                `);
+                this.ctx.storage.sql.exec(`
+                    DELETE FROM path_items;
+                    INSERT INTO path_items (${ITEM_COLUMNS})
+                    SELECT id, parent_id, name, mime_type, version, trashed, explicitly_trashed, 1 FROM path_seed;
+                    DROP TABLE IF EXISTS pending_folders;
+                    DROP TABLE IF EXISTS seed_items;
+                    DROP TABLE IF EXISTS items;
+                `);
+                state.epoch = Array.from(crypto.getRandomValues(new Uint8Array(4)), byte => byte.toString(16).padStart(2, '0')).join('');
+                state.generation = 1;
+            } else {
+                this.applyStaged('path_items', rootId, state);
+            }
+            this.ctx.storage.sql.exec(`
+                DELETE FROM path_local WHERE id IN (
+                    SELECT l.id FROM path_local l JOIN path_delta d ON d.id = l.id
+                    LEFT JOIN path_items i ON i.id = l.id
+                    WHERE (d.removed = 1 AND d.checked_seq = l.seq) OR (d.verified = 0 AND d.removed = 0 AND i.version <= d.version)
+                );
+                DELETE FROM path_seed;
+                DELETE FROM path_delta;
+            `);
+            this.ctx.storage.sql.exec('DELETE FROM path_mutations WHERE committed_at < ?', now - MUTATION_HISTORY_MS);
+            Object.assign(state, {
+                rootId, cursor: job.cursor, publishedAt: now, dueAt: now + SYNC_POLL_INTERVAL_MS, job: null, issue: null,
+            });
+            this.save(state);
+        });
+        console.info('Drive index refresh completed', { type: job.kind, pages: job.pages, durationMs: now - job.startedAt, previousAgeMs });
+    }
+
+    async alarm(): Promise<void> {
+        if (this.running) return;
+        this.running = true;
+        const started = Date.now();
+        try {
+            const state = this.state();
+            if (state.dueAt === null || ((!state.job || state.issue) && started >= state.activeUntil) || started < state.dueAt) return;
+            // Leave a watchdog before any remote work so a crash can resume a
+            // checkpoint even if the end of this invocation is never reached.
+            await this.ctx.storage.setAlarm(started + 30_000);
+            if (!state.job) this.ctx.storage.transactionSync(() => this.startJob(this.state()));
+            const budget: Budget = { remaining: ALARM_REQUEST_LIMIT, deadline: started + ALARM_TIME_MS, refreshedToken: false };
+            while (budget.remaining > 0 && Date.now() < budget.deadline) {
+                const job = this.state().job;
+                if (!job) break;
+                if (job.phase === 'verify') {
+                    const target = this.needVerification(job);
+                    if (!target) {
+                        this.publish(job);
+                        break;
+                    }
+                    await this.verifyOne(job, target, budget);
+                } else if (job.phase === 'changes') {
+                    await this.changesPage(job, budget);
+                } else {
+                    await this.seedPage(job, budget);
+                }
+            }
+        } catch (error) {
+            if (!(error instanceof YieldAlarm)) {
+                const failure = error instanceof DriveFailure ? error : new DriveFailure(502, 'refresh', true);
+                const state = this.state();
+                const retries = state.job ? ++state.job.retries : 1;
+                const base = Math.min(RETRY_MAX_MS, 1000 * 2 ** Math.min(retries - 1, 9));
+                const pause = Math.max(failure.retryAfter, Math.min(RETRY_MAX_MS, base + Math.floor(base * Math.random() / 2)));
+                state.dueAt = Date.now() + (failure.retryable ? pause : SYNC_POLL_INTERVAL_MS);
+                if (!failure.retryable) {
+                    const status = failure.status === 404 ? 404 : failure.status === 422 ? 500 : 502;
+                    state.issue = { status, message: status === 404 ? 'Drive mount not found' : failure.message };
+                    if (state.job?.phase === 'root') state.job = null;
+                }
+                this.save(state);
+                console.warn('Drive index refresh failed', { status: failure.status, reason: failure.reason, retries });
+            }
+        } finally {
+            this.running = false;
+            await this.schedule();
+        }
+    }
+
+    private applyLocal(state: SnapshotState, mutation: SyncMutation, operationId?: string): boolean {
+        if (operationId && this.ctx.storage.sql.exec('SELECT id FROM path_mutations WHERE id = ?', operationId).toArray().length) {
+            return false;
+        }
+        const rootId = state.rootId ?? state.job?.rootId ?? state.mountId;
+        const affected = new Set<string>();
+        const membership = new Map<string, boolean>();
+        const accepted: ItemRow[] = [];
+        let needsRefresh = Boolean(mutation.invalidate?.length);
+        for (const file of mutation.items) {
+            const row = indexItem(file, state.mountId, rootId);
+            if (!row) {
+                needsRefresh = true;
+                continue;
+            }
+            if (!isVisibleDriveItem(file)) continue;
+            const previous = this.item(row.id);
+            if (previous && previous.version >= row.version) continue;
+            this.collectAncestors(previous, rootId, affected, membership);
+            accepted.push(row);
+        }
+        for (const row of accepted) {
+            this.put('path_items', row);
+            this.ctx.storage.sql.exec('INSERT OR REPLACE INTO path_local(id, seq) VALUES (?, ?)', row.id, ++state.localSeq);
+        }
+        const updatedMembership = new Map<string, boolean>();
+        for (const row of accepted) this.collectAncestors(row, rootId, affected, updatedMembership);
+        for (const id of mutation.invalidate ?? []) {
+            this.collectAncestors(this.item((id === state.mountId ? rootId : id)), rootId, affected, updatedMembership);
+        }
+        this.bump(state, affected);
+        if (operationId) {
+            this.ctx.storage.sql.exec('INSERT INTO path_mutations(id, committed_at) VALUES (?, ?)', operationId, Date.now());
+        }
+        this.activate(state, needsRefresh);
+        return true;
+    }
+
+    private visibleBelowRoot(id: string, rootId: string): ItemRow | undefined {
+        const target = this.item(id);
+        let row = target;
+        const seen = new Set<string>();
+        while (row && !seen.has(row.id) && !row.trashed && !row.explicitly_trashed) {
+            if (row.id === rootId) return target;
+            seen.add(row.id);
+            row = this.item(row.parent_id);
+            if (row?.mime_type !== FOLDER_MIME) return undefined;
+        }
+        return undefined;
+    }
+
+    private read(path: string, body: { rootId: string; ids?: string[]; id?: string; segments?: string[]; selections?: Record<string, string> }): Response {
+        const state = this.state();
+        state.mountId = body.rootId;
+        this.activate(state);
+        if (!this.fresh(state, Date.now())) {
+            if (state.issue) return Response.json({ error: state.issue.message }, { status: state.issue.status });
+            return Response.json({ snapshotAgeMs: state.cursor === null ? null : Date.now() - state.publishedAt }, { status: 202 });
+        }
+        const rootId = state.rootId!;
+        const root = this.visibleBelowRoot(rootId, rootId);
+        if (!root) return Response.json({ error: 'Drive mount not found' }, { status: 404 });
+        const snapshot = { epoch: state.epoch, rootId, rootGen: root.etag_gen, rootEtag: folderEtag(rootId, state.epoch, root.etag_gen) };
+        const generations: Record<string, number> = Object.create(null);
+        if (path === '/poll') return Response.json(snapshot);
+        if (path === '/generations') {
+            for (const id of body.ids ?? []) {
+                const row = this.visibleBelowRoot((id === state.mountId ? rootId : id), rootId);
+                if (row?.mime_type === FOLDER_MIME) generations[id] = row.etag_gen;
+            }
+            return Response.json({ ...snapshot, generations });
+        }
+        if (path === '/directory') {
+            const id = body.id ?? '';
+            const folder = this.visibleBelowRoot((id === state.mountId ? rootId : id), rootId);
+            if (!folder || folder.mime_type !== FOLDER_MIME) return Response.json({ error: 'Directory not found' }, { status: 404 });
+            const children = this.ctx.storage.sql.exec<ItemRow>(`
+                SELECT ${ITEM_COLUMNS} FROM path_items WHERE parent_id = ? AND trashed = 0 AND explicitly_trashed = 0
+            `, folder.id).toArray();
+            generations[id] = folder.etag_gen;
+            for (const child of children) {
+                if (child.mime_type === FOLDER_MIME) generations[child.id] = child.etag_gen;
+            }
+            return Response.json({ ...snapshot, generations, children: children.map(pathItem) });
+        }
+
+        let item = root;
+        for (const [segmentIndex, name] of (body.segments ?? []).entries()) {
+            if (item.mime_type !== FOLDER_MIME) return Response.json({ ...snapshot, item: null });
+            const rows = this.ctx.storage.sql.exec<ItemRow>(`
+                SELECT ${ITEM_COLUMNS} FROM path_items WHERE parent_id = ? AND name = ? AND trashed = 0 AND explicitly_trashed = 0
+            `, item.id, name).toArray();
+            const selection = body.selections?.[segmentIndex];
+            const next = rows.length === 1 ? rows[0] : rows.find(row => row.id === selection);
+            if (rows.length > 1 && !next) {
+                return Response.json({ ...snapshot, item: null, ambiguity: { parentId: item.id, name, ids: rows.map(row => row.id), segmentIndex } });
+            }
+            if (!next) return Response.json({ ...snapshot, item: null });
+            generations[item.id] = item.etag_gen;
+            item = next;
+        }
+        if (item.mime_type === FOLDER_MIME) generations[item.id] = item.etag_gen;
+        return Response.json({ ...snapshot, generations, item: pathItem(item) });
+    }
+
+    async fetch(request: Request): Promise<Response> {
+        const path = new URL(request.url).pathname;
+        if (request.method !== 'POST') return new Response(null, { status: 405 });
+        const body = await request.json<{
+            rootId: string; id?: string; ids?: string[]; segments?: string[];
+            selections?: Record<string, string>; operationId?: string; mutation?: SyncMutation;
+        }>();
+        if (!body.rootId) return Response.json({ error: 'Missing mount ID' }, { status: 400 });
+        if (path === '/mutate' && body.mutation) {
+            this.ctx.storage.transactionSync(() => {
+                const state = this.state();
+                state.mountId = body.rootId;
+                this.applyLocal(state, body.mutation!, body.operationId);
+            });
+            await this.schedule();
+            return Response.json({ initialized: this.state().cursor !== null });
+        }
+        if (path === '/refresh') {
+            const state = this.state();
+            state.mountId = body.rootId;
+            this.activate(state, true);
+            await this.schedule();
+            return Response.json({});
+        }
+        if (!['/poll', '/resolve', '/generations', '/directory'].includes(path)) return new Response(null, { status: 404 });
+        const response = this.read(path, body);
+        await this.schedule();
+        return response;
     }
 }

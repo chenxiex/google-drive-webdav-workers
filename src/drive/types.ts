@@ -3,7 +3,8 @@ import { type SyncFile } from '../sync/types';
 export const FOLDER_MIME = 'application/vnd.google-apps.folder';
 export const GOOGLE_APPS_MIME_PREFIX = 'application/vnd.google-apps.';
 export const PROPERTY_FIELDS = 'id,version,headRevisionId,name,mimeType,size,modifiedTime,createdTime,description,starred,folderColorRgb,appProperties,parents,md5Checksum,sha1Checksum,sha256Checksum';
-export const SYNC_FILE_FIELDS = 'id,name,mimeType,parents,version,trashed,explicitlyTrashed';
+export const COPY_METADATA_FIELDS = 'modifiedTime,description,starred,folderColorRgb,appProperties';
+export const SYNC_FILE_FIELDS = `id,name,mimeType,parents,version,trashed,explicitlyTrashed,${COPY_METADATA_FIELDS}`;
 export const UPLOAD_RESULT_FIELDS = `${SYNC_FILE_FIELDS},headRevisionId,md5Checksum,sha1Checksum,sha256Checksum`;
 
 export interface UploadedDriveFile extends Omit<SyncFile, 'id'> {

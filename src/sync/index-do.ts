@@ -3,7 +3,7 @@ import { resolveConfig } from '../config';
 import { DriveOAuthError, getAccessToken, invalidateAccessToken } from '../drive/oauth';
 import { FOLDER_MIME, SYNC_FILE_FIELDS, isVisibleDriveItem } from '../drive/types';
 import { errorStatus } from '../http';
-import { type IndexedPathItem, type SyncFile, type SyncMutation, folderEtag } from './types';
+import { type CopyMetadata, type IndexedCopyItem, type IndexedPathItem, MAX_FOLDER_COPY_ITEMS, type SyncFile, type SyncMutation, folderEtag } from './types';
 
 export const SYNC_POLL_INTERVAL_MS = 150_000;
 export const SYNC_MAX_AGE_MS = 300_000;
@@ -28,6 +28,8 @@ interface ItemRow extends Record<string, SqlStorageValue> {
     etag_gen: number;
 }
 
+type ItemWriteRow = ItemRow & { copy_metadata: string | null };
+
 interface SnapshotState {
     mountId: string;
     rootId: string | null;
@@ -38,6 +40,7 @@ interface SnapshotState {
     publishedAt: number;
     activeUntil: number;
     dueAt: number | null;
+    copyMetadataReady?: boolean;
     job: RefreshJob | null;
     issue: { status: number; message: string } | null;
 }
@@ -69,11 +72,13 @@ interface Budget {
     refreshedToken: boolean;
 }
 
-const ITEM_COLUMNS = 'id, parent_id, name, mime_type, version, trashed, explicitly_trashed, etag_gen';
-const ITEM_VALUES = '?, ?, ?, ?, ?, ?, ?, ?';
+const PATH_COLUMNS = 'id, parent_id, name, mime_type, version, trashed, explicitly_trashed, etag_gen';
+const ITEM_COLUMNS = `${PATH_COLUMNS}, copy_metadata`;
+const ITEM_VALUES = '?, ?, ?, ?, ?, ?, ?, ?, ?';
 const ITEM_UPDATE = `
     parent_id = excluded.parent_id, name = excluded.name, mime_type = excluded.mime_type,
-    version = excluded.version, trashed = excluded.trashed, explicitly_trashed = excluded.explicitly_trashed
+    version = excluded.version, trashed = excluded.trashed, explicitly_trashed = excluded.explicitly_trashed,
+    copy_metadata = excluded.copy_metadata
 `;
 const REQUIRED_COLUMNS = `
     id TEXT PRIMARY KEY,
@@ -83,7 +88,8 @@ const REQUIRED_COLUMNS = `
     version TEXT NOT NULL,
     trashed INTEGER NOT NULL,
     explicitly_trashed INTEGER NOT NULL,
-    etag_gen INTEGER NOT NULL
+    etag_gen INTEGER NOT NULL,
+    copy_metadata TEXT
 `;
 
 type ItemTable = 'path_items' | 'path_seed' | 'path_delta';
@@ -116,11 +122,16 @@ function fileVersion(value: SyncFile['version']): string | null {
     return typeof text === 'string' && /^\d{1,19}$/.test(text) ? text.padStart(19, '0') : null;
 }
 
-function indexItem(file: SyncFile, rootAlias: string, rootId: string | null): ItemRow | null {
+function indexItem(file: SyncFile, rootAlias: string, rootId: string | null): ItemWriteRow | null {
     const version = fileVersion(file.version);
     if (!file.id || typeof file.name !== 'string' || !file.mimeType || version === null
         || typeof file.trashed !== 'boolean' || typeof file.explicitlyTrashed !== 'boolean') return null;
     const parent = file.parents?.[0] ?? null;
+    const { modifiedTime, description, starred, folderColorRgb, appProperties } = file;
+    const properties = appProperties && Object.keys(appProperties).length > 0 ? appProperties : undefined;
+    const metadata = JSON.stringify(file.mimeType === FOLDER_MIME
+        ? { modifiedTime, description, starred, folderColorRgb, appProperties: properties }
+        : { appProperties: properties });
     return {
         id: file.id,
         parent_id: parent === rootAlias && rootId ? rootId : parent,
@@ -130,6 +141,7 @@ function indexItem(file: SyncFile, rootAlias: string, rootId: string | null): It
         trashed: Number(file.trashed === true),
         explicitly_trashed: Number(file.explicitlyTrashed === true),
         etag_gen: 1,
+        copy_metadata: metadata === '{}' ? null : metadata,
     };
 }
 
@@ -159,6 +171,22 @@ export class SyncIndex extends DurableObject<Env> {
             CREATE TABLE IF NOT EXISTS path_mutations (id TEXT PRIMARY KEY, committed_at INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS path_mutations_committed ON path_mutations(committed_at);
         `);
+        const columns = this.ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(path_items)').toArray();
+        if (!columns.some(column => column.name === 'copy_metadata')) {
+            this.ctx.storage.transactionSync(() => {
+                this.ctx.storage.sql.exec(`
+                    ALTER TABLE path_items ADD COLUMN copy_metadata TEXT;
+                    ALTER TABLE path_seed ADD COLUMN copy_metadata TEXT;
+                    ALTER TABLE path_delta ADD COLUMN copy_metadata TEXT;
+                `);
+                const state = this.state();
+                if (state.job) {
+                    // A pre-upgrade job may already contain pages without copy metadata.
+                    state.job = null;
+                    this.save(state);
+                }
+            });
+        }
     }
 
     private state(): SnapshotState {
@@ -178,18 +206,19 @@ export class SyncIndex extends DurableObject<Env> {
 
     private item(id: string | null, table: ItemTable = 'path_items'): ItemRow | undefined {
         if (id === null) return undefined;
-        return this.ctx.storage.sql.exec<ItemRow>(`SELECT ${ITEM_COLUMNS} FROM ${table} WHERE id = ?`, id).toArray()[0];
+        return this.ctx.storage.sql.exec<ItemRow>(`SELECT ${PATH_COLUMNS} FROM ${table} WHERE id = ?`, id).toArray()[0];
     }
 
-    private put(table: 'path_items' | 'path_seed', row: ItemRow): void {
+    private put(table: 'path_items' | 'path_seed', row: ItemWriteRow): void {
         this.ctx.storage.sql.exec(
             `INSERT INTO ${table} (${ITEM_COLUMNS}) VALUES (${ITEM_VALUES}) ON CONFLICT(id) DO UPDATE SET ${ITEM_UPDATE}
              WHERE excluded.version >= ${table}.version`,
             row.id, row.parent_id, row.name, row.mime_type, row.version, row.trashed, row.explicitly_trashed, row.etag_gen,
+            row.copy_metadata,
         );
     }
 
-    private stage(id: string, row: ItemRow | null, checkedSeq: number | null = null): void {
+    private stage(id: string, row: ItemWriteRow | null, checkedSeq: number | null = null): void {
         this.ctx.storage.sql.exec(`
             INSERT INTO path_delta (${ITEM_COLUMNS}, removed, checked_seq, verified)
             VALUES (${ITEM_VALUES}, ?, ?, ?)
@@ -197,7 +226,8 @@ export class SyncIndex extends DurableObject<Env> {
                 checked_seq = excluded.checked_seq, verified = excluded.verified
             WHERE excluded.verified OR excluded.removed OR path_delta.removed OR excluded.version >= path_delta.version
         `, id, row?.parent_id ?? null, row?.name ?? '', row?.mime_type ?? '', row?.version ?? '',
-        row?.trashed ?? 0, row?.explicitly_trashed ?? 0, row?.etag_gen ?? 1, Number(row === null), checkedSeq, Number(checkedSeq !== null));
+        row?.trashed ?? 0, row?.explicitly_trashed ?? 0, row?.etag_gen ?? 1, row?.copy_metadata ?? null,
+        Number(row === null), checkedSeq, Number(checkedSeq !== null));
     }
 
     private fresh(state: SnapshotState, now: number): boolean {
@@ -207,7 +237,7 @@ export class SyncIndex extends DurableObject<Env> {
     private activate(state: SnapshotState, force = false): void {
         const now = Date.now();
         state.activeUntil = now + SYNC_IDLE_MS;
-        if (!state.job && (force || !this.fresh(state, now))) {
+        if (!state.job && (force || !state.copyMetadataReady || !this.fresh(state, now))) {
             if (state.issue === null) state.dueAt = Math.min(state.dueAt ?? now, now);
         } else if (state.dueAt === null) {
             state.dueAt = state.publishedAt + SYNC_POLL_INTERVAL_MS;
@@ -230,7 +260,7 @@ export class SyncIndex extends DurableObject<Env> {
 
     private startJob(state: SnapshotState, reseed = false): void {
         this.ctx.storage.sql.exec('DELETE FROM path_delta; DELETE FROM path_seed');
-        const kind = !reseed && state.cursor ? 'changes' : 'seed';
+        const kind = !reseed && state.cursor && state.copyMetadataReady ? 'changes' : 'seed';
         state.job = {
             kind, phase: kind === 'seed' ? 'start' : 'changes',
             rootId: state.rootId, cursor: state.cursor, listPage: null,
@@ -400,7 +430,7 @@ export class SyncIndex extends DurableObject<Env> {
     }
 
     private async verifyOne(job: RefreshJob, entry: { id: string; seq: number }, budget: Budget): Promise<void> {
-        let row: ItemRow | null = null;
+        let row: ItemWriteRow | null = null;
         try {
             const file = await this.drive<SyncFile>('files/' + encodeURIComponent(entry.id), { fields: SYNC_FILE_FIELDS }, budget);
             if (isVisibleDriveItem(file)) {
@@ -475,7 +505,7 @@ export class SyncIndex extends DurableObject<Env> {
                 ));
             `);
             const membership = new Map<string, boolean>();
-            for (const row of sql.exec<ItemRow>('SELECT i.* FROM path_items i JOIN path_changed_ids c ON c.id = i.id')) {
+            for (const row of sql.exec<ItemRow>(`SELECT ${PATH_COLUMNS} FROM path_items WHERE id IN (SELECT id FROM path_changed_ids)`)) {
                 this.collectAncestors(row, rootId, affected, membership);
             }
         }
@@ -491,7 +521,7 @@ export class SyncIndex extends DurableObject<Env> {
         sql.exec(`DELETE FROM ${table} WHERE id IN (SELECT id FROM path_delta WHERE removed = 1)`);
         if (incremental) {
             const membership = new Map<string, boolean>();
-            for (const row of sql.exec<ItemRow>('SELECT i.* FROM path_items i JOIN path_changed_ids c ON c.id = i.id')) {
+            for (const row of sql.exec<ItemRow>(`SELECT ${PATH_COLUMNS} FROM path_items WHERE id IN (SELECT id FROM path_changed_ids)`)) {
                 this.collectAncestors(row, rootId, affected, membership);
             }
             this.bump(state, affected);
@@ -520,13 +550,14 @@ export class SyncIndex extends DurableObject<Env> {
                 this.ctx.storage.sql.exec(`
                     DELETE FROM path_items;
                     INSERT INTO path_items (${ITEM_COLUMNS})
-                    SELECT id, parent_id, name, mime_type, version, trashed, explicitly_trashed, 1 FROM path_seed;
+                    SELECT id, parent_id, name, mime_type, version, trashed, explicitly_trashed, 1, copy_metadata FROM path_seed;
                     DROP TABLE IF EXISTS pending_folders;
                     DROP TABLE IF EXISTS seed_items;
                     DROP TABLE IF EXISTS items;
                 `);
                 state.epoch = Array.from(crypto.getRandomValues(new Uint8Array(4)), byte => byte.toString(16).padStart(2, '0')).join('');
                 state.generation = 1;
+                state.copyMetadataReady = true;
             } else {
                 this.applyStaged('path_items', rootId, state);
             }
@@ -605,7 +636,7 @@ export class SyncIndex extends DurableObject<Env> {
         const rootId = state.rootId ?? state.job?.rootId ?? state.mountId;
         const affected = new Set<string>();
         const membership = new Map<string, boolean>();
-        const accepted: ItemRow[] = [];
+        const accepted: ItemWriteRow[] = [];
         let needsRefresh = Boolean(mutation.invalidate?.length);
         for (const file of mutation.items) {
             const row = indexItem(file, state.mountId, rootId);
@@ -649,6 +680,28 @@ export class SyncIndex extends DurableObject<Env> {
         return undefined;
     }
 
+    private copySubtree(id: string): IndexedCopyItem[] {
+        const items: IndexedCopyItem[] = [];
+        const folders = [id];
+        for (const parentId of folders) {
+            const rows = this.ctx.storage.sql.exec<{
+                id: string; name: string; mime_type: string; copy_metadata: string | null;
+            }>(`
+                SELECT id, name, mime_type, copy_metadata FROM path_items
+                WHERE parent_id = ? AND id <> ? AND trashed = 0 AND explicitly_trashed = 0 LIMIT ?
+            `, parentId, id, MAX_FOLDER_COPY_ITEMS + 1 - items.length);
+            for (const row of rows) {
+                items.push({
+                    ...(row.copy_metadata ? JSON.parse(row.copy_metadata) as CopyMetadata : {}),
+                    id: row.id, parentId, name: row.name, mimeType: row.mime_type,
+                });
+                if (items.length > MAX_FOLDER_COPY_ITEMS) return items;
+                if (row.mime_type === FOLDER_MIME) folders.push(row.id);
+            }
+        }
+        return items;
+    }
+
     private read(path: string, body: { rootId: string; ids?: string[]; id?: string; segments?: string[]; selections?: Record<string, string> }): Response {
         const state = this.state();
         state.mountId = body.rootId;
@@ -663,6 +716,18 @@ export class SyncIndex extends DurableObject<Env> {
         const snapshot = { epoch: state.epoch, rootId, rootGen: root.etag_gen, rootEtag: folderEtag(rootId, state.epoch, root.etag_gen) };
         const generations: Record<string, number> = Object.create(null);
         if (path === '/poll') return Response.json(snapshot);
+        if (path === '/copy-subtree') {
+            const folder = this.visibleBelowRoot(body.id ?? '', rootId);
+            if (!folder || folder.mime_type !== FOLDER_MIME) {
+                return Response.json({ error: 'Source collection not found' }, { status: 404 });
+            }
+            if (!state.copyMetadataReady) return Response.json({ ...snapshot, items: null });
+            const items = this.copySubtree(folder.id);
+            if (items.length > MAX_FOLDER_COPY_ITEMS) {
+                return Response.json({ error: `Folder COPY exceeds item limit (${MAX_FOLDER_COPY_ITEMS})` }, { status: 413 });
+            }
+            return Response.json({ ...snapshot, items });
+        }
         if (path === '/generations') {
             for (const id of body.ids ?? []) {
                 const row = this.visibleBelowRoot((id === state.mountId ? rootId : id), rootId);
@@ -675,7 +740,7 @@ export class SyncIndex extends DurableObject<Env> {
             const folder = this.visibleBelowRoot((id === state.mountId ? rootId : id), rootId);
             if (!folder || folder.mime_type !== FOLDER_MIME) return Response.json({ error: 'Directory not found' }, { status: 404 });
             const children = this.ctx.storage.sql.exec<ItemRow>(`
-                SELECT ${ITEM_COLUMNS} FROM path_items WHERE parent_id = ? AND trashed = 0 AND explicitly_trashed = 0
+                SELECT ${PATH_COLUMNS} FROM path_items WHERE parent_id = ? AND trashed = 0 AND explicitly_trashed = 0
             `, folder.id).toArray();
             generations[id] = folder.etag_gen;
             for (const child of children) {
@@ -688,7 +753,7 @@ export class SyncIndex extends DurableObject<Env> {
         for (const [segmentIndex, name] of (body.segments ?? []).entries()) {
             if (item.mime_type !== FOLDER_MIME) return Response.json({ ...snapshot, item: null });
             const rows = this.ctx.storage.sql.exec<ItemRow>(`
-                SELECT ${ITEM_COLUMNS} FROM path_items WHERE parent_id = ? AND name = ? AND trashed = 0 AND explicitly_trashed = 0
+                SELECT ${PATH_COLUMNS} FROM path_items WHERE parent_id = ? AND name = ? AND trashed = 0 AND explicitly_trashed = 0
             `, item.id, name).toArray();
             const selection = body.selections?.[segmentIndex];
             const next = rows.length === 1 ? rows[0] : rows.find(row => row.id === selection);
@@ -727,7 +792,7 @@ export class SyncIndex extends DurableObject<Env> {
             await this.schedule();
             return Response.json({});
         }
-        if (!['/poll', '/resolve', '/generations', '/directory'].includes(path)) return new Response(null, { status: 404 });
+        if (!['/poll', '/resolve', '/generations', '/directory', '/copy-subtree'].includes(path)) return new Response(null, { status: 404 });
         const response = this.read(path, body);
         await this.schedule();
         return response;

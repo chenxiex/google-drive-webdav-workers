@@ -1,20 +1,20 @@
 import { type BatchBudget, type DriveBatchRequest, type DriveBatchResponse, MAX_BATCH_SIZE, executeBatchWithRetry } from '../drive/batch';
 import { type DriveClient } from '../drive/client';
-import { FOLDER_MIME, SYNC_FILE_FIELDS, isVisibleDriveItem } from '../drive/types';
+import { COPY_METADATA_FIELDS, FOLDER_MIME, SYNC_FILE_FIELDS, isVisibleDriveItem } from '../drive/types';
 import { StatusError, TransferError, encodeQueryString, errorStatus, escapeQuery, splitPath } from '../http';
 import { hasHttpPreconditions } from '../http-preconditions';
-import { type SyncFile } from '../sync/types';
+import { type CopyMetadata, type IndexedCopyItem, MAX_FOLDER_COPY_ITEMS, type SyncFile } from '../sync/types';
 import { type AuthPrincipal } from '../ocis/profile';
 import { type DavMount, resolveDestinationMount } from './mount';
 import { checkWritePreconditions } from './preconditions';
 
 export const FOLDER_COPY_LIMITS = {
     maxBatchSize: MAX_BATCH_SIZE,
-    maxItems: 1000,
+    maxItems: MAX_FOLDER_COPY_ITEMS,
     maxBatches: 40,
 } as const;
 
-const BATCH_LIST_FIELDS = 'nextPageToken,files(id,name,mimeType,modifiedTime,description,starred,folderColorRgb,appProperties)';
+const BATCH_LIST_FIELDS = `nextPageToken,files(id,name,mimeType,${COPY_METADATA_FIELDS})`;
 
 function parseCopyDepth(request: Request): '0' | 'infinity' {
     const raw = request.headers.get('Depth');
@@ -24,7 +24,7 @@ function parseCopyDepth(request: Request): '0' | 'infinity' {
     throw new StatusError('Invalid Depth header for COPY; expected 0 or infinity', 400);
 }
 
-function folderCopyBody(source: any, name: string, parentId: string): Record<string, unknown> {
+function folderCopyBody(source: CopyMetadata, name: string, parentId: string): Record<string, unknown> {
     const body: Record<string, unknown> = { name, mimeType: FOLDER_MIME, parents: [parentId] };
     if (source.description !== undefined) body.description = source.description;
     if (source.starred !== undefined) body.starred = source.starred;
@@ -36,7 +36,7 @@ function folderCopyBody(source: any, name: string, parentId: string): Record<str
     return body;
 }
 
-function fileCopyBody(source: any, name: string, parentId: string): Record<string, unknown> {
+function fileCopyBody(source: CopyMetadata, name: string, parentId: string): Record<string, unknown> {
     return {
         name,
         parents: [parentId],
@@ -50,73 +50,81 @@ function extractBatchError(res: DriveBatchResponse): string {
     return res.json?.error?.message || res.text || `Drive batch sub-request failed with status ${res.status}`;
 }
 
+async function listCopySubtree(drive: DriveClient, sourceId: string, budget: BatchBudget): Promise<IndexedCopyItem[]> {
+    const items: IndexedCopyItem[] = [];
+    const visited = new Set([sourceId]);
+    let pages: Array<{ parentId: string; pageToken?: string }> = [{ parentId: sourceId }];
+
+    while (pages.length > 0) {
+        const requests: DriveBatchRequest[] = pages.map(({ parentId, pageToken }, i) => ({
+            id: 'r' + i,
+            method: 'GET',
+            path: '/drive/v3/files?' + encodeQueryString({
+                pageSize: '1000',
+                q: `'${escapeQuery(parentId)}' in parents and trashed = false`,
+                fields: BATCH_LIST_FIELDS,
+                ...(pageToken ? { pageToken } : {}),
+            }),
+        }));
+        const responses = await executeBatchWithRetry(requests, () => drive.getAccessToken(), budget);
+        const nextPages: typeof pages = [];
+        for (const [i, { parentId }] of pages.entries()) {
+            const res = responses[i];
+            if (!res || res.status < 200 || res.status >= 300) {
+                throw new StatusError(res ? extractBatchError(res) : 'Drive batch list failed', res?.status || 502);
+            }
+            if (!Array.isArray(res.json?.files)) {
+                throw new TransferError('Drive batch list returned invalid payload', 502, false);
+            }
+            for (const child of res.json.files) {
+                if (!isVisibleDriveItem(child) || visited.has(child.id)) continue;
+                visited.add(child.id);
+                items.push({ ...child, parentId });
+                if (items.length > FOLDER_COPY_LIMITS.maxItems) {
+                    throw new StatusError(`Folder COPY exceeds item limit (${FOLDER_COPY_LIMITS.maxItems})`, 413);
+                }
+                if (child.mimeType === FOLDER_MIME) nextPages.push({ parentId: child.id });
+            }
+            if (typeof res.json.nextPageToken === 'string' && res.json.nextPageToken) {
+                nextPages.push({ parentId, pageToken: res.json.nextPageToken });
+            }
+        }
+        pages = nextPages;
+    }
+    return items;
+}
+
 async function populateFolderCopy(
     drive: DriveClient,
     sourceId: string,
     stageId: string,
+    descendants: IndexedCopyItem[],
     budget: BatchBudget,
 ): Promise<SyncFile[]> {
-    const visited = new Set<string>([sourceId, stageId]);
+    const children = new Map<string, IndexedCopyItem[]>();
+    for (const child of descendants) {
+        const siblings = children.get(child.parentId);
+        if (siblings) siblings.push(child);
+        else children.set(child.parentId, [child]);
+    }
+
     const copiedItems: SyncFile[] = [];
-    let totalItems = 0;
-    let frontier: Array<{ srcId: string; dstId: string }> = [{ srcId: sourceId, dstId: stageId }];
-    let reqCounter = 0;
-
+    let frontier = [{ srcId: sourceId, dstId: stageId }];
     while (frontier.length > 0) {
-        const discovered: Array<{ child: any; dstParentId: string }> = [];
-        let listQueue: Array<{ srcId: string; dstId: string; pageToken?: string }> =
-            frontier.map(node => ({ srcId: node.srcId, dstId: node.dstId }));
-
-        while (listQueue.length > 0) {
-            const listReqs: DriveBatchRequest[] = listQueue.map(item => ({
-                id: 'r' + (reqCounter++),
-                method: 'GET',
-                path: '/drive/v3/files?' + encodeQueryString({
-                    pageSize: '1000',
-                    q: `'${escapeQuery(item.srcId)}' in parents and trashed = false`,
-                    fields: BATCH_LIST_FIELDS,
-                    ...(item.pageToken ? { pageToken: item.pageToken } : {}),
-                }),
-            }));
-
-            const listRes = await executeBatchWithRetry(listReqs, () => drive.getAccessToken(), budget);
-            const nextListQueue: Array<{ srcId: string; dstId: string; pageToken?: string }> = [];
-
-            for (let i = 0; i < listQueue.length; i++) {
-                const res = listRes[i];
-                if (!res || res.status < 200 || res.status >= 300) {
-                    throw new StatusError(res ? extractBatchError(res) : 'Drive batch list failed', res?.status || 502);
-                }
-                if (!res.json || !Array.isArray(res.json.files)) {
-                    throw new TransferError('Drive batch list returned invalid payload', 502, false);
-                }
-                for (const child of res.json.files) {
-                    if (!isVisibleDriveItem(child) || visited.has(child.id)) continue;
-                    totalItems++;
-                    if (totalItems > FOLDER_COPY_LIMITS.maxItems) {
-                        throw new StatusError(`Folder COPY exceeds item limit (${FOLDER_COPY_LIMITS.maxItems})`, 413);
-                    }
-                    discovered.push({ child, dstParentId: listQueue[i].dstId });
-                }
-                if (typeof res.json.nextPageToken === 'string' && res.json.nextPageToken) {
-                    nextListQueue.push({ srcId: listQueue[i].srcId, dstId: listQueue[i].dstId, pageToken: res.json.nextPageToken });
-                }
-            }
-            listQueue = nextListQueue;
-        }
-
+        const discovered = frontier.flatMap(({ srcId, dstId }) =>
+            (children.get(srcId) ?? []).map(child => ({ child, dstParentId: dstId })));
         if (discovered.length === 0) break;
 
-        const writeReqs: DriveBatchRequest[] = discovered.map(({ child, dstParentId }) =>
+        const writeReqs: DriveBatchRequest[] = discovered.map(({ child, dstParentId }, i) =>
             child.mimeType === FOLDER_MIME
                 ? {
-                    id: 'r' + (reqCounter++),
+                    id: 'r' + i,
                     method: 'POST',
                     path: '/drive/v3/files?fields=' + encodeURIComponent(SYNC_FILE_FIELDS),
                     body: folderCopyBody(child, child.name, dstParentId),
                 }
                 : {
-                    id: 'r' + (reqCounter++),
+                    id: 'r' + i,
                     method: 'POST',
                     path: `/drive/v3/files/${encodeURIComponent(child.id)}/copy?fields=${encodeURIComponent(SYNC_FILE_FIELDS)}`,
                     body: fileCopyBody(child, child.name, dstParentId),
@@ -124,25 +132,18 @@ async function populateFolderCopy(
         );
 
         const writeRes = await executeBatchWithRetry(writeReqs, () => drive.getAccessToken(), budget);
-        const nextFrontier: Array<{ srcId: string; dstId: string }> = [];
-
-        for (let i = 0; i < discovered.length; i++) {
+        const nextFrontier: typeof frontier = [];
+        for (const [i, { child }] of discovered.entries()) {
             const res = writeRes[i];
             if (!res || res.status < 200 || res.status >= 300) {
                 throw new StatusError(res ? extractBatchError(res) : 'Drive batch copy failed', res?.status || 502);
             }
             const createdId = res.json?.id;
-            const child = discovered[i].child;
-            if (typeof createdId !== 'string' || !createdId || (child.mimeType !== FOLDER_MIME && createdId === child.id)) {
+            if (typeof createdId !== 'string' || !createdId || createdId === child.id) {
                 throw new TransferError('Drive batch write returned no valid ID', 502, false);
             }
-            const childIsFolder = child.mimeType === FOLDER_MIME;
             copiedItems.push({ ...res.json, id: createdId });
-            if (childIsFolder) {
-                visited.add(child.id);
-                visited.add(createdId);
-                nextFrontier.push({ srcId: child.id, dstId: createdId });
-            }
+            if (child.mimeType === FOLDER_MIME) nextFrontier.push({ srcId: child.id, dstId: createdId });
         }
         frontier = nextFrontier;
     }
@@ -211,10 +212,13 @@ async function handleTransfer(
     if (precondition) return precondition;
 
     const parentId = parentMetadata.id;
-    const headers = await drive.jsonHeaders();
     const isFolder = source.mimeType === FOLDER_MIME;
-    const isRecursiveFolderCopy = copy && isFolder && depth === 'infinity';
-    const needsStage = copy && (Boolean(target) || isRecursiveFolderCopy);
+    const budget = { usedBatches: 0, maxBatches: FOLDER_COPY_LIMITS.maxBatches };
+    const descendants = copy && isFolder && depth === 'infinity'
+        ? (await drive.sync?.getCopySubtree(source.id)) ?? await listCopySubtree(drive, source.id, budget)
+        : null;
+    const needsStage = copy && (Boolean(target) || descendants !== null);
+    const headers = await drive.jsonHeaders();
     let targetTrashed = false;
     let publishAttempted = false;
     let stageId: string | undefined;
@@ -228,8 +232,8 @@ async function handleTransfer(
             const created = await drive.transferCreate(folderCopyBody(source, stageName || name, parentId), headers);
             published = created;
             if (needsStage) stageId = created.id;
-            if (isRecursiveFolderCopy) {
-                copiedItems = await populateFolderCopy(drive, source.id, stageId!, { usedBatches: 0, maxBatches: FOLDER_COPY_LIMITS.maxBatches });
+            if (descendants) {
+                copiedItems = await populateFolderCopy(drive, source.id, created.id, descendants, budget);
             }
         } else if (copy) {
             const staged = await drive.transferWrite(source.id, fileCopyBody(source, stageName || name, parentId), headers, true);

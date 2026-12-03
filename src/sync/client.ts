@@ -1,7 +1,7 @@
 import { type CacheScope } from '../drive/cache';
 import { StatusError } from '../http';
 import { type SyncIndex } from './index-do';
-import { type IndexedPathItem, type PathResolution, type SyncMutation, folderEtag } from './types';
+import { type IndexedCopyItem, type IndexedPathItem, type PathResolution, type SyncMutation, folderEtag } from './types';
 
 interface Snapshot {
     epoch: string;
@@ -89,6 +89,12 @@ export class SyncIndexClient {
 
     async resolve(segments: string[], selections: Record<string, string> = {}): Promise<PathResolution> {
         return await this.ready<Snapshot & PathResolution>('/resolve', { segments, selections }) ?? { item: null };
+    }
+
+    async getCopySubtree(id: string): Promise<IndexedCopyItem[] | null> {
+        const snapshot = await this.ready<Snapshot & { items: IndexedCopyItem[] | null }>('/copy-subtree', { id });
+        if (!snapshot) throw new StatusError('Source collection not found', 404);
+        return snapshot.items;
     }
 
     async getGeneration(folderId: string): Promise<CacheScope | null> {

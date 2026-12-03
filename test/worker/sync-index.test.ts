@@ -391,7 +391,7 @@ describe('SyncIndex background lifecycle', () => {
             if (requestUrl(input).pathname === '/drive/v3/changes') changesCalls++;
             return original(input, init);
         });
-        drive.add({ id: 'ext', name: 'ext.txt', mimeType: 'text/plain', parents: ['folder-a'] });
+        drive.add({ id: 'ext', name: 'ext.txt', mimeType: 'text/plain', parents: ['folder-a'], appProperties: { tag: 'external' } });
         now += SYNC_POLL_INTERVAL_MS;
         expect(await getGraphRootEtag()).toBe(root1);
         expect(changesCalls).toBe(0);
@@ -401,6 +401,9 @@ describe('SyncIndex background lifecycle', () => {
         expect(parseGen(root2).gen).toBeGreaterThan(parseGen(root1).gen);
         expect(changesCalls).toBe(1);
         expect((await propfindTree('/webdav/a/')).names).toContain('ext.txt');
+        expect(await (await syncCall('/copy-subtree', { id: 'folder-a' })).json()).toMatchObject({ items: expect.arrayContaining([
+            { id: 'ext', name: 'ext.txt', mimeType: 'text/plain', parentId: 'folder-a', appProperties: { tag: 'external' } },
+        ]) });
     });
 
     it('requires refresh after five minutes and stops polling after ten idle minutes', async () => {
@@ -631,6 +634,31 @@ describe('SyncIndex write notification recovery', () => {
 });
 
 describe('SyncIndex snapshot recovery', () => {
+    it('backfills COPY metadata from an existing path index while retaining its published paths', async () => {
+        const before = await getGraphRootEtag();
+        await runInDurableObject(syncStub(), (_instance, state) => {
+            state.storage.sql.exec(`
+                ALTER TABLE path_items DROP COLUMN copy_metadata;
+                ALTER TABLE path_seed DROP COLUMN copy_metadata;
+                ALTER TABLE path_delta DROP COLUMN copy_metadata;
+                UPDATE sync_meta SET value = json_remove(value, '$.copyMetadataReady') WHERE key = 'path_index_v2';
+            `);
+        });
+        await abortAllDurableObjects();
+        drive.add({ id: 'copy-file', name: 'notes.txt', mimeType: 'text/plain', parents: ['folder-a-sub'], appProperties: { key: 'value' } });
+
+        const oldTree = await syncCall('/copy-subtree', { id: 'folder-a' });
+        expect(oldTree.status).toBe(200);
+        expect(await oldTree.json()).toMatchObject({ rootEtag: before, items: null });
+        await runAlarm();
+
+        const rebuilt = await syncCall('/copy-subtree', { id: 'folder-a' });
+        expect(rebuilt.status).toBe(200);
+        expect(await rebuilt.json()).toMatchObject({ items: expect.arrayContaining([
+            { id: 'copy-file', name: 'notes.txt', mimeType: 'text/plain', parentId: 'folder-a-sub', appProperties: { key: 'value' } },
+        ]) });
+    });
+
     it('rebuilds legacy topology once and replaces its epoch', async () => {
         const root1 = await getGraphRootEtag();
         await runInDurableObject(syncStub(), (_instance, state) => {

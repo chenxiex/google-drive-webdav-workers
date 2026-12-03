@@ -1,4 +1,14 @@
-export interface SyncFile {
+export const MAX_FOLDER_COPY_ITEMS = 1000;
+
+export interface CopyMetadata {
+    modifiedTime?: string;
+    description?: string;
+    starred?: boolean;
+    folderColorRgb?: string;
+    appProperties?: Record<string, string>;
+}
+
+export interface SyncFile extends CopyMetadata {
     id: string;
     name?: string;
     mimeType?: string;
@@ -18,6 +28,10 @@ export interface IndexedPathItem {
     name: string;
     mimeType: string;
     parentId: string | null;
+}
+
+export interface IndexedCopyItem extends IndexedPathItem, CopyMetadata {
+    parentId: string;
 }
 
 export interface PathResolution {

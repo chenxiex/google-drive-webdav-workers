@@ -4,8 +4,8 @@
 
 ## 现有 WebDAV 待决项与已知缺口
 
-- [ ] **从同步索引枚举递归 `COPY` 的源子树**
-  - 从同一索引快照读取可见后代和父子关系，在创建暂存目录前检查 1,000 项上限。索引补齐文件 `appProperties` 和目录复制所需的 `modifiedTime`、`description`、`starred`、`folderColorRgb`、`appProperties`，保留属性复制语义并省去逐目录 `files.list`。
+- [x] **从同步索引枚举递归 `COPY` 的源子树**
+  - 从同一索引快照读取可见后代、父子关系和复制属性，在创建暂存目录前检查 1,000 项上限。已部署的索引通过一次全量同步回填属性。
 
 - [ ] **WebDAV `If` 直接从索引获取目录 ETag**
   - 路径解析命中索引中的目录时，使用同一次解析返回的目录 generation 求值。文件继续读取实时 ETag，并按现有逻辑在请求内对同一路径去重。
@@ -30,7 +30,7 @@
   - 在目录列举（`getObjects`）与路径解析（`getMetadata`）中过滤除文件夹外的所有 `application/vnd.google-apps.*` 项（含 Docs/Sheets/Slides 与 Shortcut），避免客户端下载报错或双向同步死循环。
 
 - [x] **基于 Drive v3 Batch API 实现 RFC 4918 文件夹 COPY（`8B`）**
-  - 支持 `Depth: 0`（浅复制空目录壳及属性）与 `Depth: infinity`/缺省（按层 BFS 打包 `files.list` / `files.create` / `files.copy` 至 `POST /batch/drive/v3`，每批最多 100 个子请求，受安全规模/子请求预算保护，遇偶发 `429`/`5xx` 子项轻量重试 1–2 次）；先建暂存目录再覆盖发布。实现前需审计 `/batch/drive/v3` 并在 `MockDrive` 建模。
+  - 支持 `Depth: 0`（浅复制空目录壳及属性）与 `Depth: infinity`/缺省（按层打包 `files.create` / `files.copy` 至 `POST /batch/drive/v3`，每批最多 100 个子请求，受安全规模/子请求预算保护，遇偶发 `429`/`5xx` 子项轻量重试 1–2 次）；先建暂存目录再覆盖发布。实现前需审计 `/batch/drive/v3` 并在 `MockDrive` 建模。
   - 统一单文件与文件夹 `COPY` 的暂存失败清理策略：在暂存复制阶段失败、旧目标移入回收站失败、或末步发布重命名遇确定性 `4xx`（非 `408`）拒绝并还原旧目标后，顺手将未发布的 `.webdav-copy-<UUID>` 移入回收站清理并返回单一明确错误码（仅末步重命名遇 `5xx`/`408`/断连等不确定失败时不自动清理或还原）。
 
 - [x] **移除全站非 TUS `PATCH` 转发 `COPY` 的遗留路由（`9.1A`）**

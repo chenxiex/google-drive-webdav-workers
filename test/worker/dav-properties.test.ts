@@ -217,9 +217,8 @@ describe('persisted WebDAV properties', () => {
         expect(value(await (await find(undefined, destination)).text(), 'urn:test', 'label')).toBe('carried');
     });
 
-    it('invalidates cached property values and parent listings', async () => {
+    it('returns updated properties on direct reads and parent listings', async () => {
         await find();
-        await request('/webdav/', { method: 'PROPFIND', headers: { Depth: '1' } });
         await patch(set('<X:label>fresh</X:label>'));
         expect(value(await (await find()).text(), 'urn:test', 'label')).toBe('fresh');
         const listing = await request('/webdav/', { method: 'PROPFIND', headers: { Depth: '1' } });

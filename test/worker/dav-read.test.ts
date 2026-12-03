@@ -516,15 +516,19 @@ describe('PROPFIND', () => {
 		expect(body).toContain('<D:resourcetype><D:collection/></D:resourcetype>');
 	});
 
-	it('lists nested folder children (Depth 1)', async () => {
-		const res = await request('/webdav/docs/', {
-			method: 'PROPFIND',
-			headers: { Depth: '1' },
-		});
-		const body = await res.text();
+	it('reads current child properties on each Depth 1 listing', async () => {
+		const list = async () => {
+			const response = await request('/webdav/docs/', { method: 'PROPFIND', headers: { Depth: '1' } });
+			expect(response.status).toBe(207);
+			return response.text();
+		};
+		const body = await list();
 		expect(body).toContain('<D:href>/webdav/docs/sub%26dir/</D:href>');
 		expect(body).toContain('<D:href>/webdav/docs/b%20%26%20c.txt</D:href>');
 		expect(body).toContain('<D:getcontentlength>999</D:getcontentlength>');
+
+		drive.findById('file-b')!.size = 456;
+		expect(await list()).toContain('<D:getcontentlength>456</D:getcontentlength>');
 	});
 
 	it('only returns the requested resource at Depth 0 (and quota on root)', async () => {
@@ -578,37 +582,34 @@ describe('HEAD and collection GET', () => {
 });
 
 describe('isolate cache lifetime and read consistency', () => {
-	it.each(['folder-meta', 'file-meta', 'objects'] as const)('expires %s entries without extending their lifetime on hits', async kind => {
+	it.each(['folder-meta', 'file-meta'] as const)('expires %s entries without extending their lifetime on hits', async kind => {
 		const name = 'memory-ttl-' + kind;
-		const isFolder = kind !== 'file-meta';
+		const isFolder = kind === 'folder-meta';
 		drive.add({ id: name, name, mimeType: isFolder ? FOLDER : 'text/plain', size: 123, description: 'initial', parents: ['root'] });
-		if (kind === 'objects') drive.add({ id: name + '-child', name: 'child.txt', mimeType: 'text/plain', size: 123, parents: [name] });
 		const start = Date.now();
 		let now = start;
 		vi.spyOn(Date, 'now').mockImplementation(() => now);
 		const read = async () => {
 			const response = await request('/webdav/' + name, {
 				method: 'PROPFIND',
-				headers: { Depth: kind === 'objects' ? '1' : '0' },
+				headers: { Depth: '0' },
 			});
 			expect(response.status).toBe(207);
 			return response.text();
 		};
 		const original = await read();
-		if (kind === 'folder-meta') drive.findById(name)!.description = 'updated-folder';
-		else if (kind === 'file-meta') drive.findById(name)!.size = 456;
-		else drive.findById(name + '-child')!.size = 456;
-		if (kind === 'folder-meta') {
+		if (isFolder) drive.findById(name)!.description = 'updated-folder';
+		else drive.findById(name)!.size = 456;
+		if (isFolder) {
 			now = start + 250000;
 			const namespace = (env as Env).SYNC_INDEX!;
 			await runDurableObjectAlarm(namespace.get(namespace.idFromName('sync:root')));
 		}
-		now = start + (kind === 'folder-meta' ? 300000 : 30000) - 1;
+		now = start + (isFolder ? 300000 : 30000) - 1;
 		expect(await read()).toBe(original);
 		now++;
 		const fresh = await read();
-		if (kind === 'folder-meta') expect(fresh).toContain('updated-folder');
-		else if (kind === 'file-meta') expect(fresh).toContain('<D:getcontentlength>456</D:getcontentlength>');
+		if (isFolder) expect(fresh).toContain('updated-folder');
 		else expect(fresh).toContain('<D:getcontentlength>456</D:getcontentlength>');
 	});
 

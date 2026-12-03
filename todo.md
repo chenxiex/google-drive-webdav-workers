@@ -4,6 +4,12 @@
 
 ## 现有 WebDAV 待决项与已知缺口
 
+- [ ] **从同步索引枚举递归 `COPY` 的源子树**
+  - 从同一索引快照读取可见后代和父子关系，在创建暂存目录前检查 1,000 项上限。索引补齐文件 `appProperties` 和目录复制所需的 `modifiedTime`、`description`、`starred`、`folderColorRgb`、`appProperties`，保留属性复制语义并省去逐目录 `files.list`。
+
+- [ ] **WebDAV `If` 直接从索引获取目录 ETag**
+  - 路径解析命中索引中的目录时，使用同一次解析返回的目录 generation 求值。文件继续读取实时 ETag，并按现有逻辑在请求内对同一路径去重。
+
 - [x] **实现 WebDAV `If` 请求头的条件求值**
   - 复用现有资源解析和 ETag。支持带 URI 标签和不带标签的条件列表、`Not` 及列表的 AND / OR 求值。在鉴权后、执行业务操作前检查，条件为假时返回 `412 Precondition Failed`。当前没有可匹配的锁令牌或目录同步令牌。 [RFC 4918 §10.4](https://www.rfc-editor.org/rfc/rfc4918.html#section-10.4)
   - 在 TUS 会话创建阶段处理 `If`，区分请求 URI 与 `Upload-Metadata` 指定的上传目标。无标签条件按请求 URI 求值，带标签的条件按指定 URI 求值。
@@ -85,7 +91,7 @@
 - [x] **OC-05：实现轻量目录/文件索引 DO 与 Drive `changes.list` 局部冒泡**
   - 先审计 Drive `changes.list` / `getStartPageToken` 并扩展 `MockDrive`（Google changes token 官方不失效，需覆盖游标丢失/无效重初始化、分页与权限失效恢复）。
   - 在 SQLite DO 维护账号可见范围的轻量文件树与游标 `pageToken`（DO 内存保留热 `root.eTag` 与节流时间戳）；初始化先取变更游标，再按集合分页枚举 `files.list` 并保留父子关系，旧版根目录索引在升级后首次使用时重建一次。增量保留 `ROOT_ID` 外的可见项，已知子树跨根目录移动时复用索引关系，首次发现的子树按需补扫；本地变更与节流轮询沿受影响项的旧、新祖先链更新 `etag_gen`，对客户端仅提供 `ROOT_ID` 内的目录 generation，根外独立变更保持根 ETag 稳定。
-  - 将 isolate 内存元数据/列表缓存键绑定至对应目录 `etag_gen`（并固定在途请求的起始 generation），避免新 ETag 搭配旧列表。
+  - 将 isolate 元数据缓存键绑定至父目录 `etag_gen`。目录列表使用同一索引快照确定成员和目录 ETag，并向 Drive 分页读取详细属性。
 
 - [x] **OC-06：在现有 DO TUS 基础上补齐 oCIS 上传需求**
   - 将 `TusUpload` DO 从当前 `1 MiB` 整块 `pending` 落盘重构为 `5A`（单次发往 Google 上限 `10 MiB` 的 256 KiB 整倍数，SQLite 仅存 `< 256 KiB` `tail` 与 `inflight` 恢复标记，崩溃时通过 `bytes */<total>` 对齐 Drive 真实偏移）。

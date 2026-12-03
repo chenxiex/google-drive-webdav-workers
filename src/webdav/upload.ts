@@ -30,14 +30,14 @@ async function finalizePutSuccess(
         }
         await drive.notifySync({ items: [], invalidate: [parentId] })
             .catch(() => undefined);
-        await drive.cache.invalidateFileAndParent(fpath, parentId).catch(() => undefined);
+        await drive.cache.invalidateFileAndParent(fpath).catch(() => undefined);
         return new Response('Checksum mismatch', { status: 400 });
     }
     await drive.notifySync({
         items: indexedFile?.id ? [{ ...indexedFile, id: indexedFile.id }] : [],
         ...(!indexedFile?.id ? { invalidate: [parentId] } : {}),
     });
-    await drive.cache.invalidateFileAndParent(fpath, parentId);
+    await drive.cache.invalidateFileAndParent(fpath);
     const headers = new Headers();
     applyCompletionHeaders(headers, { ...file, ...(fileId ? { id: fileId } : {}) });
     return new Response(null, { status: existingFileId ? 204 : 201, headers });
@@ -76,7 +76,7 @@ export async function putEmpty(
             items: indexedFile?.id ? [{ ...indexedFile, id: indexedFile.id }] : [],
             ...(!indexedFile?.id ? { invalidate: [parentId] } : {}),
         });
-        await drive.cache.invalidateFileAndParent(fpath, parentId);
+        await drive.cache.invalidateFileAndParent(fpath);
         const headers = new Headers();
         if (metadataStatus === 204) {
             applyCompletionHeaders(headers, { ...file, id: existingFileId });
@@ -90,7 +90,7 @@ export async function putEmpty(
         items: created?.id ? [{ ...created, id: created.id }] : [],
         ...(!created?.id ? { invalidate: [parentId] } : {}),
     });
-    await drive.cache.invalidateFileAndParent(fpath, parentId);
+    await drive.cache.invalidateFileAndParent(fpath);
     const headers = new Headers();
     applyCompletionHeaders(headers, created);
     return new Response(null, { status: 201, headers });
@@ -208,7 +208,7 @@ async function putSmallKnownLength(
                 items: uploaded?.id ? [{ ...uploaded, id: uploaded.id }] : [],
                 invalidate: [parentId],
             });
-            await drive.cache.invalidateFileAndParent(fpath, parentId).catch(() => undefined);
+            await drive.cache.invalidateFileAndParent(fpath).catch(() => undefined);
             return new Response(await updated.text(), { status: updated.status });
         }
         indexedFile = await updated.json<UploadedDriveFile>().catch(() => null);

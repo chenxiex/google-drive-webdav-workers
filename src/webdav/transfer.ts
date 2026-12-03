@@ -305,8 +305,8 @@ async function handleTransfer(
                 invalidate: [...new Set([parentId, ...(!copy && sourceParentId ? [sourceParentId] : [])])],
             }).catch(error => console.error('Transfer sync invalidation failed:', error));
         }
-        const invalidations = [drive.cache.invalidateTransferPath(destPath, parentId, target?.mimeType === FOLDER_MIME || isFolder)];
-        if (!copy) invalidations.push(drive.cache.invalidateTransferPath(fpath, sourceParentId, isFolder));
+        const invalidations = [drive.cache.invalidateTransferPath(destPath, target?.mimeType === FOLDER_MIME || isFolder)];
+        if (!copy) invalidations.push(drive.cache.invalidateTransferPath(fpath, isFolder));
         await Promise.all(invalidations.map(promise => promise.catch(error => console.error('Transfer cache invalidation failed:', error))));
     }
 }

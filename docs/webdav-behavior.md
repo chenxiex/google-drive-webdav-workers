@@ -86,7 +86,7 @@ Property semantics follow [RFC 4918](https://www.rfc-editor.org/rfc/rfc4918.html
 - Drive permits 30 private properties per application per file, each at most 124 UTF-8 bytes for key plus value. Each 5-byte chunk key leaves 119 payload bytes: at most 3,570 bytes **including the versioned JSON/XML wrapper**, and less if other `appProperties` occupy slots (Drive also enforces an aggregate 100-property limit across applications). Exceeding capacity returns `507` without applying any updates in the batch.
 - All operations are parsed and validated before a single `files.update` `PATCH`. Invalid values receive `409`, protected writes receive `403` with `cannot-modify-protected-property`, and sibling properties in a rejected batch receive `424`. Missing resources receive `404`. Inspect per-property statuses inside the `207` multistatus response.
 - The single Drive `PATCH` is the atomic boundary for one request, not a cross-request transaction or lock; concurrent read-modify-write requests can overwrite each other. A lost `PATCH` response returns `502` without retry or rollback.
-- Property writes invalidate the current isolate's metadata and parent directory caches before returning.
+- Property writes invalidate cached metadata for the resource and its parent before returning.
 - Dead-property writes advance Drive's `modifiedTime` unless the same `PATCH` explicitly sets `modifiedTime`. Folder colors and timestamp precision may be normalized by Drive; read-back reflects Drive's stored values.
 
 ## PUT uploads
@@ -163,7 +163,7 @@ Verified with rclone v1.76.0: uploading a 26,214,523-byte file produced `PATCH` 
 ## DELETE
 
 - `DELETE` moves the target file or folder to Google Drive Trash via `PATCH /drive/v3/files/{id}` with `{ trashed: true }` (never permanently deleting items), returning `204 No Content` on success (`403` on the mount root `/`, `404` when missing or already trashed, and preserving upstream Drive error statuses such as `403`).
-- Trashing a folder moves the entire folder tree to Trash while preserving content, `modifiedTime`, and `appProperties` (dead properties); local metadata, descendant, and parent listing caches are evicted in `finally`, so deleted paths return `404` immediately even while Drive propagates descendant `trashed` flags asynchronously.
+- Trashing a folder moves the entire folder tree to Trash while preserving content, `modifiedTime`, and `appProperties` (dead properties). The worker evicts cached metadata for the folder, its parent, and its descendants in `finally`, so deleted paths return `404` immediately even while Drive propagates descendant `trashed` flags asynchronously.
 - Trashed items and folders can be restored in Google Drive (`trashed: false`) with their original Drive IDs, bytes, timestamps, and dead properties intact (note Drive's settled folder-restore behavior also clears `explicitlyTrashed` on previously trashed descendants).
 - Trashing in My Drive requires owner permission.
 
@@ -173,14 +173,14 @@ Verified with rclone v1.76.0: uploading a 26,214,523-byte file produced `PATCH` 
 - Hidden Workspace items and Shortcuts return `404` for direct reads, property requests, `MOVE`/`COPY` sources, and `DELETE` without calling `alt=media` or mutating Drive, and cannot be traversed as collections.
 - Because hidden items are filtered out during resolution and never cached, an ordinary file or folder sharing the same name in Drive resolves normally, and writes (`PUT`, `MKCOL`, `MOVE`/`COPY` destinations, TUS uploads) treat a path occupied only by a hidden item as absent without overwriting or trashing it.
 
-## Metadata and listing caches
+## Metadata cache and directory listings
 
 - One SQLite `SyncIndex` Durable Object per `ROOT_ID` indexes the account's My Drive user corpus, including items shared from My Drive and files already in Trash. It keeps names, parents, types, file versions, and Trash flags. An item with no visible parent keeps a null parent. Every WebDAV path starts at `ROOT_ID` and excludes inaccessible, hidden, and trashed branches.
 - A Durable Object Alarm maintains the index. Initial indexing takes a change cursor, stages flat `files.list` pages, and then catches up from the cursor. Later refreshes checkpoint `changes.list` pages and resume when an invocation reaches its work budget. SQLite publishes the complete view and next cursor together. Shared drives are outside the supported corpus.
 - The Alarm refreshes active mounts every 2 minutes 30 seconds and stops after 10 idle minutes once it catches up. Reads and writes use snapshots under 5 minutes old. External changes can make an old path temporarily address its former object or make a new path temporarily return `404`. Cold and expired requests wait up to 60 seconds for the same refresh, returning `504` if it is still pending.
 - Confirmed Worker writes update indexed objects and directory generations before responding when the index is available. A failed submission is retried with the same operation ID. A confirmed Drive write still returns success if the index remains unavailable, and the change feed catches up. The index uses Drive file versions to prevent older changes from undoing a local write.
-- The Worker resolves a complete path in one index call and fetches live properties by file ID as needed. When a path segment has multiple visible candidates with the same name, it uses the Drive lookup order for that segment. Directory listings still use Drive pagination for detailed properties and the index for membership. File and folder metadata caches are keyed by index epoch and parent generation. Listings pin their own and their child folders' generations before fetching Drive pages.
-- Directory `DAV:getetag` and the Graph space's `eTag` and `root.eTag` use `"<id>-<epoch>-<etag_gen>"`. Changes bump affected old and new ancestor directories. Isolate caches keep at most 128 entries per namespace, skip entries over 64 KiB, and expire file metadata and listings after 30 seconds and folder metadata after 5 minutes.
+- The Worker resolves a complete path in one index call and fetches live properties by file ID as needed. When a path segment has multiple visible candidates with the same name, it uses the Drive lookup order for that segment. Each directory listing fetches detailed properties through Drive pagination and uses the index for membership. Listings pin their own and their child folders' generations before fetching Drive pages.
+- Directory `DAV:getetag` and the Graph space's `eTag` and `root.eTag` use `"<id>-<epoch>-<etag_gen>"`. Changes bump affected old and new ancestor directories. The isolate metadata cache is keyed by index epoch and parent generation. It keeps at most 128 entries, skips entries over 64 KiB, and expires file metadata after 30 seconds and folder metadata after 5 minutes.
 
 See [test/support/mock-drive.md](../test/support/mock-drive.md) for the Drive mock contract and verified API behavior.
 

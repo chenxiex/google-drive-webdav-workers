@@ -96,7 +96,7 @@ export class SyncIndexClient {
         return this.generations.get(folderId) ?? null;
     }
 
-    async getDirectory(folderId: string): Promise<{ scope: CacheScope; children: IndexedPathItem[] } | null> {
+    async getDirectory(folderId: string): Promise<IndexedPathItem[] | null> {
         const pinned = this.generations.get(folderId);
         const data = await this.ready<DirectorySnapshot>('/directory', { id: folderId });
         const currentGen = data?.generations?.[folderId];
@@ -110,7 +110,7 @@ export class SyncIndexClient {
                 this.generations.set(id, { epoch: data.epoch, gen });
             }
         }
-        return { scope, children: data.children };
+        return data.children;
     }
 
     async getFolderEtags(folderIds: string[]): Promise<Map<string, string>> {

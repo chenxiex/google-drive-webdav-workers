@@ -65,7 +65,7 @@ export async function handleMkcol(drive: DriveClient, request: Request, mount: D
             items: created?.id ? [{ ...created, id: created.id }] : [],
             ...(!created?.id ? { invalidate: [parentMetadata.id] } : {}),
         });
-        await drive.cache.invalidateFileAndParent(fpath, parentMetadata.id);
+        await drive.cache.invalidateFileAndParent(fpath);
         return new Response(null, { status: 201 });
     }
     return new Response(await response.text(), { status: response.status });
@@ -132,7 +132,7 @@ export async function handleGet(drive: DriveClient, request: Request, mount: Dav
                 response = await drive.getFileContent(metadata.id, effectiveRange, abuse);
             } else if (response.status === 404) {
                 await response.body?.cancel();
-                await drive.cache.invalidateFileAndParent(fpath, metadata.parents?.[0]);
+                await drive.cache.invalidateFileAndParent(fpath);
                 response = await drive.getFileContent(metadata.id, effectiveRange, abuse);
             }
         } else {
@@ -220,7 +220,7 @@ export async function handleDelete(drive: DriveClient, request: Request, mount: 
             }
             // Evict even after an ambiguous upstream failure. Clear local paths
             // first, and never replace the Drive outcome with a cache error.
-            await drive.cache.invalidateTransferPath(fpath, metadata.parents?.[0], metadata.mimeType === FOLDER_MIME)
+            await drive.cache.invalidateTransferPath(fpath, metadata.mimeType === FOLDER_MIME)
                 .catch(error => console.error('DELETE cache invalidation failed:', error));
         }
     }

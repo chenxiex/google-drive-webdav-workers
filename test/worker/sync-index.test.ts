@@ -422,6 +422,25 @@ describe('SyncIndex background lifecycle', () => {
         await response.body?.cancel();
         expect(spy.mock.calls.map(([input]) => requestUrl(input)).filter(url => url.pathname === '/drive/v3/files')).toEqual([]);
     });
+
+    it.each([
+        { status: 429, body: JSON.stringify({ error: { message: 'Rate limit reached' } }) },
+        { status: 503, body: 'Service unavailable' },
+    ])('returns foreground files.list status $status after one attempt', async ({ status, body }) => {
+        expect((await readyIndex()).status).toBe(200);
+        const original = drive.handle.bind(drive);
+        const spy = vi.spyOn(drive, 'handle').mockImplementation((input, init) => {
+            if (requestUrl(input).pathname === '/drive/v3/files') {
+                return Promise.resolve(new Response(body, { status }));
+            }
+            return original(input, init);
+        });
+
+        const response = await request('/webdav/a/', { method: 'PROPFIND', headers: { Depth: '1' } });
+        expect(response.status).toBe(status);
+        await response.body?.cancel();
+        expect(spy.mock.calls.map(([input]) => requestUrl(input)).filter(url => url.pathname === '/drive/v3/files')).toHaveLength(1);
+    });
 });
 
 describe('SyncIndex incremental publication', () => {

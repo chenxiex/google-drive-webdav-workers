@@ -8,7 +8,6 @@ import { FOLDER_MIME, PROPERTY_FIELDS, SYNC_FILE_FIELDS, type StorageQuota, UPLO
 
 const FOLDER_META_TTL = 300000;
 const FILE_META_TTL = 30000;
-const OBJECTS_TTL = 30000;
 const MAX_THUMBNAIL_REDIRECTS = 2;
 const THUMBNAIL_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
@@ -211,7 +210,7 @@ export class DriveClient {
         if (path === '/') return this.rootMetadata();
         const bypassLeafCache = options?.bypassLeafCache ?? false;
         if (!bypassLeafCache) {
-            const cached = await this.cache.get(path, 'meta');
+            const cached = await this.cache.get(path);
             if (cached) return cached;
         }
 
@@ -225,7 +224,7 @@ export class DriveClient {
             const isLeaf = i === fragments.length - 1;
             if (metadata.mimeType !== FOLDER_MIME) return null;
             fullpath += name + '/';
-            let meta = !(isLeaf && bypassLeafCache) ? await this.cache.get(fullpath, 'meta') : null;
+            let meta = !(isLeaf && bypassLeafCache) ? await this.cache.get(fullpath) : null;
             if (!meta) {
                 // `getUrl` already decoded the path once; decoding again here
                 // threw a URIError for any name containing a literal "%".
@@ -242,11 +241,11 @@ export class DriveClient {
                     pageToken = result.nextPageToken;
                 } while (!visible && pageToken);
                 if (!visible) {
-                    if (isLeaf && bypassLeafCache) await this.cache.delete(fullpath, 'meta');
+                    if (isLeaf && bypassLeafCache) await this.cache.delete(fullpath);
                     return null;
                 }
                 const ttl = visible.mimeType === FOLDER_MIME ? FOLDER_META_TTL : FILE_META_TTL;
-                await this.cache.put(fullpath, visible, 'meta', ttl);
+                await this.cache.put(fullpath, visible, ttl);
                 meta = visible;
             }
             metadata = meta;
@@ -283,7 +282,7 @@ export class DriveClient {
 
         const scope = await sync.getGeneration(item.parentId ?? item.id);
         const cacheKey = scopedCacheKey(path, scope);
-        let metadata = scope && !bypassLeafCache ? await this.cache.get(cacheKey, 'meta') : null;
+        let metadata = scope && !bypassLeafCache ? await this.cache.get(cacheKey) : null;
         if (!metadata) {
             const response = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(item.id)
                 + '?fields=' + encodeURIComponent(`${PROPERTY_FIELDS},thumbnailLink,imageMediaMetadata,trashed`), {
@@ -291,18 +290,18 @@ export class DriveClient {
             });
             if (response.status === 404) {
                 await response.body?.cancel();
-                await this.cache.delete(path, 'meta');
+                await this.cache.delete(path);
                 return null;
             }
             if (!response.ok) throw new StatusError('Drive metadata read failed: ' + await response.text(), response.status);
             metadata = await response.json<any>();
             if (metadata.trashed || !isVisibleDriveItem(metadata)) {
-                await this.cache.delete(path, 'meta');
+                await this.cache.delete(path);
                 return null;
             }
             if (scope) {
                 const ttl = item.mimeType === FOLDER_MIME ? FOLDER_META_TTL : FILE_META_TTL;
-                await this.cache.put(cacheKey, metadata, 'meta', ttl);
+                await this.cache.put(cacheKey, metadata, ttl);
             }
         }
         // The published index determines the path during its freshness window.
@@ -317,14 +316,9 @@ export class DriveClient {
     }
 
     async getObjects(id: string): Promise<any[]> {
-        const directory = this.sync ? await this.sync.getDirectory(id) : null;
-        if (this.sync && !directory) return [];
-        const scope = directory?.scope ?? null;
-        const indexedChildren = directory ? new Map(directory.children.map(child => [child.id, child])) : null;
-        const canUseCache = !this.sync || scope !== null;
-        const cacheKey = scopedCacheKey(id, scope);
-        const cachedList = canUseCache ? await this.cache.get(cacheKey, 'objects') : null;
-        if (cachedList) return cachedList;
+        const children = this.sync ? await this.sync.getDirectory(id) : null;
+        if (this.sync && !children) return [];
+        const indexedChildren = children ? new Map(children.map(child => [child.id, child])) : null;
 
         let pageToken: string | undefined;
         const list: any[] = [];
@@ -349,9 +343,6 @@ export class DriveClient {
             }
         } while (pageToken);
 
-        if (canUseCache) {
-            await this.cache.put(cacheKey, list, 'objects', OBJECTS_TTL);
-        }
         return list;
     }
 
@@ -409,22 +400,15 @@ export class DriveClient {
         throw new StatusError('Preview thumbnail redirect blocked', 502);
     }
 
-    async queryDrive(params: Record<string, any>, retryCount: number = 0): Promise<any> {
+    async queryDrive(params: Record<string, any>): Promise<any> {
         const driveUrl = 'https://www.googleapis.com/drive/v3/files?' + encodeQueryString(params);
         const response = await fetch(driveUrl, { headers: { Authorization: 'Bearer ' + (await this.getAccessToken()) } });
-        const result: any = await response.json();
-
-        if (result.error) {
-            const errMsg = result.error.message || '';
-            const retriable = response.status === 429
-                || (typeof response.status === 'number' && response.status >= 500)
-                || errMsg.includes('Rate Limit')
-                || errMsg.includes('Quota exceeded');
-            if (retriable && retryCount < 3) {
-                await new Promise(resolve => setTimeout(resolve, 500 * Math.pow(2, retryCount)));
-                return this.queryDrive(params, retryCount + 1);
-            }
-            throw new StatusError(errMsg || 'Unknown Google Drive API Error', response.status);
+        const result = await response.json<any>().catch(() => null);
+        if (!response.ok) {
+            throw new StatusError(result?.error?.message || response.statusText || 'Drive files.list failed', response.status);
+        }
+        if (!result || result.error) {
+            throw new StatusError(result?.error?.message || 'Invalid Drive files.list response', 502);
         }
         return result;
     }

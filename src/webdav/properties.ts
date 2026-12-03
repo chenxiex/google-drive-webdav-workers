@@ -411,7 +411,7 @@ export async function handleProppatch(drive: DriveClient, request: Request, moun
         }).catch(error => console.error('PROPPATCH sync invalidation failed:', error));
         return new Response('Drive property update outcome uncertain; read properties before retrying', { status: 502 });
     } finally {
-        await drive.cache.invalidateFileAndParent(fpath, metadata.parents?.[0])
+        await drive.cache.invalidateFileAndParent(fpath)
             .catch(error => console.error('PROPPATCH cache invalidation failed:', error));
     }
 }

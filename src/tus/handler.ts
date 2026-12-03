@@ -93,7 +93,7 @@ async function cleanupFailedChecksum(
     }
     await drive.notifySync({ items: [], invalidate: [parentId] })
         .catch(() => console.error('TUS sync update failed'));
-    await drive.cache.invalidateFileAndParent(targetPath, parentId)
+    await drive.cache.invalidateFileAndParent(targetPath)
         .catch(() => console.error('TUS cache invalidation failed'));
 }
 
@@ -269,7 +269,7 @@ export async function handleTusCreate(
             ...(!completedFile.id ? { invalidate: [parentMetadata.id] } : {}),
         })
             .catch(() => console.error('TUS sync update failed'));
-        await drive.cache.invalidateFileAndParent(targetPath, parentMetadata.id)
+        await drive.cache.invalidateFileAndParent(targetPath)
             .catch(() => console.error('TUS cache invalidation failed'));
 
         const headers = tusHeaders({ Location: location, 'Upload-Offset': String(totalSize) });
@@ -357,7 +357,7 @@ export async function handleTusUpload(
             ...(!file?.id ? { invalidate: [parentId] } : {}),
         })
             .catch(() => console.error('TUS sync update failed'));
-        await drive.cache.invalidateFileAndParent(targetPath, parentId)
+        await drive.cache.invalidateFileAndParent(targetPath)
             .catch(() => console.error('TUS cache invalidation failed'));
     } else if (response.headers.get('x-tus-checksum-mismatch') === '1') {
         const targetPath = decodeURIComponent(response.headers.get('x-tus-target-path')!);

@@ -17,33 +17,31 @@ describe('folderEtag and scoped MemoryCache', () => {
         const scope2 = { epoch: 'aaaa1111', gen: 2 };
         const scopeEpoch2 = { epoch: 'bbbb2222', gen: 1 };
 
-        await cache.put(scopedCacheKey('/a/file.txt/', scope1), { id: 'old' }, 'meta', 60_000);
-        await cache.put(scopedCacheKey('/a/file.txt/', scope2), { id: 'new' }, 'meta', 60_000);
-        await cache.put(scopedCacheKey('/a/file.txt/', scopeEpoch2), { id: 'reseeded' }, 'meta', 60_000);
-        await cache.put(scopedCacheKey('/a/', scope1), { id: 'folder-a' }, 'meta', 60_000);
-        await cache.put(scopedCacheKey('folder-a', scope1), [{ id: 'f1' }], 'objects', 60_000);
-        await cache.put(scopedCacheKey('/a/sub/child.txt/', scope1), { id: 'child' }, 'meta', 60_000);
-        await cache.put(scopedCacheKey('/b/keep.txt/', scope1), { id: 'keep' }, 'meta', 60_000);
+        await cache.put(scopedCacheKey('/a/file.txt/', scope1), { id: 'old' }, 60_000);
+        await cache.put(scopedCacheKey('/a/file.txt/', scope2), { id: 'new' }, 60_000);
+        await cache.put(scopedCacheKey('/a/file.txt/', scopeEpoch2), { id: 'reseeded' }, 60_000);
+        await cache.put(scopedCacheKey('/a/', scope1), { id: 'folder-a' }, 60_000);
+        await cache.put(scopedCacheKey('/a/sub/child.txt/', scope1), { id: 'child' }, 60_000);
+        await cache.put(scopedCacheKey('/b/keep.txt/', scope1), { id: 'keep' }, 60_000);
 
-        expect(await cache.get(scopedCacheKey('/a/file.txt/', scope1), 'meta')).toEqual({ id: 'old' });
-        expect(await cache.get(scopedCacheKey('/a/file.txt/', scope2), 'meta')).toEqual({ id: 'new' });
-        expect(await cache.get(scopedCacheKey('/a/file.txt/', scopeEpoch2), 'meta')).toEqual({ id: 'reseeded' });
+        expect(await cache.get(scopedCacheKey('/a/file.txt/', scope1))).toEqual({ id: 'old' });
+        expect(await cache.get(scopedCacheKey('/a/file.txt/', scope2))).toEqual({ id: 'new' });
+        expect(await cache.get(scopedCacheKey('/a/file.txt/', scopeEpoch2))).toEqual({ id: 'reseeded' });
 
-        await cache.invalidateFileAndParent('/a/file.txt/', 'folder-a');
-        expect(await cache.get(scopedCacheKey('/a/file.txt/', scope1), 'meta')).toBeNull();
-        expect(await cache.get(scopedCacheKey('/a/file.txt/', scope2), 'meta')).toBeNull();
-        expect(await cache.get(scopedCacheKey('/a/file.txt/', scopeEpoch2), 'meta')).toBeNull();
-        expect(await cache.get(scopedCacheKey('/a/', scope1), 'meta')).toBeNull();
-        expect(await cache.get(scopedCacheKey('folder-a', scope1), 'objects')).toBeNull();
-        expect(await cache.get(scopedCacheKey('/b/keep.txt/', scope1), 'meta')).toEqual({ id: 'keep' });
+        await cache.invalidateFileAndParent('/a/file.txt/');
+        expect(await cache.get(scopedCacheKey('/a/file.txt/', scope1))).toBeNull();
+        expect(await cache.get(scopedCacheKey('/a/file.txt/', scope2))).toBeNull();
+        expect(await cache.get(scopedCacheKey('/a/file.txt/', scopeEpoch2))).toBeNull();
+        expect(await cache.get(scopedCacheKey('/a/', scope1))).toBeNull();
+        expect(await cache.get(scopedCacheKey('/b/keep.txt/', scope1))).toEqual({ id: 'keep' });
 
-        await cache.invalidateTransferPath('/a/', undefined, true);
-        expect(await cache.get(scopedCacheKey('/a/sub/child.txt/', scope1), 'meta')).toBeNull();
-        expect(await cache.get(scopedCacheKey('/b/keep.txt/', scope1), 'meta')).toEqual({ id: 'keep' });
+        await cache.invalidateTransferPath('/a/', true);
+        expect(await cache.get(scopedCacheKey('/a/sub/child.txt/', scope1))).toBeNull();
+        expect(await cache.get(scopedCacheKey('/b/keep.txt/', scope1))).toEqual({ id: 'keep' });
 
-        await cache.put(scopedCacheKey('/', scope1), { id: 'root' }, 'meta', 60_000);
-        await cache.delete('/', 'meta');
-        expect(await cache.get(scopedCacheKey('/', scope1), 'meta')).toEqual({ id: 'root' });
+        await cache.put(scopedCacheKey('/', scope1), { id: 'root' }, 60_000);
+        await cache.delete('/');
+        expect(await cache.get(scopedCacheKey('/', scope1))).toEqual({ id: 'root' });
     });
 });
 

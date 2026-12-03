@@ -3,6 +3,7 @@
 ## Verification
 
 - Run `pnpm check` (`pnpm typecheck && pnpm lint && pnpm test --run`) after edits; default tests run offline against Miniflare and `MockDrive`.
+- Verify API behavior against live Google Drive before adding it to `MockDrive`. Inject synthetic responses at the test's outbound HTTP boundary. See the [MockDrive contract](test/support/mock-drive.md).
 
 ## General Rules
 

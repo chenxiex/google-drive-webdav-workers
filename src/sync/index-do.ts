@@ -7,11 +7,12 @@ export { type SyncMutation, folderEtag } from './types';
 
 export const SYNC_POLL_INTERVAL_MS = 30_000;
 const MAX_CHANGE_PAGES = 50;
-const SEED_CONCURRENCY = 6;
+const SCAN_CONCURRENCY = 6;
 const MAX_RETRIES = 2;
 const MAX_RETRY_DELAY_MS = 1000;
-const CHANGES_FIELDS = 'nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(id,name,mimeType,parents,trashed))';
-const SEED_LIST_FIELDS = 'nextPageToken,files(id,mimeType,parents)';
+const CHANGES_FIELDS = 'nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(mimeType,parents,trashed))';
+const INDEX_LIST_FIELDS = 'nextPageToken,incompleteSearch,files(id,mimeType,parents)';
+const INDEX_SCOPE = 'account';
 
 interface ItemRow extends Record<string, SqlStorageValue> {
     id: string;
@@ -26,8 +27,6 @@ interface MetaRow extends Record<string, SqlStorageValue> {
 }
 
 interface DriveChangeFile {
-    id?: string;
-    name?: string;
     mimeType?: string;
     parents?: string[];
     trashed?: boolean;
@@ -40,9 +39,9 @@ interface DriveChange {
     file?: DriveChangeFile;
 }
 
-interface ScannedItem {
+interface IndexedItem {
     id: string;
-    parentId: string;
+    parentId: string | null;
     isFolder: boolean;
 }
 
@@ -111,6 +110,7 @@ export class SyncIndex extends DurableObject {
     private loaded = false;
     private configRootId = '';
     private resolvedRootId = '';
+    private indexScope = '';
     private pageToken = '';
     private epoch = '';
     private genSeq = 0;
@@ -131,6 +131,15 @@ export class SyncIndex extends DurableObject {
                 etag_gen INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_items_parent ON items(parent_id);
+            CREATE TABLE IF NOT EXISTS pending_folders (
+                id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS seed_items (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                is_folder INTEGER NOT NULL,
+                etag_gen INTEGER NOT NULL
+            );
         `);
     }
 
@@ -149,6 +158,7 @@ export class SyncIndex extends DurableObject {
         const meta = new Map(rows.map(row => [row.key, row.value]));
         this.configRootId = meta.get('config_root_id') ?? '';
         this.resolvedRootId = meta.get('resolved_root_id') ?? '';
+        this.indexScope = meta.get('index_scope') ?? '';
         this.pageToken = meta.get('page_token') ?? '';
         this.epoch = meta.get('epoch') ?? '';
         const genSeq = Number(meta.get('gen_seq') ?? '0');
@@ -183,6 +193,17 @@ export class SyncIndex extends DurableObject {
         ).toArray()[0];
     }
 
+    private putItem(table: 'items' | 'seed_items', item: IndexedItem, folderGen: number): void {
+        this.ctx.storage.sql.exec(
+            `INSERT INTO ${table} (id, parent_id, is_folder, etag_gen) VALUES (?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET parent_id = excluded.parent_id, is_folder = excluded.is_folder`,
+            item.id,
+            item.parentId,
+            item.isFolder ? 1 : 0,
+            item.isFolder ? folderGen : 0,
+        );
+    }
+
     private normalizeId(id: string): string {
         if (id === this.configRootId && this.resolvedRootId) {
             return this.resolvedRootId;
@@ -192,14 +213,37 @@ export class SyncIndex extends DurableObject {
 
     private collectAncestors(startId: string | null | undefined, out: Set<string>): void {
         let current = startId ? this.normalizeId(startId) : null;
-        const seen = new Set<string>();
-        while (current && !seen.has(current)) {
-            seen.add(current);
+        while (current && !out.has(current)) {
             const row = this.getItemRow(current);
             if (!row || !row.is_folder) break;
             out.add(row.id);
+            if (current === this.resolvedRootId) break;
             current = row.parent_id;
         }
+    }
+
+    private folderInRoot(
+        id: string,
+        membership: Map<string, boolean>,
+        parentOf = (folderId: string): string | null => {
+            const row = this.getItemRow(folderId);
+            return row?.is_folder ? row.parent_id : null;
+        },
+    ): boolean {
+        const traversed = new Set<string>();
+        let current: string | null = id;
+        let inside = false;
+        while (current && !traversed.has(current)) {
+            const cached = membership.get(current);
+            if (cached !== undefined) {
+                inside = cached;
+                break;
+            }
+            traversed.add(current);
+            current = parentOf(current);
+        }
+        for (const folderId of traversed) membership.set(folderId, inside);
+        return inside;
     }
 
     private deleteSubtree(rootId: string): void {
@@ -236,71 +280,90 @@ export class SyncIndex extends DurableObject {
         return nextGen;
     }
 
-    private async listFolderChildren(
-        folderId: string,
+    private async *listIndexPages(
         accessToken: string,
-    ): Promise<Array<{ id?: string; mimeType?: string; parents?: string[] }>> {
-        const items: Array<{ id?: string; mimeType?: string; parents?: string[] }> = [];
+        scope: { corpora: 'user' } | { corpora: 'drive'; driveId: string } | { parentId: string },
+    ): AsyncGenerator<Array<DriveChangeFile & { id?: string }>> {
         let pageToken: string | undefined;
         do {
             const query = encodeQueryString({
                 includeItemsFromAllDrives: 'true',
                 supportsAllDrives: 'true',
+                spaces: 'drive',
                 pageSize: '1000',
-                q: `'${escapeQuery(folderId)}' in parents and trashed = false`,
-                fields: SEED_LIST_FIELDS,
+                ...('parentId' in scope
+                    ? { q: `'${escapeQuery(scope.parentId)}' in parents and trashed = false` }
+                    : { ...scope, q: 'trashed = false' }),
+                fields: INDEX_LIST_FIELDS,
                 ...(pageToken ? { pageToken } : {}),
             });
             const res = await fetchDriveJson<{
+                incompleteSearch?: boolean;
                 nextPageToken?: string;
-                files?: Array<{ id?: string; mimeType?: string; parents?: string[] }>;
+                files?: Array<DriveChangeFile & { id?: string }>;
             }>('https://www.googleapis.com/drive/v3/files?' + query, accessToken);
-            if (!res.ok || !res.data) {
-                throw new StatusError(extractDriveError(res.data, 'Drive folder scan failed'), res.status || 502);
+            if (!res.ok || !res.data || typeof res.data !== 'object' || Array.isArray(res.data)) {
+                throw new StatusError(extractDriveError(res.data, 'Drive index listing failed'), res.ok ? 502 : res.status);
             }
-            if (Array.isArray(res.data.files)) {
-                items.push(...res.data.files);
+            if (res.data.incompleteSearch) {
+                throw new StatusError('Drive index listing was incomplete', 502);
             }
+            if (res.data.files !== undefined && !Array.isArray(res.data.files)) {
+                throw new StatusError('Drive index listing returned invalid files', 502);
+            }
+            yield res.data.files ?? [];
             pageToken = typeof res.data.nextPageToken === 'string' && res.data.nextPageToken
                 ? res.data.nextPageToken
                 : undefined;
         } while (pageToken);
-        return items;
     }
 
     private async scanSubtree(
         startFolderIds: string[],
         accessToken: string,
-        visited: Set<string>,
-    ): Promise<ScannedItem[]> {
-        const discovered: ScannedItem[] = [];
-        let frontier: string[] = [];
-        for (const id of startFolderIds) {
-            if (!visited.has(id)) {
-                visited.add(id);
-                frontier.push(id);
-            }
-        }
+        skipFolder: (id: string) => boolean,
+    ): Promise<IndexedItem[]> {
+        const discovered: IndexedItem[] = [];
+        const visited = new Set(startFolderIds);
+        let frontier = [...visited];
         while (frontier.length > 0) {
             const nextFrontier: string[] = [];
-            for (let i = 0; i < frontier.length; i += SEED_CONCURRENCY) {
-                const batch = frontier.slice(i, i + SEED_CONCURRENCY);
-                const lists = await Promise.all(
-                    batch.map(async parentId => ({ parentId, children: await this.listFolderChildren(parentId, accessToken) })),
-                );
-                for (const { parentId, children } of lists) {
-                    for (const child of children) {
-                        if (!child.id || !isVisibleDriveItem(child) || visited.has(child.id)) continue;
-                        visited.add(child.id);
-                        const isFolder = child.mimeType === FOLDER_MIME;
-                        discovered.push({ id: child.id, parentId, isFolder });
-                        if (isFolder) nextFrontier.push(child.id);
+            for (let i = 0; i < frontier.length; i += SCAN_CONCURRENCY) {
+                const batch = frontier.slice(i, i + SCAN_CONCURRENCY);
+                await Promise.all(batch.map(async parentId => {
+                    for await (const children of this.listIndexPages(accessToken, { parentId })) {
+                        for (const child of children) {
+                            if (!child.id || !isVisibleDriveItem(child) || visited.has(child.id)) continue;
+                            visited.add(child.id);
+                            const isFolder = child.mimeType === FOLDER_MIME;
+                            discovered.push({ id: child.id, parentId, isFolder });
+                            if (isFolder && !skipFolder(child.id)) nextFrontier.push(child.id);
+                        }
                     }
-                }
+                }));
             }
             frontier = nextFrontier;
         }
         return discovered;
+    }
+
+    private async stageIndexPages(
+        accessToken: string,
+        scope: { corpora: 'user' } | { corpora: 'drive'; driveId: string },
+        rootId: string,
+    ): Promise<void> {
+        for await (const files of this.listIndexPages(accessToken, scope)) {
+            this.ctx.storage.transactionSync(() => {
+                for (const file of files) {
+                    if (!file.id || file.id === rootId || !isVisibleDriveItem(file)) continue;
+                    this.putItem('seed_items', {
+                        id: file.id,
+                        parentId: file.parents?.[0] ?? null,
+                        isFolder: file.mimeType === FOLDER_MIME,
+                    }, 1);
+                }
+            });
+        }
     }
 
     private async seed(configRootId: string, accessToken: string): Promise<void> {
@@ -315,8 +378,8 @@ export class SyncIndex extends DurableObject {
         }
         const startPageToken = tokenRes.data.startPageToken;
 
-        const rootRes = await fetchDriveJson<{ id?: string; mimeType?: string; trashed?: boolean }>(
-            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(configRootId)}?supportsAllDrives=true&fields=id,mimeType,trashed`,
+        const rootRes = await fetchDriveJson<DriveChangeFile & { id?: string; driveId?: string }>(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(configRootId)}?supportsAllDrives=true&fields=id,mimeType,parents,trashed,driveId`,
             accessToken,
         );
         if (!rootRes.ok || !rootRes.data) {
@@ -329,35 +392,49 @@ export class SyncIndex extends DurableObject {
             throw new StatusError('Configured ROOT_ID is not a folder', 500);
         }
         const resolvedRootId = typeof rootRes.data.id === 'string' && rootRes.data.id ? rootRes.data.id : configRootId;
-        const scanned = await this.scanSubtree([resolvedRootId], accessToken, new Set<string>());
+        const root: IndexedItem = { id: resolvedRootId, parentId: rootRes.data.parents?.[0] ?? null, isFolder: true };
         const nextEpoch = generateEpoch(this.epoch);
-        const now = Date.now();
-
-        this.ctx.storage.transactionSync(() => {
-            this.ctx.storage.sql.exec('DELETE FROM items');
-            this.ctx.storage.sql.exec(
-                'INSERT INTO items (id, parent_id, is_folder, etag_gen) VALUES (?, NULL, 1, 1)',
-                resolvedRootId,
-            );
-            for (const item of scanned) {
-                this.ctx.storage.sql.exec(
-                    'INSERT OR REPLACE INTO items (id, parent_id, is_folder, etag_gen) VALUES (?, ?, ?, ?)',
-                    item.id,
-                    item.parentId,
-                    item.isFolder ? 1 : 0,
-                    item.isFolder ? 1 : 0,
-                );
+        // Stage pages in SQLite so larger accounts do not need to hold their
+        // full file list in Worker memory. Publish the tree and cursor together.
+        this.ctx.storage.sql.exec('DELETE FROM seed_items');
+        let now: number;
+        try {
+            await this.stageIndexPages(accessToken, { corpora: 'user' }, root.id);
+            if (rootRes.data.driveId) {
+                try {
+                    await this.stageIndexPages(accessToken, { corpora: 'drive', driveId: rootRes.data.driveId }, root.id);
+                } catch (error) {
+                    if (!(error instanceof StatusError) || (error.status !== 403 && error.status !== 404)) throw error;
+                    // A user can access a shared-drive folder without being
+                    // allowed to enumerate the shared drive itself.
+                    const subtree = await this.scanSubtree([root.id], accessToken, () => false);
+                    this.ctx.storage.transactionSync(() => {
+                        for (const item of subtree) this.putItem('seed_items', item, 1);
+                    });
+                }
             }
-            this.setMeta('config_root_id', configRootId);
-            this.setMeta('resolved_root_id', resolvedRootId);
-            this.setMeta('page_token', startPageToken);
-            this.setMeta('epoch', nextEpoch);
-            this.setMeta('gen_seq', '1');
-            this.setMeta('last_poll_at', String(now));
-        });
+            now = Date.now();
+            this.ctx.storage.transactionSync(() => {
+                this.putItem('seed_items', root, 1);
+                this.ctx.storage.sql.exec('DELETE FROM items');
+                this.ctx.storage.sql.exec('INSERT INTO items SELECT id, parent_id, is_folder, etag_gen FROM seed_items');
+                this.setMeta('config_root_id', configRootId);
+                this.setMeta('resolved_root_id', resolvedRootId);
+                this.setMeta('index_scope', INDEX_SCOPE);
+                this.setMeta('page_token', startPageToken);
+                this.setMeta('epoch', nextEpoch);
+                this.setMeta('gen_seq', '1');
+                this.setMeta('last_poll_at', String(now));
+                this.ctx.storage.sql.exec('DELETE FROM seed_items');
+            });
+        } catch (error) {
+            this.ctx.storage.sql.exec('DELETE FROM seed_items');
+            throw error;
+        }
 
         this.configRootId = configRootId;
         this.resolvedRootId = resolvedRootId;
+        this.indexScope = INDEX_SCOPE;
         this.pageToken = startPageToken;
         this.epoch = nextEpoch;
         this.genSeq = 1;
@@ -367,7 +444,7 @@ export class SyncIndex extends DurableObject {
 
     private async ensureSeeded(configRootId: string, accessToken: string): Promise<boolean> {
         this.loadFromStorage();
-        if (!this.pageToken || !this.resolvedRootId || this.configRootId !== configRootId) {
+        if (this.indexScope !== INDEX_SCOPE || !this.pageToken || !this.resolvedRootId || this.configRootId !== configRootId) {
             await this.seed(configRootId, accessToken);
             return true;
         }
@@ -385,6 +462,7 @@ export class SyncIndex extends DurableObject {
         for (let page = 0; page < MAX_CHANGE_PAGES; page++) {
             const query = encodeQueryString({
                 pageToken: cursor,
+                spaces: 'drive',
                 pageSize: '1000',
                 includeItemsFromAllDrives: 'true',
                 supportsAllDrives: 'true',
@@ -437,154 +515,60 @@ export class SyncIndex extends DurableObject {
             return { reseeded: true, polled: true };
         }
 
-        const existingFolders = new Map<string, string | null>();
-        for (const row of this.ctx.storage.sql.exec<{ id: string; parent_id: string | null }>('SELECT id, parent_id FROM items WHERE is_folder = 1').toArray()) {
-            existingFolders.set(row.id, row.parent_id);
-        }
-
-        const postFolderParent = new Map(existingFolders);
         const removedIds = new Set<string>();
-        const liveFolderIds: string[] = [];
-        const liveFiles: Array<{ id: string; parentId: string | null }> = [];
+        const liveItems = new Map<string, IndexedItem>();
+        const newFolders: string[] = [];
+        const oldAncestors = new Set<string>();
+        for (const [id, change] of latestById) {
+            const existing = this.getItemRow(id);
+            if (existing) this.collectAncestors(existing.parent_id, oldAncestors);
 
-        for (const [fileId, change] of latestById) {
-            if (fileId === this.resolvedRootId) continue;
             const file = change.file;
             if (change.removed || !file || file.trashed === true || !isVisibleDriveItem(file)) {
-                removedIds.add(fileId);
-                postFolderParent.delete(fileId);
+                removedIds.add(id);
                 continue;
             }
-            const rawParent = file.parents?.[0];
-            const parentId = rawParent ? this.normalizeId(rawParent) : null;
-            if (file.mimeType === FOLDER_MIME) {
-                postFolderParent.set(fileId, parentId);
-                liveFolderIds.push(fileId);
-            } else {
-                liveFiles.push({ id: fileId, parentId });
-            }
+            const isFolder = file.mimeType === FOLDER_MIME;
+            liveItems.set(id, { id, parentId: file.parents?.[0] ? this.normalizeId(file.parents[0]) : null, isFolder });
+            if (isFolder && !existing?.is_folder) newFolders.push(id);
         }
 
-        const isInsideRoot = (folderId: string): boolean => {
-            let current: string | null | undefined = folderId;
-            const seen = new Set<string>();
-            while (current && !seen.has(current)) {
-                if (current === this.resolvedRootId) return true;
-                if (!postFolderParent.has(current)) return false;
-                seen.add(current);
-                current = postFolderParent.get(current);
-            }
-            return false;
-        };
-
-        const movedOutFolderIds: string[] = [];
-        for (const folderId of existingFolders.keys()) {
-            if (folderId !== this.resolvedRootId && !removedIds.has(folderId) && !isInsideRoot(folderId)) {
-                movedOutFolderIds.push(folderId);
-            }
-        }
-
-        const liveInsideFolders: Array<{ id: string; parentId: string }> = [];
-        const newlyEnteredFolders: string[] = [];
-        for (const folderId of liveFolderIds) {
-            const parentId = postFolderParent.get(folderId);
-            if (parentId && isInsideRoot(folderId)) {
-                liveInsideFolders.push({ id: folderId, parentId });
-                if (!existingFolders.has(folderId)) {
-                    newlyEnteredFolders.push(folderId);
-                }
-            } else if (existingFolders.has(folderId)) {
-                movedOutFolderIds.push(folderId);
-            }
-        }
-
-        const keptExistingFolders = new Set<string>([this.resolvedRootId]);
-        for (const folderId of existingFolders.keys()) {
-            if (!removedIds.has(folderId) && !movedOutFolderIds.includes(folderId) && isInsideRoot(folderId)) {
-                keptExistingFolders.add(folderId);
-            }
-        }
-
-        const scannedChildren = newlyEnteredFolders.length > 0
-            ? await this.scanSubtree(newlyEnteredFolders, accessToken, keptExistingFolders)
-            : [];
-
+        const pending = new Set(this.ctx.storage.sql.exec<{ id: string }>('SELECT id FROM pending_folders').toArray().map(row => row.id));
+        for (const id of newFolders) pending.add(id);
+        const membership = new Map([[this.resolvedRootId, true]]);
+        const needsScan = new Set([...pending].filter(id => this.folderInRoot(id, membership, folderId => {
+            if (removedIds.has(folderId)) return null;
+            const changed = liveItems.get(folderId);
+            if (changed) return changed.isFolder ? changed.parentId : null;
+            const row = this.getItemRow(folderId);
+            return row?.is_folder ? row.parent_id : null;
+        })));
+        // Defer discovery of previously unseen descendants until the folder is
+        // reachable from ROOT_ID. Known subtrees retain their relationships.
+        const scannedChildren = await this.scanSubtree([...needsScan], accessToken,
+            id => !pending.has(id) && Boolean(this.getItemRow(id)?.is_folder));
         const now = Date.now();
         this.ctx.storage.transactionSync(() => {
-            const bubbleTargets = new Set<string>();
-            for (const fileId of latestById.keys()) {
-                if (fileId === this.resolvedRootId) {
-                    bubbleTargets.add(this.resolvedRootId);
-                    continue;
-                }
-                const existing = this.getItemRow(fileId);
-                if (existing) {
-                    this.collectAncestors(existing.parent_id, bubbleTargets);
-                }
+            const nextGen = this.genSeq + 1;
+            for (const item of scannedChildren) this.putItem('items', item, nextGen);
+            for (const item of liveItems.values()) this.putItem('items', item, nextGen);
+            for (const id of newFolders) {
+                if (!needsScan.has(id)) this.ctx.storage.sql.exec('INSERT OR IGNORE INTO pending_folders (id) VALUES (?)', id);
+            }
+            for (const id of needsScan) this.ctx.storage.sql.exec('DELETE FROM pending_folders WHERE id = ?', id);
+
+            // Apply reparenting before deleting subtrees so a surviving folder
+            // that moved away keeps the descendants that had no change record.
+            for (const id of removedIds) {
+                if (this.getItemRow(id)) this.deleteSubtree(id);
             }
 
-            for (const fileId of removedIds) {
-                if (fileId !== this.resolvedRootId) this.deleteSubtree(fileId);
+            const newAncestors = new Set<string>();
+            for (const item of [...scannedChildren, ...liveItems.values()]) {
+                this.collectAncestors(item.isFolder ? item.id : item.parentId, newAncestors);
             }
-            for (const folderId of movedOutFolderIds) {
-                this.deleteSubtree(folderId);
-            }
-
-            const newGenCandidate = this.genSeq + 1;
-            for (const folder of liveInsideFolders) {
-                const existing = this.getItemRow(folder.id);
-                if (existing) {
-                    this.ctx.storage.sql.exec(
-                        'UPDATE items SET parent_id = ?, is_folder = 1 WHERE id = ?',
-                        folder.parentId,
-                        folder.id,
-                    );
-                } else {
-                    this.ctx.storage.sql.exec(
-                        'INSERT INTO items (id, parent_id, is_folder, etag_gen) VALUES (?, ?, 1, ?)',
-                        folder.id,
-                        folder.parentId,
-                        newGenCandidate,
-                    );
-                }
-            }
-            for (const item of scannedChildren) {
-                this.ctx.storage.sql.exec(
-                    'INSERT INTO items (id, parent_id, is_folder, etag_gen) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET parent_id = excluded.parent_id, is_folder = excluded.is_folder',
-                    item.id,
-                    item.parentId,
-                    item.isFolder ? 1 : 0,
-                    item.isFolder ? newGenCandidate : 0,
-                );
-            }
-
-            const affectedParents = new Set<string>();
-            for (const file of liveFiles) {
-                const parentRow = file.parentId ? this.getItemRow(file.parentId) : undefined;
-                if (parentRow && parentRow.is_folder) {
-                    this.ctx.storage.sql.exec(
-                        'INSERT INTO items (id, parent_id, is_folder, etag_gen) VALUES (?, ?, 0, 0) ON CONFLICT(id) DO UPDATE SET parent_id = excluded.parent_id, is_folder = 0',
-                        file.id,
-                        file.parentId,
-                    );
-                    affectedParents.add(parentRow.id);
-                } else {
-                    this.ctx.storage.sql.exec('DELETE FROM items WHERE id = ?', file.id);
-                }
-            }
-
-            for (const folder of liveInsideFolders) {
-                const row = this.getItemRow(folder.id);
-                if (row?.is_folder) {
-                    bubbleTargets.add(folder.id);
-                    this.collectAncestors(row.parent_id, bubbleTargets);
-                }
-            }
-            for (const parentId of affectedParents) {
-                this.collectAncestors(parentId, bubbleTargets);
-            }
-
-            this.bumpTargets(bubbleTargets);
+            for (const id of oldAncestors) newAncestors.add(id);
+            this.bumpTargets(newAncestors);
             this.setMeta('page_token', newStartPageToken);
             this.setMeta('last_poll_at', String(now));
             this.pageToken = newStartPageToken;
@@ -596,7 +580,7 @@ export class SyncIndex extends DurableObject {
 
     private applyMutation(configRootId: string, mutation: SyncMutation): { initialized: boolean } {
         this.loadFromStorage();
-        if (!this.pageToken || !this.resolvedRootId || this.configRootId !== configRootId) {
+        if (this.indexScope !== INDEX_SCOPE || !this.pageToken || !this.resolvedRootId || this.configRootId !== configRootId) {
             return { initialized: false };
         }
 
@@ -612,13 +596,7 @@ export class SyncIndex extends DurableObject {
                     if (existing) this.collectAncestors(existing.parent_id, bubbleTargets);
                     const parentRow = this.getItemRow(parentId);
                     if (parentRow?.is_folder) {
-                        this.ctx.storage.sql.exec(
-                            'INSERT INTO items (id, parent_id, is_folder, etag_gen) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET parent_id = excluded.parent_id, is_folder = excluded.is_folder',
-                            id,
-                            parentId,
-                            mutation.isFolder ? 1 : 0,
-                            existing ? existing.etag_gen : (mutation.isFolder ? nextGenCandidate : 0),
-                        );
+                        this.putItem('items', { id, parentId, isFolder: mutation.isFolder }, nextGenCandidate);
                         if (mutation.isFolder) bubbleTargets.add(id);
                         this.collectAncestors(parentId, bubbleTargets);
                     }
@@ -636,13 +614,7 @@ export class SyncIndex extends DurableObject {
                         for (const item of mutation.items) {
                             const itemId = this.normalizeId(item.id);
                             const itemParentId = this.normalizeId(item.parentId);
-                            this.ctx.storage.sql.exec(
-                                'INSERT INTO items (id, parent_id, is_folder, etag_gen) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET parent_id = excluded.parent_id, is_folder = excluded.is_folder',
-                                itemId,
-                                itemParentId,
-                                item.isFolder ? 1 : 0,
-                                item.isFolder ? nextGenCandidate : 0,
-                            );
+                            this.putItem('items', { id: itemId, parentId: itemParentId, isFolder: item.isFolder }, nextGenCandidate);
                             if (item.isFolder && itemParentId === parentId) {
                                 bubbleTargets.add(itemId);
                             }
@@ -698,13 +670,7 @@ export class SyncIndex extends DurableObject {
                     const oldParentId = existing?.parent_id ?? (mutation.oldParentId ? this.normalizeId(mutation.oldParentId) : null);
                     if (oldParentId) this.collectAncestors(oldParentId, bubbleTargets);
                     if (this.getItemRow(newParentId)?.is_folder) {
-                        this.ctx.storage.sql.exec(
-                            'INSERT INTO items (id, parent_id, is_folder, etag_gen) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET parent_id = excluded.parent_id, is_folder = excluded.is_folder',
-                            id,
-                            newParentId,
-                            mutation.isFolder ? 1 : 0,
-                            existing ? existing.etag_gen : (mutation.isFolder ? nextGenCandidate : 0),
-                        );
+                        this.putItem('items', { id, parentId: newParentId, isFolder: mutation.isFolder }, nextGenCandidate);
                         if (mutation.isFolder) bubbleTargets.add(id);
                         this.collectAncestors(newParentId, bubbleTargets);
                     }
@@ -749,10 +715,12 @@ export class SyncIndex extends DurableObject {
                     if (!reseeded && body.poll && Date.now() - this.lastPollAt >= SYNC_POLL_INTERVAL_MS) {
                         await this.pollChanges(body.rootId, body.accessToken);
                     }
-                    const generations: Record<string, number> = {};
+                    const generations: Record<string, number> = Object.create(null);
+                    const membership = new Map([[this.resolvedRootId, true]]);
                     for (const rawId of body.ids) {
-                        const row = this.getItemRow(this.normalizeId(rawId));
-                        if (row?.is_folder) {
+                        const id = this.normalizeId(rawId);
+                        const row = this.getItemRow(id);
+                        if (row?.is_folder && this.folderInRoot(id, membership)) {
                             generations[rawId] = row.etag_gen;
                         }
                     }

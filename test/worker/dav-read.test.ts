@@ -202,15 +202,15 @@ describe('original file downloads', () => {
 		const name = id + '.bin';
 		drive.add({ id, name, mimeType: 'application/octet-stream', parents: ['root'], size: content.length, content });
 		const revId = drive.findById(id)!.headRevisionId!;
-		if (status === 404) drive.purgeRevision(id, revId);
 
 		const handle = drive.handle.bind(drive);
 		const mediaUrls: string[] = [];
 		vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
 			const url = String(input);
 			if (url.includes('alt=media')) mediaUrls.push(url);
-			if (status === 403 && url.includes(`/revisions/${revId}`)) {
-				return new Response(JSON.stringify({ error: { code: 403, errors: [{ reason: 'insufficientFilePermissions' }] } }), { status: 403 });
+			if (url.includes(`/revisions/${revId}`)) {
+				const reason = status === 403 ? 'insufficientFilePermissions' : 'notFound';
+				return new Response(JSON.stringify({ error: { code: status, errors: [{ reason }] } }), { status });
 			}
 			return handle(input, init);
 		});

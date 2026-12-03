@@ -59,6 +59,16 @@ async function getGraphRootEtag(bindings: Env = env as Env): Promise<string> {
     return data.value[0].eTag;
 }
 
+async function getFolderGenerations(rootId: string, ids: string[]): Promise<Record<string, number>> {
+    const namespace = (env as Env).SYNC_INDEX!;
+    const response = await namespace.get(namespace.idFromName(`sync:${rootId}`)).fetch('https://sync.internal/generations', {
+        method: 'POST',
+        body: JSON.stringify({ rootId, ids, accessToken: 'test-access-token' }),
+    });
+    expect(response.status).toBe(200);
+    return (await response.json<{ generations: Record<string, number> }>()).generations;
+}
+
 function seedTree(targetDrive: MockDrive, rootParent = 'root'): void {
     targetDrive.add({ id: 'folder-a', name: 'a', mimeType: FOLDER, parents: [rootParent] });
     targetDrive.add({ id: 'folder-a-sub', name: 'sub', mimeType: FOLDER, parents: ['folder-a'] });
@@ -79,6 +89,69 @@ const fixture = useMockDrive(seedTree);
 beforeEach(() => { drive = fixture.drive; });
 
 describe('SyncIndex hot root.eTag and 30s throttle', () => {
+    it('seeds the account file tree in pages and keeps the configured root as the DAV boundary', async () => {
+        drive.add({ id: 'space-folder', name: 'Space', mimeType: FOLDER, parents: ['root'] });
+        drive.add({ id: 'space-child', name: 'Inside', mimeType: FOLDER, parents: ['space-folder'] });
+        drive.add({ id: 'outside-folder', name: 'Outside', mimeType: FOLDER, parents: ['root'] });
+        const customEnv = { ...env, ROOT_ID: 'space-folder' } as unknown as Env;
+        const original = drive.handle.bind(drive);
+        const listingQueries: string[] = [];
+        vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof Request ? input.url : input.href);
+            if (url.pathname === '/drive/v3/files' && (init?.method ?? 'GET') === 'GET') {
+                listingQueries.push(url.searchParams.get('q') ?? '');
+                if (listingQueries.length === 1) return Response.json({ nextPageToken: 'next-after-empty-page' });
+                if (url.searchParams.get('pageToken') === 'next-after-empty-page') url.searchParams.delete('pageToken');
+                url.searchParams.set('pageSize', '2');
+                return original(url.toString(), init);
+            }
+            return original(input, init);
+        });
+
+        await getGraphRootEtag(customEnv);
+        expect(listingQueries.length).toBeGreaterThan(1);
+        expect(listingQueries.every(query => query === 'trashed = false' || query === 'trashed=false')).toBe(true);
+
+        const tree = await propfindTree('/webdav/', '1', customEnv);
+        expect(tree.names).toContain('Inside');
+        expect(tree.names).not.toContain('Outside');
+        expect(await getFolderGenerations('space-folder', ['space-folder', 'space-child', 'outside-folder']))
+            .toEqual({ 'space-folder': 1, 'space-child': 1 });
+    });
+
+    it.each([true, false])('handles injected shared-drive enumeration with drive-wide access %s', async canListDrive => {
+        const rootId = 'shared-folder';
+        const driveId = 'shared-drive';
+        const childId = 'shared-child';
+        drive.add({ id: rootId, name: 'Shared', mimeType: FOLDER, parents: [] });
+        drive.add({ id: childId, name: 'Child', mimeType: FOLDER, parents: [rootId] });
+        const original = drive.handle.bind(drive);
+        const listCalls: URL[] = [];
+        vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof Request ? input.url : input.href);
+            if (url.pathname === `/drive/v3/files/${rootId}`) {
+                const response = await original(input, init);
+                return Response.json({ ...await response.json<object>(), driveId });
+            }
+            if (url.pathname !== '/drive/v3/files') return original(input, init);
+            listCalls.push(url);
+            const corpus = url.searchParams.get('corpora');
+            if (corpus === 'drive') {
+                if (!canListDrive) return new Response(null, { status: 403 });
+                return Response.json({ files: [{ id: childId, mimeType: FOLDER, parents: [rootId] }], incompleteSearch: false });
+            }
+            const response = await original(input, init);
+            if (corpus !== 'user') return response;
+            const page = await response.json<{ files: { id: string }[] }>();
+            return Response.json({ ...page, files: page.files.filter(file => file.id !== childId) });
+        });
+
+        expect(await getFolderGenerations(rootId, [rootId, childId])).toEqual({ [rootId]: 1, [childId]: 1 });
+        expect(listCalls.map(url => url.searchParams.get('driveId') ?? url.searchParams.get('q'))).toEqual(canListDrive
+            ? ['trashed = false', driveId]
+            : ['trashed = false', driveId, `'${rootId}' in parents and trashed = false`, `'${childId}' in parents and trashed = false`]);
+    });
+
     it('shares consistent root.eTag across Graph and PROPFIND and throttles changes.list for 30s', async () => {
         let now = 1_700_000_000_000;
         vi.spyOn(Date, 'now').mockImplementation(() => now);
@@ -296,7 +369,7 @@ describe('SyncIndex external Drive changes via changes.list', () => {
         'move-inside',
         'trash',
         'permanent-delete',
-        'revoke-subfolder',
+        'removed-subfolder',
     ] as const)('bubbles external change (%s) selectively after throttle window', async scenario => {
         let now = 1_700_000_000_000;
         vi.spyOn(Date, 'now').mockImplementation(() => now);
@@ -323,15 +396,32 @@ describe('SyncIndex external Drive changes via changes.list', () => {
             });
         } else if (scenario === 'permanent-delete') {
             drive.remove('file-a1');
-        } else if (scenario === 'revoke-subfolder') {
-            drive.revokeAccess('folder-a-sub');
+        } else if (scenario === 'removed-subfolder') {
+            const original = drive.handle.bind(drive);
+            const unavailableIds = new Set(['folder-a-sub', 'file-a1']);
+            vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
+                const url = new URL(typeof input === 'string' ? input : input instanceof Request ? input.url : input.href);
+                if ([...unavailableIds].some(id => url.pathname === `/drive/v3/files/${id}`)) {
+                    return new Response(null, { status: 404 });
+                }
+                const response = await original(input, init);
+                if (url.pathname === '/drive/v3/changes') {
+                    const page = await response.json<{ changes?: object[] }>();
+                    return Response.json({ ...page, changes: [{ changeType: 'file', fileId: 'folder-a-sub', removed: true }] });
+                }
+                if (url.pathname === '/drive/v3/files') {
+                    const page = await response.json<{ files?: { id: string }[] }>();
+                    return Response.json({ ...page, files: (page.files ?? []).filter(file => !unavailableIds.has(file.id)) });
+                }
+                return response;
+            });
         }
 
         now += SYNC_POLL_INTERVAL_MS;
         const after = await snapshotFolderEtags();
         expect(parseGen(after.get('/webdav/')!).gen).toBeGreaterThan(parseGen(before.get('/webdav/')!).gen);
         expect(parseGen(after.get('/webdav/a/')!).gen).toBeGreaterThan(parseGen(before.get('/webdav/a/')!).gen);
-        if (scenario === 'revoke-subfolder') {
+        if (scenario === 'removed-subfolder') {
             expect((await callWorker('/webdav/a/sub/', { method: 'PROPFIND', headers: { Depth: '0' } })).status).toBe(404);
         } else {
             expect(parseGen(after.get('/webdav/a/sub/')!).gen).toBeGreaterThan(parseGen(before.get('/webdav/a/sub/')!).gen);
@@ -358,6 +448,8 @@ describe('SyncIndex external Drive changes via changes.list', () => {
         const root1 = await getFolderEtag('/webdav/', customEnv);
         const a1 = await getFolderEtag('/webdav/a/', customEnv);
         const b1 = await getFolderEtag('/webdav/b/', customEnv);
+        const spy = vi.spyOn(drive, 'handle');
+        const listCalls = () => spy.mock.calls.filter(([input]) => new URL(String(input)).pathname === '/drive/v3/files').length;
 
         // Move populated folder INTO space-root.
         await drive.handle('https://www.googleapis.com/drive/v3/files/outside-dir?addParents=folder-a&removeParents=root', {
@@ -366,6 +458,9 @@ describe('SyncIndex external Drive changes via changes.list', () => {
             body: '{}',
         });
         now += SYNC_POLL_INTERVAL_MS;
+        spy.mockClear();
+        await getGraphRootEtag(customEnv);
+        expect(listCalls()).toBe(0);
         const root2 = await getFolderEtag('/webdav/', customEnv);
         const a2 = await getFolderEtag('/webdav/a/', customEnv);
         const outside2 = await getFolderEtag('/webdav/a/outside/', customEnv);
@@ -396,6 +491,23 @@ describe('SyncIndex external Drive changes via changes.list', () => {
         drive.add({ id: 'after-exit', name: 'after.txt', mimeType: 'text/plain', size: 1, content: new Uint8Array([1]), parents: ['outside-nested'] });
         now += SYNC_POLL_INTERVAL_MS;
         expect(await getFolderEtag('/webdav/', customEnv)).toBe(root4);
+
+        await drive.handle('https://www.googleapis.com/drive/v3/files/outside-dir?addParents=folder-a&removeParents=root', {
+            method: 'PATCH',
+            headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' },
+            body: '{}',
+        });
+        now += SYNC_POLL_INTERVAL_MS;
+        spy.mockClear();
+        const root5 = await getGraphRootEtag(customEnv);
+        expect(parseGen(root5).gen).toBeGreaterThan(parseGen(root4).gen);
+        expect(listCalls()).toBe(0);
+        const nested = await propfindTree('/webdav/a/outside/nested/', '1', customEnv);
+        expect(nested.names).toContain('after.txt');
+
+        drive.remove('after-exit');
+        now += SYNC_POLL_INTERVAL_MS;
+        expect(parseGen(await getGraphRootEtag(customEnv)).gen).toBeGreaterThan(parseGen(root5).gen);
     });
 
     it('handles out-of-order folder+child changes and multi-page changes.list pagination', async () => {
@@ -429,6 +541,35 @@ describe('SyncIndex external Drive changes via changes.list', () => {
         expect(tree.status).toBe(207);
         expect(tree.names).toContain('leaf.txt');
         expect(changeCalls.length).toBeGreaterThanOrEqual(3);
+    });
+
+    it('defers scanning new root-external folders until a known ancestor moves into ROOT_ID', async () => {
+        let now = 1_700_000_000_000;
+        vi.spyOn(Date, 'now').mockImplementation(() => now);
+        const rootId = 'space-root';
+        drive.add({ id: rootId, name: 'Space', mimeType: FOLDER, parents: ['root'] });
+        drive.add({ id: 'outside-parent', name: 'Outside', mimeType: FOLDER, parents: ['root'] });
+        const bindings = { ...env, ROOT_ID: rootId } as Env;
+        const oldEtag = await getGraphRootEtag(bindings);
+
+        drive.add({ id: 'new-folder', name: 'New', mimeType: FOLDER, parents: ['outside-parent'] });
+        const spy = vi.spyOn(drive, 'handle');
+        now += SYNC_POLL_INTERVAL_MS;
+        expect(await getGraphRootEtag(bindings)).toBe(oldEtag);
+        const listQueries = () => spy.mock.calls.map(([input]) => new URL(String(input)))
+            .filter(url => url.pathname === '/drive/v3/files').map(url => url.searchParams.get('q'));
+        expect(listQueries()).toEqual([]);
+
+        await drive.handle('https://www.googleapis.com/drive/v3/files/outside-parent?addParents=space-root&removeParents=root', {
+            method: 'PATCH',
+            headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' },
+            body: '{}',
+        });
+        spy.mockClear();
+        now += SYNC_POLL_INTERVAL_MS;
+        expect(parseGen(await getGraphRootEtag(bindings)).gen).toBeGreaterThan(parseGen(oldEtag).gen);
+        expect(listQueries()).toEqual(["'new-folder' in parents and trashed = false"]);
+        expect(await getFolderGenerations(rootId, ['new-folder'])).toHaveProperty('new-folder');
     });
 });
 
@@ -465,25 +606,58 @@ describe('SyncIndex outside-ROOT_ID and hidden-item isolation', () => {
 });
 
 describe('SyncIndex recovery and error handling', () => {
-    it.each(['invalid-token', '410-gone'] as const)('re-seeds with a new epoch when changes.list returns %s', async mode => {
+    it('rejects an incomplete account scan and succeeds on a subsequent complete scan', async () => {
+        const original = drive.handle.bind(drive);
+        let incomplete = true;
+        vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof Request ? input.url : input.href);
+            if (incomplete && url.pathname === '/drive/v3/files' && url.searchParams.get('q')?.replaceAll(' ', '') === 'trashed=false') {
+                return new Response(JSON.stringify({ files: [], incompleteSearch: true }), {
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            return original(input, init);
+        });
+
+        const failed = await callWorker('/graph/v1.0/me/drives');
+        expect(failed.status).toBeGreaterThanOrEqual(500);
+        incomplete = false;
+        await getGraphRootEtag();
+        expect((await propfindTree('/webdav/a/', '1')).names).toContain('sub');
+    });
+
+    it('rebuilds legacy root-scoped storage once after upgrade', async () => {
+        const root1 = await getGraphRootEtag();
+        const stub = (env as Env).SYNC_INDEX!.get((env as Env).SYNC_INDEX!.idFromName('sync:root'));
+        await runInDurableObject(stub, (_instance, state) => {
+            state.storage.sql.exec("DELETE FROM sync_meta WHERE key NOT IN ('config_root_id', 'resolved_root_id', 'page_token', 'epoch', 'gen_seq', 'last_poll_at')");
+        });
+        await abortAllDurableObjects();
+
+        const spy = vi.spyOn(drive, 'handle');
+        const root2 = await getGraphRootEtag();
+        expect(parseGen(root2).epoch).not.toBe(parseGen(root1).epoch);
+        expect(spy.mock.calls.some(([input]) => new URL(String(input)).pathname === '/drive/v3/files')).toBe(true);
+        spy.mockClear();
+        expect(await getGraphRootEtag()).toBe(root2);
+        expect(spy.mock.calls.some(([input]) => new URL(String(input)).pathname === '/drive/v3/files')).toBe(false);
+    });
+
+    it.each([400, 410] as const)('re-seeds with a new epoch when injected changes.list returns %s', async status => {
         let now = 1_700_000_000_000;
         vi.spyOn(Date, 'now').mockImplementation(() => now);
         const root1 = await getGraphRootEtag();
         const { epoch: epoch1 } = parseGen(root1);
 
-        if (mode === 'invalid-token') {
-            drive.invalidateChangeTokens();
-        } else {
-            const original = drive.handle.bind(drive);
-            let sent410 = false;
-            vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
-                if (!sent410 && String(input).includes('/drive/v3/changes?')) {
-                    sent410 = true;
-                    return new Response(JSON.stringify({ error: { message: 'Change token expired' } }), { status: 410 });
-                }
-                return original(input, init);
-            });
-        }
+        const original = drive.handle.bind(drive);
+        let injected = false;
+        vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
+            if (!injected && String(input).includes('/drive/v3/changes?')) {
+                injected = true;
+                return Response.json({ error: { message: 'Injected change cursor rejection' } }, { status });
+            }
+            return original(input, init);
+        });
         drive.add({ id: 'recovered-file', name: 'recovered.txt', mimeType: 'text/plain', size: 1, content: new Uint8Array([1]), parents: ['folder-a'] });
 
         now += SYNC_POLL_INTERVAL_MS;
@@ -546,7 +720,12 @@ describe('SyncIndex recovery and error handling', () => {
 
         await getGraphRootEtag(customEnv);
         if (mode === 'revoked') {
-            drive.revokeAccess('space-lost');
+            const original = drive.handle.bind(drive);
+            vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
+                const url = new URL(typeof input === 'string' ? input : input instanceof Request ? input.url : input.href);
+                if (url.pathname === '/drive/v3/files/space-lost') return new Response(null, { status: 404 });
+                return original(input, init);
+            });
         } else {
             await drive.handle('https://www.googleapis.com/drive/v3/files/space-lost', {
                 method: 'PATCH',

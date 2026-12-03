@@ -84,7 +84,7 @@
 
 - [x] **OC-05：实现轻量目录/文件索引 DO 与 Drive `changes.list` 局部冒泡**
   - 先审计 Drive `changes.list` / `getStartPageToken` 并扩展 `MockDrive`（Google changes token 官方不失效，需覆盖游标丢失/无效重初始化、分页与权限失效恢复）。
-  - 在 SQLite DO 维护轻量 `items(id, parent_id, is_folder, etag_gen)` 与游标 `pageToken`（DO 内存保留热 `root.eTag` 与节流时间戳）；本地变更与节流轮询仅沿受影响项及旧父目录向上冒泡递增 `etag_gen` 至 `ROOT_ID`，忽略 `ROOT_ID` 外部改动（支持外部编辑、移动与永久删除）。
+  - 在 SQLite DO 维护账号可见范围的轻量文件树与游标 `pageToken`（DO 内存保留热 `root.eTag` 与节流时间戳）；初始化先取变更游标，再按集合分页枚举 `files.list` 并保留父子关系，旧版根目录索引在升级后首次使用时重建一次。增量保留 `ROOT_ID` 外的可见项，已知子树跨根目录移动时复用索引关系，首次发现的子树按需补扫；本地变更与节流轮询沿受影响项的旧、新祖先链更新 `etag_gen`，对客户端仅提供 `ROOT_ID` 内的目录 generation，根外独立变更保持根 ETag 稳定。
   - 将 isolate 内存元数据/列表缓存键绑定至对应目录 `etag_gen`（并固定在途请求的起始 generation），避免新 ETag 搭配旧列表。
 
 - [x] **OC-06：在现有 DO TUS 基础上补齐 oCIS 上传需求**

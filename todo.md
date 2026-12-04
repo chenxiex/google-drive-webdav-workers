@@ -131,6 +131,6 @@
   - 对 `/dav/meta/<fileId>/v/` 提供 `PROPFIND` 列表，版本项支持 `GET` / `HEAD` 下载与查询，以及 `COPY` 恢复。每次按 ID 操作先从 Drive 实时确认文件归属 `ROOT_ID`，仅使用 Drive 仍保留且当前凭据可访问的版本。指定旧版不可读时返回明确错误。 [归属校验设计](docs/ocis-compatibility.md#root-membership-for-planned-endpoints) · [oCIS 版本接口](https://github.com/owncloud/reva/blob/1f913eb5c1b8/internal/http/services/owncloud/ocdav/versions.go) · [Drive 版本管理](https://developers.google.com/workspace/drive/api/guides/manage-revisions)
   - 在同一个 Worker 请求内，将指定 revision 的内容流式接入 Drive 可续传上传，写回原文件 ID，Drive 确认提交后返回 `204` 并更新缓存和同步索引。已知旧版本长度时，优先验证通过 `FixedLengthStream` 向可续传会话发送一次完整内容的 `PUT`。如需分块，根据实际出站传输与重试成本选择块大小。根据部署实测的吞吐、请求耗时和子请求预算确定第一版上限，在发起写入前拒绝超出预算的恢复。 [Drive 可续传上传](https://developers.google.com/workspace/drive/api/guides/manage-uploads#upload_the_content) · [Workers 限制](https://developers.cloudflare.com/workers/platform/limits/)
 
-- [ ] **用 Google Drive 查询适配 oCIS 文件搜索**
+- [x] **用 Google Drive 查询适配 oCIS 文件搜索**
   - 将 `REPORT` 的 `oc:search-files` 常见查询映射到 Drive v3 `files.list(q=...)`。搜索框的简单词或短语用文件名前缀与 Drive 全文词或短语查询近似匹配，支持可直接映射的 MIME 类型和修改时间筛选。以 Drive 的匹配结果为准，接受与 oCIS 任意文件名子串、排序及结果集的差异。 [oCIS 搜索接口](https://github.com/owncloud/ocis/blob/v8.2.3/services/webdav/pkg/service/v0/search.go) · [Drive 查询语义](https://developers.google.com/workspace/drive/api/guides/ref-search-terms)
-  - 在 Drive 候选分页中直接取得 `parents`，按父目录 ID 分组，在整个请求内跨组、跨页复用祖先目录的校验结果。按 `ROOT_ID` 和现有文件可见性规则过滤，再用已校验的目录名构建 DAV 路径。文件名匹配由 Drive 查询完成。 [归属校验设计](docs/ocis-compatibility.md#root-membership-for-planned-endpoints)
+  - 从 Drive 候选页取得 `parents`，跨页去重后一次交给 `SyncIndex`。DO 使用快照校验 `ROOT_ID`，在同一批次内复用共同祖先并返回用于构建 DAV 路径的目录名。 [实现行为](docs/webdav-behavior.md#ocis-file-search)

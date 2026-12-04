@@ -136,6 +136,12 @@ describe('OCS v1/v2 cloud user and capabilities', () => {
                 max_chunk_size: 10485760,
                 http_method_override: '',
             });
+            expect(caps.dav.reports).toEqual(['search-files']);
+            expect(caps.search.property).toMatchObject({
+                name: { enabled: true },
+                mtime: { enabled: true },
+                mediatype: { enabled: true },
+            });
             expect(caps.files_sharing).toEqual({
                 api_enabled: false,
                 resharing: false,
@@ -159,6 +165,7 @@ describe('OCS v1/v2 cloud user and capabilities', () => {
             expect(doc.getElementsByTagName('webdav-root')[0]?.textContent).toBe('webdav');
             expect(doc.getElementsByTagName('max_chunk_size')[0]?.textContent).toBe('10485760');
             expect(doc.getElementsByTagName('projects')[0]?.textContent).toBe('false');
+            expect(doc.getElementsByTagName('reports')[0]?.getElementsByTagName('element')[0]?.textContent).toBe('search-files');
             expect(Array.from(doc.getElementsByTagName('supportedTypes')[0]!.getElementsByTagName('element')).map(n => n.textContent))
                 .toEqual(['sha1', 'md5', 'sha256']);
         }

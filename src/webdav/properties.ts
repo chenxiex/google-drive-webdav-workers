@@ -44,7 +44,7 @@ function propertyEncoding(bytes: Uint8Array, contentType: string): 'utf-8' | 'ut
     return 'utf-8';
 }
 
-async function readPropertyBody(request: Request): Promise<string> {
+export async function readPropertyBody(request: Request): Promise<string> {
     if (!request.body) return '';
     const bytes = new Uint8Array(MAX_PROPERTY_BODY_BYTES);
     const reader = request.body.getReader();
@@ -76,16 +76,16 @@ async function readPropertyBody(request: Request): Promise<string> {
     }
 }
 
-function propstat(xml: string, status: number, protectedProperty = false): string {
+export function propstat(xml: string, status: number, protectedProperty = false): string {
     return `<D:propstat><D:prop>${xml}</D:prop><D:status>HTTP/1.1 ${status} ${statusLabels[status] || 'Error'}</D:status>`
         + (protectedProperty ? '<D:error><D:cannot-modify-protected-property/></D:error>' : '') + '</D:propstat>';
 }
 
-function propertyResponse(href: string, content: string): string {
+export function propertyResponse(href: string, content: string): string {
     return `<D:response><D:href>${escapeXml(href)}</D:href>${content}</D:response>`;
 }
 
-function multiStatus(content: string, extraHeaders?: Record<string, string>): Response {
+export function multiStatus(content: string, extraHeaders?: Record<string, string>): Response {
     return new Response(
         `<?xml version="1.0" encoding="UTF-8"?><D:multistatus xmlns:D="DAV:" xmlns:oc="http://owncloud.org/ns">${content}</D:multistatus>`,
         {
@@ -209,7 +209,7 @@ function fileChecksums(file: any): string | undefined {
     return parts.length ? parts.join(' ') : undefined;
 }
 
-function davProperties(
+export function davProperties(
     file: any,
     options: {
         spaceId: string;

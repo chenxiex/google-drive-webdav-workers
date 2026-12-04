@@ -14,7 +14,7 @@ Target clients are ownCloud Desktop 7.1.1 (Linux and Windows) and rclone 1.76.0.
 
 Required capabilities: login/refresh, one personal Space, directory discovery/sync, original download/resume, bounded upload/resume, empty files, mkdir, rename/move, copy, delete, conflict reporting, stable IDs, metadata, and authenticated previews, alongside existing `PROPFIND`/`PROPPATCH` behavior.
 
-Out of scope (disable via capabilities rather than faking): collaboration/shares/public links, teams/project Spaces, Space management, cloud recycle-bin UI, revision UI, favorites/search APIs, notifications, SSE, online editors, federation, dynamic OAuth registration, distributed WebDAV locks, and parallel TUS concatenation. If a target client requires any disabled capability during normal file operations, resolve that gate before release.
+Out of scope (disable via capabilities rather than faking): collaboration/shares/public links, teams/project Spaces, Space management, cloud recycle-bin UI, revision UI, favorites, notifications, SSE, online editors, federation, dynamic OAuth registration, distributed WebDAV locks, and parallel TUS concatenation. If a target client requires any disabled capability during normal file operations, resolve that gate before release. See the [implemented oCIS file search profile](webdav-behavior.md#ocis-file-search).
 
 ## 2. Architecture and dependencies
 
@@ -137,10 +137,11 @@ Unified single-handler routing (`9.3`):
 
 Path-based WebDAV resolves each segment from `ROOT_ID` through direct-child queries. A listing of a resolved directory can reuse that directory's membership for all children returned by the same query. Drive's `parents` filter matches direct children. [Drive directory queries](https://developers.google.com/workspace/drive/api/guides/search-files#search_descendant_folders_and_files_recursively)
 
-- **Search and trash listings** request `parents` along with the other candidate metadata in each `files.list` page. Group candidates by immediate parent ID and walk their folder chains to the resolved Drive ID for `ROOT_ID`. Share folder metadata and resolved membership results by folder ID across groups and pages within the request. Each distinct ancestor needs at most one metadata lookup, excluding retries. Use the verified folder names to build search result DAV paths and apply the existing file visibility rules before returning results.
+- **Search listings** use Drive for matching and the existing `SyncIndex` snapshot for root membership and DAV path construction. The Worker sends a batch of distinct parent IDs across Drive pages. See the [implemented oCIS file search profile](webdav-behavior.md#ocis-file-search).
+- **Trash listings** request `parents` along with the other candidate metadata in each `files.list` page. Group candidates by immediate parent ID and walk their folder chains to the resolved Drive ID for `ROOT_ID`, sharing Drive metadata and membership results by folder ID across the request.
 - Fetch uncached ancestors in bounded batches when useful. Drive Batch reduces HTTP round trips and counts each inner call separately toward Drive usage limits. Omit candidates whose chains are outside the root or whose membership cannot be established from the available metadata. Propagate transient Drive failures according to the upstream error mapping. [Drive Batch](https://developers.google.com/workspace/drive/api/guides/performance#batch_requests)
 - **Operations addressed by file ID** fetch current metadata for the target and its ancestor folders before returning revision metadata or content, restoring a revision, restoring a trashed item, or permanently deleting it. Trash operations may encounter trashed ancestors, so check the chain through those folders up to `ROOT_ID`. For trash restore, confirm the destination separately through path-based resolution.
-- `SyncIndex` can supply candidate hints. Its on-demand polling can lag external moves, and it removes trashed items, so membership decisions for these endpoints use Drive metadata obtained in the current request.
+- Trash and revision membership decisions use Drive metadata obtained in the current request.
 
 ## 7. TUS upload and recovery
 

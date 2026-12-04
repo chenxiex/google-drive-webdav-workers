@@ -1,7 +1,7 @@
 import { type CacheScope } from '../drive/cache';
 import { StatusError } from '../http';
 import { type SyncIndex } from './index-do';
-import { type IndexedCopyItem, type IndexedPathItem, type PathResolution, type SyncMutation, folderEtag } from './types';
+import { type IndexedCopyItem, type IndexedFolderPath, type IndexedPathItem, type PathResolution, type SyncMutation, folderEtag } from './types';
 
 interface Snapshot {
     epoch: string;
@@ -104,6 +104,22 @@ export class SyncIndexClient {
         const snapshot = await this.ready<Snapshot & { items: IndexedCopyItem[] | null }>('/copy-subtree', { id });
         if (!snapshot) throw new StatusError('Source collection not found', 404);
         return snapshot.items;
+    }
+
+    async resolveParentPaths(parentIds: string[], folderIds: string[] = []): Promise<Map<string, IndexedFolderPath | null>> {
+        const ids = [...new Set([...parentIds, ...folderIds])];
+        if (ids.length === 0) return new Map();
+        const snapshot = await this.ready<Snapshot & { paths: Record<string, string[] | null> }>('/parent-paths', { ids });
+        if (!snapshot) throw new StatusError('Drive mount is unavailable', 404);
+        return new Map(ids.map(id => {
+            const segments = snapshot.paths[id];
+            const generation = snapshot.generations?.[id];
+            const canonical = id === this.rootId ? snapshot.rootId : id;
+            return [id, segments ? {
+                segments,
+                folderEtag: typeof generation === 'number' ? folderEtag(canonical, snapshot.epoch, generation) : undefined,
+            } : null];
+        }));
     }
 
     async getGeneration(folderId: string): Promise<CacheScope | null> {

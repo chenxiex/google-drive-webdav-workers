@@ -680,6 +680,39 @@ export class SyncIndex extends DurableObject<Env> {
         return undefined;
     }
 
+    private parentPaths(ids: string[], root: ItemRow, rootAlias: string): { paths: Record<string, string[] | null>; generations: Record<string, number> } {
+        const paths: Record<string, string[] | null> = Object.create(null);
+        const generations: Record<string, number> = Object.create(null);
+        const resolved = new Map<string, string[] | null>([[root.id, []]]);
+        const rows = new Map<string, ItemRow | undefined>([[root.id, root]]);
+        for (const requestedId of new Set(ids)) {
+            const id = requestedId === rootAlias ? root.id : requestedId;
+            let currentId: string | null = id;
+            const chain: ItemRow[] = [];
+            const seen = new Set<string>();
+            while (currentId !== null && !resolved.has(currentId)) {
+                if (seen.has(currentId)) break;
+                seen.add(currentId);
+                if (!rows.has(currentId)) rows.set(currentId, this.item(currentId));
+                const row = rows.get(currentId);
+                if (!row || row.mime_type !== FOLDER_MIME || row.trashed || row.explicitly_trashed) {
+                    resolved.set(currentId, null);
+                    break;
+                }
+                chain.push(row);
+                currentId = row.parent_id;
+            }
+            let segments = currentId === null ? null : resolved.get(currentId) ?? null;
+            for (const row of chain.reverse()) {
+                segments = segments === null ? null : [...segments, row.name];
+                resolved.set(row.id, segments);
+            }
+            paths[requestedId] = resolved.get(id) ?? null;
+            if (paths[requestedId] !== null) generations[requestedId] = rows.get(id)!.etag_gen;
+        }
+        return { paths, generations };
+    }
+
     private copySubtree(id: string): IndexedCopyItem[] {
         const items: IndexedCopyItem[] = [];
         const folders = [id];
@@ -716,6 +749,7 @@ export class SyncIndex extends DurableObject<Env> {
         const snapshot = { epoch: state.epoch, rootId, rootGen: root.etag_gen, rootEtag: folderEtag(rootId, state.epoch, root.etag_gen) };
         const generations: Record<string, number> = Object.create(null);
         if (path === '/poll') return Response.json(snapshot);
+        if (path === '/parent-paths') return Response.json({ ...snapshot, ...this.parentPaths(body.ids ?? [], root, state.mountId) });
         if (path === '/copy-subtree') {
             const folder = this.visibleBelowRoot(body.id ?? '', rootId);
             if (!folder || folder.mime_type !== FOLDER_MIME) {
@@ -792,7 +826,7 @@ export class SyncIndex extends DurableObject<Env> {
             await this.schedule();
             return Response.json({});
         }
-        if (!['/poll', '/resolve', '/generations', '/directory', '/copy-subtree'].includes(path)) return new Response(null, { status: 404 });
+        if (!['/poll', '/resolve', '/generations', '/directory', '/copy-subtree', '/parent-paths'].includes(path)) return new Response(null, { status: 404 });
         const response = this.read(path, body);
         await this.schedule();
         return response;

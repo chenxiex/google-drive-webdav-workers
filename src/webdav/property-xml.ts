@@ -30,7 +30,7 @@ const escape = (value: string): string => value.replace(/&/g, '&amp;').replace(/
 
 export const key = (property: Pick<DavProperty, 'namespace' | 'name'>): string => JSON.stringify([property.namespace, property.name]);
 
-function parseXml(text: string): Element {
+export function parseXml(text: string): Element {
     if (encoder.encode(text).length > 65536) throw new PropertyError('Property XML exceeds 64 KiB', 413);
     const markup = text.replace(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>/g, value => ' '.repeat(value.length));
     if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(markup)) invalid('DTD and entity declarations are not supported');
@@ -66,7 +66,7 @@ function parseXml(text: string): Element {
     }
 }
 
-function elements(node: Node): Element[] {
+export function elements(node: Node): Element[] {
     const result: Element[] = [];
     for (let child = node.firstChild; child; child = child.nextSibling) {
         if (child.nodeType === 1) result.push(child as Element);

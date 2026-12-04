@@ -18,10 +18,17 @@ export interface DavMount {
     tusSessionId: string | null;
 }
 
-const SPACE_PREFIX = '/dav/spaces/';
+export const SPACE_PREFIX = '/dav/spaces/';
+const REMOTE_SPACE_PREFIX = '/remote.php/dav/spaces/';
 const REMOTE_WEBDAV = '/remote.php/webdav';
 const REMOTE_WEBDAV_PREFIX = '/remote.php/webdav/';
 const REMOTE_FILES_PREFIX = '/remote.php/dav/files/';
+
+export function spaceDavPrefix(pathname: string): string | null {
+    if (pathname.startsWith(SPACE_PREFIX)) return SPACE_PREFIX;
+    if (pathname.startsWith(REMOTE_SPACE_PREFIX)) return REMOTE_SPACE_PREFIX;
+    return null;
+}
 
 function buildMount(kind: DavMountKind, hrefBase: string, rawTail: string): DavMount {
     const { segments, hasTrailingSlash, fpath } = decodeRelativeSegments(rawTail);
@@ -34,7 +41,7 @@ export function classifyDavPrefix(
     pathname: string,
     config: Pick<RuntimeConfig, 'basePath'>,
 ): DavPrefixClassification | null {
-    if (pathname.startsWith(SPACE_PREFIX)) {
+    if (spaceDavPrefix(pathname)) {
         return { kind: 'space', preferBearer: true };
     }
     if (pathname === REMOTE_WEBDAV || pathname.startsWith(REMOTE_WEBDAV_PREFIX)) {
@@ -57,8 +64,9 @@ export function resolveDavMount(
     config: Pick<RuntimeConfig, 'basePath' | 'rootId'>,
     principal: AuthPrincipal,
 ): DavMount | null {
-    if (pathname.startsWith(SPACE_PREFIX)) {
-        const rest = pathname.slice(SPACE_PREFIX.length);
+    const spacePrefix = spaceDavPrefix(pathname);
+    if (spacePrefix) {
+        const rest = pathname.slice(spacePrefix.length);
         const slashIndex = rest.indexOf('/');
         const rawSpaceSeg = slashIndex === -1 ? rest : rest.slice(0, slashIndex);
         if (!rawSpaceSeg) return null;
@@ -67,7 +75,7 @@ export function resolveDavMount(
             return null;
         }
         const rawTail = slashIndex === -1 ? '' : rest.slice(slashIndex + 1);
-        return buildMount('space', `${SPACE_PREFIX}${personalSpaceId(config.rootId)}/`, rawTail);
+        return buildMount('space', `${spacePrefix}${personalSpaceId(config.rootId)}/`, rawTail);
     }
 
     if (pathname === REMOTE_WEBDAV || pathname.startsWith(REMOTE_WEBDAV_PREFIX)) {

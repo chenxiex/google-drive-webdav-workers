@@ -5,6 +5,7 @@ import { StatusError } from '../../src/http';
 import {
     EMPTY_CHECKSUMS,
     mergeExpectedChecksums,
+    parseDriveUploadResponse,
     parseOcChecksum,
     parseTusChecksumMetadata,
     parseTusMetadata,
@@ -15,6 +16,22 @@ import {
     verifyDriveChecksums,
 } from '../../src/tus/protocol';
 import { MockDrive } from '../support/mock-drive';
+
+describe('Drive upload errors', () => {
+    it.each([
+        { upstream: 400, status: 400 },
+        { upstream: 401, status: 502 },
+        { upstream: 403, reason: 'insufficientFilePermissions', status: 403 },
+        { upstream: 403, reason: 'rateLimitExceeded', status: 429 },
+        { upstream: 403, reason: 'userRateLimitExceeded', status: 429 },
+        { upstream: 429, status: 429 },
+        { upstream: 500, status: 500 },
+        { upstream: 504, status: 504 },
+    ])('maps Drive HTTP $upstream ($reason) to $status', async ({ upstream, reason, status }) => {
+        const response = Response.json({ error: { errors: [{ reason }] } }, { status: upstream });
+        await expect(parseDriveUploadResponse(response, 1)).rejects.toMatchObject({ status });
+    });
+});
 
 describe('parseUnixMtime', () => {
     it.each([

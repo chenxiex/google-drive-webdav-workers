@@ -1,5 +1,5 @@
 import { type UploadedDriveFile, fileEtag } from '../drive/types';
-import { StatusError } from '../http';
+import { StatusError, retryAfterHeaders } from '../http';
 
 export const TUS_VERSION = '1.0.0';
 export const TUS_EXTENSIONS = 'creation,creation-with-upload,checksum';
@@ -276,6 +276,32 @@ export type DriveUploadResult =
     | { completed: true; file: UploadedDriveFile }
     | { completed: false; confirmedOffset: number };
 
+export async function requestDriveUpload(send: () => Promise<Response>): Promise<Response> {
+    try {
+        return await send();
+    } catch (error) {
+        if (error instanceof StatusError) throw error;
+        throw new StatusError('Drive upload connection failed', 502);
+    }
+}
+
+export async function driveUploadError(response: Response, message: string): Promise<StatusError> {
+    let { status } = response;
+    if (status === 403) {
+        const result = await response.json<{ error?: { errors?: Array<{ reason?: string }> } }>().catch(() => null);
+        const reason = result?.error?.errors?.[0]?.reason;
+        if (reason === 'rateLimitExceeded' || reason === 'userRateLimitExceeded') {
+            status = 429;
+            message = 'Drive upload rate limited';
+        }
+    } else {
+        await response.body?.cancel().catch(() => undefined);
+    }
+    if (status === 401) return new StatusError('Drive upload authentication failed', 502);
+    return new StatusError(message, status >= 400 && status <= 599 ? status : 502,
+        retryAfterHeaders(response.headers.get('Retry-After')));
+}
+
 export async function parseDriveUploadResponse(
     response: Response,
     totalSize: number,
@@ -283,16 +309,19 @@ export async function parseDriveUploadResponse(
     if (response.status === 200 || response.status === 201) {
         // A lost response body leaves the Drive commit ambiguous. Keep the session
         // recoverable so a later status probe can retrieve the completion metadata.
-        const file = await response.json<UploadedDriveFile>();
+        const file = await response.json<UploadedDriveFile>().catch(() => {
+            throw new StatusError('Drive upload completion response unreadable', 502);
+        });
         return { completed: true, file: file ?? {} };
     }
-    await response.body?.cancel().catch(() => undefined);
     if (response.status === 404 || response.status === 410) {
+        await response.body?.cancel().catch(() => undefined);
         throw new StatusError('Upload session expired', 410);
     }
     if (response.status !== 308) {
-        throw new StatusError('Drive upload temporarily unavailable', response.status === 429 ? 429 : 503);
+        throw await driveUploadError(response, 'Drive upload rejected the request');
     }
+    await response.body?.cancel().catch(() => undefined);
     const range = response.headers.get('Range');
     if (range === null) return { completed: false, confirmedOffset: 0 };
     const match = /^bytes=0-(\d+)$/.exec(range);

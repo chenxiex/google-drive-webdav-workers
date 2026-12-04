@@ -15,6 +15,7 @@ import {
     parseNonNegativeInt,
     parseUploadChecksum,
     readBoundedBody,
+    requestDriveUpload,
     verifyChunkChecksum,
     verifyDriveChecksums,
 } from './protocol';
@@ -60,13 +61,12 @@ export class TusUpload extends DurableObject {
         await result;
     }
 
-    private response(state: UploadState | undefined, status: number, message?: string): Response {
-        const headers = new Headers({
-            'Tus-Resumable': TUS_VERSION,
-            'Tus-Extension': TUS_EXTENSIONS,
-            'Tus-Checksum-Algorithm': TUS_CHECKSUM_ALGORITHMS,
-            'Cache-Control': 'no-store',
-        });
+    private response(state: UploadState | undefined, status: number, message?: string, extraHeaders?: HeadersInit): Response {
+        const headers = new Headers(extraHeaders);
+        headers.set('Tus-Resumable', TUS_VERSION);
+        headers.set('Tus-Extension', TUS_EXTENSIONS);
+        headers.set('Tus-Checksum-Algorithm', TUS_CHECKSUM_ALGORITHMS);
+        headers.set('Cache-Control', 'no-store');
         if (state) {
             headers.set('Upload-Offset', String(state.offset));
             headers.set('Upload-Length', String(state.totalSize));
@@ -136,10 +136,10 @@ export class TusUpload extends DurableObject {
 
     private async recoverInflight(state: UploadState): Promise<UploadedDriveFile | null> {
         if (!state.inflight) return null;
-        const response = await fetch(state.uploadUrl, {
+        const response = await requestDriveUpload(() => fetch(state.uploadUrl, {
             method: 'PUT',
             headers: { 'Content-Length': '0', 'Content-Range': `bytes */${state.totalSize}` },
-        });
+        }));
         const result = await parseDriveUploadResponse(response, state.totalSize);
         if (result.completed) {
             return result.file;
@@ -185,14 +185,14 @@ export class TusUpload extends DurableObject {
             state.inflight = true;
             await this.save(state);
 
-            const response = await fetch(state.uploadUrl, {
+            const response = await requestDriveUpload(() => fetch(state.uploadUrl, {
                 method: 'PUT',
                 headers: {
                     'Content-Length': String(sliceLen),
                     'Content-Range': `bytes ${sliceStart}-${sliceEnd - 1}/${state.totalSize}`,
                 },
                 body: buffer.subarray(sent, sent + sliceLen),
-            });
+            }));
             const result = await parseDriveUploadResponse(response, state.totalSize);
             if (result.completed) {
                 return result.file;
@@ -330,11 +330,13 @@ export class TusUpload extends DurableObject {
             }
             return this.response(undefined, 405, 'Method not allowed');
         } catch (error) {
+            if (error instanceof StatusError && error.status === 410) {
+                return this.response(undefined, error.status, error.message);
+            }
             // A failed storage write must not expose an uncommitted offset.
             state = await this.ctx.storage.get<UploadState>('upload').catch(() => undefined);
-            const status = error instanceof StatusError ? error.status : 503;
-            const message = error instanceof StatusError ? error.message : 'Upload temporarily unavailable';
-            return this.response(state, status, message);
+            if (error instanceof StatusError) return this.response(state, error.status, error.message, error.headers);
+            return this.response(state, 503, 'Upload temporarily unavailable');
         }
     }
 }

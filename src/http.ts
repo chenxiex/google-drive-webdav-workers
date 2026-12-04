@@ -1,15 +1,15 @@
 export class StatusError extends Error {
     status: number;
 
-    constructor(message: string, status: number) {
+    constructor(message: string, status: number, readonly headers?: HeadersInit) {
         super(message);
         this.status = status;
     }
 }
 
 export class TransferError extends StatusError {
-    constructor(message: string, status: number, public definitive: boolean) {
-        super(message, status);
+    constructor(message: string, status: number, public definitive: boolean, headers?: HeadersInit) {
+        super(message, status, headers);
     }
 }
 
@@ -18,6 +18,11 @@ export class TransferError extends StatusError {
 export function errorStatus(e: unknown): number {
     const status = (e as any)?.status;
     return typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599 ? status : 500;
+}
+
+export function retryAfterHeaders(value: string | null | undefined): Record<string, string> | undefined {
+    const retryAfter = value?.trim();
+    if (retryAfter && /^[\x20-\x7e]{1,64}$/.test(retryAfter)) return { 'Retry-After': retryAfter };
 }
 
 export const pathJoin = (...args: string[]): string => args.join('/').replace(/\\/g, '/').replace(/(?<!^)\/+/g, '/').replace(/\/\//g, '/');

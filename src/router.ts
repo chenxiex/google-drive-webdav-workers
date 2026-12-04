@@ -12,7 +12,7 @@ import {
 } from './auth/oidc';
 import { type RuntimeConfig, resolveConfig } from './config';
 import { DriveClient } from './drive/client';
-import { errorStatus } from './http';
+import { StatusError, errorStatus } from './http';
 import { handleGraphMeDrives } from './ocis/graph';
 import { handleOcsCapabilities, handleOcsUser } from './ocis/ocs';
 import { type AuthPrincipal, handleOcisDavOptions, handleStatusPhp } from './ocis/profile';
@@ -245,7 +245,7 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             case 'MKCOL':
                 return await handleMkcol(drive, request, mount);
             case 'GET':
-                return await handleGet(drive, request, mount);
+                return await handleGet(drive, request, mount, auth);
             case 'HEAD':
                 return await (mount.isTusPath
                     ? handleTusUpload(drive, env, owner, request, mount)
@@ -275,6 +275,9 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             : typeof (e as any)?.message === 'string'
                 ? (e as any).message
                 : String(e);
-        return new Response(status + ': ' + message, { status });
+        return new Response(status + ': ' + message, {
+            status,
+            headers: e instanceof StatusError ? e.headers : undefined,
+        });
     }
 }

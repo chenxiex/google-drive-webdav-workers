@@ -286,6 +286,7 @@ export async function evaluateIfHeader(
     request: Request,
     mount: DavMount,
     principal: AuthPrincipal,
+    selectedResource?: { etag: string | undefined },
 ): Promise<boolean> {
     const raw = request.headers.get('If');
     if (raw === null) return true;
@@ -305,6 +306,7 @@ export async function evaluateIfHeader(
 
     const etagCache = new Map<string, string | undefined>();
     const requestFpath = canonicalizeFpath(mount.fpath);
+    if (selectedResource) etagCache.set(requestFpath, selectedResource.etag);
 
     const getTargetEtag = async (resourceTag: string | null): Promise<string | undefined> => {
         const fpath = resourceTag === null ? requestFpath : (resolvedTags.get(resourceTag) ?? null);

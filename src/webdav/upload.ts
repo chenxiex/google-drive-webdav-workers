@@ -8,6 +8,7 @@ import {
     parseNonNegativeInt,
     parseOcChecksum,
     parseUnixMtime,
+    requestDriveUpload,
     verifyDriveChecksums,
 } from '../tus/protocol';
 import { type DavMount } from './mount';
@@ -43,6 +44,11 @@ async function finalizePutSuccess(
     return new Response(null, { status: existingFileId ? 204 : 201, headers });
 }
 
+async function emptyPutFailure(response: Response): Promise<Response> {
+    await response.body?.cancel().catch(() => undefined);
+    return new Response(null, { status: response.status });
+}
+
 export async function putEmpty(
     drive: DriveClient,
     fpath: string,
@@ -51,22 +57,22 @@ export async function putEmpty(
     existingFileId: string | null,
     mimeType: string,
     modifiedTime?: string,
+    onDriveFailure = emptyPutFailure,
 ): Promise<Response> {
     if (existingFileId) {
-        const response = await drive.truncateFile(existingFileId, mimeType);
-        if (!response.ok) return new Response(null, { status: response.status });
+        const response = await requestDriveUpload(() => drive.truncateFile(existingFileId, mimeType));
+        if (!response.ok) return onDriveFailure(response);
         let file = await response.json<UploadedDriveFile>().catch(() => null);
         let indexedFile = file;
-        let metadataStatus = 204;
+        let metadataFailure: Response | undefined;
         if (modifiedTime !== undefined) {
-            const updated = await drive.updateFileMetadata(
+            const updated = await requestDriveUpload(() => drive.updateFileMetadata(
                 existingFileId,
                 { modifiedTime },
                 'fields=' + encodeURIComponent(UPLOAD_RESULT_FIELDS),
-            );
+            ));
             if (!updated.ok) {
-                await updated.body?.cancel().catch(() => undefined);
-                metadataStatus = updated.status;
+                metadataFailure = await onDriveFailure(updated);
             } else {
                 indexedFile = await updated.json<UploadedDriveFile>().catch(() => null);
                 file = indexedFile ?? file;
@@ -77,14 +83,13 @@ export async function putEmpty(
             ...(!indexedFile?.id ? { invalidate: [parentId] } : {}),
         });
         await drive.cache.invalidateFileAndParent(fpath);
+        if (metadataFailure) return metadataFailure;
         const headers = new Headers();
-        if (metadataStatus === 204) {
-            applyCompletionHeaders(headers, { ...file, id: existingFileId });
-        }
-        return new Response(null, { status: metadataStatus, headers });
+        applyCompletionHeaders(headers, { ...file, id: existingFileId });
+        return new Response(null, { status: 204, headers });
     }
-    const response = await drive.createEmptyFile(name, parentId, mimeType, modifiedTime);
-    if (!response.ok) return new Response(null, { status: response.status });
+    const response = await requestDriveUpload(() => drive.createEmptyFile(name, parentId, mimeType, modifiedTime));
+    if (!response.ok) return onDriveFailure(response);
     const created = await response.json<UploadedDriveFile>().catch(() => null);
     await drive.notifySync({
         items: created?.id ? [{ ...created, id: created.id }] : [],

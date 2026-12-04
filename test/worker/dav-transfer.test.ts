@@ -603,61 +603,36 @@ describe('folder COPY (RFC 4918)', () => {
 		expect(drive.children(folder.id).map(file => file.name)).toEqual(['leaf.txt']);
 	});
 
-	it('retries transient 429 sub-item without duplicating already-copied siblings', async () => {
-		let injected = false;
-		const batches = spyBatches(async ({ boundary, ids, body, index }, commit) => {
-			if (index === 0 && !injected) {
-				injected = true;
-				const realRes = await commit();
-				expect(realRes.status).toBe(200);
-				expect(ids).toHaveLength(2);
-				// Simulate the file committing while the folder is rejected before creation.
-				const paths = [...body.matchAll(/^POST (\S+) HTTP\/1\.1\r?$/gm)].map(match => match[1]);
-				const fileIndex = paths.findIndex(path => path.startsWith('/drive/v3/files/file-b/copy?'));
-				expect(fileIndex).toBeGreaterThanOrEqual(0);
-				const stagedSub = drive.files.find(f => !['folder-docs', 'folder-sub', 'file-a', 'file-dest', 'file-hostile', 'file-b'].includes(f.id) && f.name === 'sub&dir');
-				const stagedFileB = drive.files.find(f => !['folder-docs', 'folder-sub', 'file-a', 'file-dest', 'file-hostile', 'file-b'].includes(f.id) && f.name === 'b & c.txt');
-				if (stagedSub) drive.remove(stagedSub.id);
-				return batchMockResponse(boundary, ids.map((id, i) => i === fileIndex
-					? { id, status: 200, body: stagedFileB }
-					: { id, status: 429, headers: { 'Retry-After': '0' }, body: { error: { message: 'rate limit' } } }));
-			}
-		});
-		const res = await request('/webdav/docs/', {
-			method: 'COPY',
-			headers: { Destination: ORIGIN + '/webdav/retry-copy/' },
-		});
-		expect(res.status).toBe(201);
-		expect(batches[1].ids).toHaveLength(1);
-		const copiedRoot = drive.children('root').find(f => f.name === 'retry-copy' && !f.trashed)!;
-		expect(drive.children(copiedRoot.id).map(f => f.name).sort()).toEqual(['b & c.txt', 'sub&dir']);
-	});
-
 	it.each([
-		{ label: 'definitive 403 sub-item', status: 403 },
-		{ label: 'persistent 503 sub-item', status: 503 },
-	])('aborts on $label failure, trashes unpublished stage, and keeps target untouched', async ({ status }) => {
-		const targetName = 'keep-target-' + crypto.randomUUID();
-		const targetId = 'keep-id-' + crypto.randomUUID();
-		drive.add({ id: targetId, name: targetName, mimeType: 'text/plain', parents: ['root'], content: new Uint8Array([7]), size: 1 });
-		const batches = spyBatches(async ({ boundary, ids, index }) => {
-			if (index === 0) {
-				return batchMockResponse(boundary, ids.map((id, idx) =>
-					idx === 0
-						? { id, status, headers: { 'Retry-After': '0' }, body: { error: { message: 'injected batch failure' } } }
-						: { id, status: 403, body: { error: { message: 'skipped' } } },
-				));
+		{ phase: 'Drive enumeration', indexed: false, status: 429 },
+		{ phase: 'staged writes', indexed: true, status: 503 },
+	])('returns the first failure during $phase and keeps the destination intact', async ({ indexed, status }) => {
+		const headers = { 'Retry-After': '17' };
+		const batches = spyBatches(async ({ boundary, ids, body, index }, commit) => {
+			if (index !== 0) return;
+			if (!indexed) {
+				expect(body).toMatch(/^GET /m);
+				return new Response('Drive rate limit', { status, headers });
 			}
+			expect(body).toMatch(/^POST /m);
+			// Drive may commit a write before returning a 5xx for that sub-request.
+			const response = await commit();
+			await response.body?.cancel();
+			return batchMockResponse(boundary, ids.map(id => ({
+				id, status, headers, body: { error: { message: 'Drive batch write failed' } },
+			})));
 		});
-		const res = await request('/webdav/docs/', {
+		const res = await invokeWorker({ ...env, ...(!indexed ? { SYNC_INDEX: undefined } : {}) } as Env, '/webdav/docs/', {
 			method: 'COPY',
-			headers: { Destination: ORIGIN + `/webdav/${targetName}` },
+			headers: { ...AUTH, Destination: ORIGIN + '/webdav/dest.txt' },
 		});
 		expect(res.status).toBe(status);
-		expect(batches.length).toBeGreaterThanOrEqual(1);
-		expect(drive.findById(targetId)?.trashed).not.toBe(true);
-		expect(drive.files.some(f => f.name.startsWith('.webdav-copy-') && f.trashed)).toBe(true);
-		expect(drive.files.some(f => f.name.startsWith('.webdav-copy-') && !f.trashed)).toBe(false);
+		expect(res.headers.get('Retry-After')).toBe('17');
+		expect(await res.text()).toContain(indexed ? 'Drive batch write failed' : 'Drive rate limit');
+		expect(batches).toHaveLength(1);
+		expect(drive.findById('file-dest')?.trashed).not.toBe(true);
+		const stages = drive.files.filter(f => f.name.startsWith('.webdav-copy-'));
+		expect(stages.map(stage => stage.trashed)).toEqual(indexed ? [true] : []);
 	});
 
 	it('rejects more than 1000 indexed descendants before creating a staged copy', async () => {

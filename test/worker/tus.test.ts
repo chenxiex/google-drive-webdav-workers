@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import { env, abortAllDurableObjects, runInDurableObject } from 'cloudflare:test';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { FOLDER } from '../support/client';
+import { AUTH, FOLDER } from '../support/client';
 import { type MockDrive } from '../support/mock-drive';
 import { setFetchMock } from '../support/network';
-import { request, useMockDrive } from '../support/worker';
+import { invokeWorker, request, useMockDrive } from '../support/worker';
 
 const ALIGN = 256 * 1024;
 const TEN_MIB = 10 * 1024 * 1024;
@@ -176,7 +176,7 @@ describe('durable TUS (5A + 13B + 14A)', () => {
         });
 
         const failed = await patch(url, 0, data.subarray(0, final ? data.length : TEN_MIB + 31));
-        expect(failed.status).toBe(failure === 'final-308' ? 502 : 503);
+        expect(failed.status).toBe(502);
         expect(droppedStatus).toBe(final ? 200 : 308);
         await failed.body?.cancel();
         await abortAllDurableObjects();
@@ -219,8 +219,10 @@ describe('durable TUS (5A + 13B + 14A)', () => {
             if (new Headers(init?.headers).has('Content-Range')) return new Response(null, { status: 404 });
             return original(input, init);
         });
-        expect((await patch(url, 0, data)).status).toBe(410);
-        expect((await head(url)).status).toBe(410);
+        for (const expired of [await patch(url, 0, data), await head(url)]) {
+            expect(expired.status).toBe(410);
+            expect(expired.headers.has('Upload-Offset')).toBe(false);
+        }
     });
 
     it.each([
@@ -236,6 +238,7 @@ describe('durable TUS (5A + 13B + 14A)', () => {
         let acceptedRange: string | null = null;
         let recoveredRange: string | null = null;
         let gapStatus: number | undefined;
+        const retryAfter = { 'Retry-After': '17' };
         setFetchMock(async (input, init) => {
             const headers = new Headers(init?.headers);
             const range = headers.get('Content-Range');
@@ -244,7 +247,7 @@ describe('durable TUS (5A + 13B + 14A)', () => {
             if (range === probeRange) {
                 if (status === 429 && !probeRateLimited) {
                     probeRateLimited = true;
-                    return new Response(null, { status: 429 });
+                    return new Response(null, { status: 429, headers: retryAfter });
                 }
                 const response = await original(input, init);
                 recoveredRange = response.headers.get('Range');
@@ -259,7 +262,7 @@ describe('durable TUS (5A + 13B + 14A)', () => {
                 return response;
             }
             if (ranges.length === 2) {
-                if (status === 429) return new Response(null, { status });
+                if (status === 429) return new Response(null, { status, headers: retryAfter });
                 // Make Drive receive a request one block ahead of its accepted prefix.
                 headers.set('Content-Range', `bytes ${2 * ALIGN}-${3 * ALIGN - 1}/${data.length}`);
                 const response = await original(input, { ...init, headers });
@@ -271,11 +274,16 @@ describe('durable TUS (5A + 13B + 14A)', () => {
 
         const first = await patch(url, 0, data.subarray(0, 2 * ALIGN + 3));
         expect(first.status).toBe(status);
+        expect(first.headers.get('Retry-After')).toBe(status === 429 ? '17' : null);
         if (status === 503) expect(gapStatus).toBe(503);
         expect(acceptedRange).toBe(`bytes=0-${ALIGN - 1}`);
         await first.body?.cancel();
         await abortAllDurableObjects();
-        if (status === 429) expect((await head(url)).status).toBe(429);
+        if (status === 429) {
+            const limited = await head(url);
+            expect(limited.status).toBe(429);
+            expect(limited.headers.get('Retry-After')).toBe('17');
+        }
 
         const recovered = await head(url);
         expect(recovered.status).toBe(200);
@@ -298,6 +306,59 @@ describe('durable TUS (5A + 13B + 14A)', () => {
             `bytes ${2 * ALIGN}-${data.length - 1}/${data.length}`,
         ]);
         await expectDavDownload(name, data);
+    });
+
+    it.each([
+        { phase: 'empty upload', total: 0, initial: 0 },
+        { phase: 'session initialization', total: 3, initial: 0 },
+        { phase: 'single-shot upload', total: 3, initial: 3 },
+        { phase: 'initial DO flush', total: ALIGN + 1, initial: ALIGN },
+    ])('returns the Drive rate limit during $phase', async ({ phase, total, initial }) => {
+        const original = drive.handle.bind(drive);
+        const failure = vi.fn(() => new Response(null, { status: 429, headers: { 'Retry-After': '17' } }));
+        setFetchMock((input, init) => {
+            const request = new Request(input, init);
+            const url = new URL(request.url);
+            const matches = phase === 'empty upload'
+                ? request.method === 'POST' && url.pathname === '/drive/v3/files'
+                : phase === 'session initialization'
+                    ? url.searchParams.get('uploadType') === 'resumable'
+                    : request.headers.has('Content-Range');
+            return matches ? failure() : original(input, init);
+        });
+        const rejected = await send('/webdav/', {
+            method: 'POST',
+            headers: {
+                'Upload-Length': String(total),
+                'Upload-Metadata': 'filename ' + btoa('rate-limited.bin'),
+                ...(initial ? { 'Content-Type': 'application/offset+octet-stream' } : {}),
+            },
+            ...(initial ? { body: new Uint8Array(initial) } : {}),
+        });
+        expect(rejected.status).toBe(429);
+        expect(rejected.headers.get('Retry-After')).toBe('17');
+        expect(rejected.headers.get('Tus-Resumable')).toBe(TUS['Tus-Resumable']);
+        expect(rejected.headers.has('Location')).toBe(false);
+        expect(failure).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports a rejected Drive OAuth exchange as an upstream error', async () => {
+        const original = drive.handle.bind(drive);
+        setFetchMock((input, init) => {
+            if (new URL(new Request(input, init).url).pathname === '/oauth2/v4/token') {
+                return Response.json({ error: 'invalid_grant', error_description: 'OAuth details' }, { status: 400 });
+            }
+            return original(input, init);
+        });
+        const response = await invokeWorker({
+            ...env, SYNC_INDEX: undefined, REFRESH_TOKEN: 'revoked-' + crypto.randomUUID(),
+        } as Env, '/webdav/new.bin', {
+            method: 'POST',
+            headers: { ...AUTH, ...TUS, 'Upload-Length': '3' },
+        });
+        expect(response.status).toBe(502);
+        expect(response.headers.get('Tus-Resumable')).toBe(TUS['Tus-Resumable']);
+        expect(await response.text()).toBe('Drive OAuth token exchange failed');
     });
 
     it('handles 0-byte creation and overwrite directly without creating a DO', async () => {

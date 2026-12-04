@@ -1,6 +1,7 @@
 import { type DriveClient } from '../drive/client';
+import { DriveOAuthError } from '../drive/oauth';
 import { FOLDER_MIME, type UploadedDriveFile, fileEtag } from '../drive/types';
-import { StatusError, pathJoin, splitPath } from '../http';
+import { StatusError, pathJoin, retryAfterHeaders, splitPath } from '../http';
 import { matchesIfMatch } from '../http-preconditions';
 import { type AuthPrincipal } from '../ocis/profile';
 import { evaluateIfHeader } from '../webdav/if-header';
@@ -8,12 +9,12 @@ import { type DavMount } from '../webdav/mount';
 import { putEmpty } from '../webdav/upload';
 import {
     DRIVE_FLUSH_SIZE,
-    type ExpectedChecksum,
     MAX_TUS_REQUEST_BYTES,
     TUS_CHECKSUM_ALGORITHMS,
     TUS_EXTENSIONS,
     TUS_VERSION,
     applyCompletionHeaders,
+    driveUploadError,
     isOffsetStreamContentType,
     mergeExpectedChecksums,
     parseDriveUploadResponse,
@@ -23,25 +24,22 @@ import {
     parseUnixMtime,
     parseUploadChecksum,
     readBoundedBody,
+    requestDriveUpload,
     verifyChunkChecksum,
     verifyDriveChecksums,
 } from './protocol';
 import { type TusSession } from './upload-do';
 
-function tusHeaders(extra?: Record<string, string>): Headers {
-    const headers = new Headers({
-        'Tus-Resumable': TUS_VERSION,
-        'Tus-Extension': TUS_EXTENSIONS,
-        'Tus-Checksum-Algorithm': TUS_CHECKSUM_ALGORITHMS,
-    });
-    if (extra) {
-        for (const [key, value] of Object.entries(extra)) headers.set(key, value);
-    }
+function tusHeaders(extra?: HeadersInit): Headers {
+    const headers = new Headers(extra);
+    headers.set('Tus-Resumable', TUS_VERSION);
+    headers.set('Tus-Extension', TUS_EXTENSIONS);
+    headers.set('Tus-Checksum-Algorithm', TUS_CHECKSUM_ALGORITHMS);
     return headers;
 }
 
-function tusError(message: string, status: number): Response {
-    return new Response(message, { status, headers: tusHeaders() });
+function tusError(message: string, status: number, headers?: HeadersInit): Response {
+    return new Response(message, { status, headers: tusHeaders(headers) });
 }
 
 function tusVersion(request: Request, allowOmittedOnHead = false): Response | undefined {
@@ -66,12 +64,12 @@ async function uploadSingleShotCreation(
     while (true) {
         const sliceLen = Math.min(DRIVE_FLUSH_SIZE, bytes.byteLength - sent);
         const sliceEnd = sent + sliceLen;
-        const response = await drive.uploadResumableChunk(
+        const response = await requestDriveUpload(() => drive.uploadResumableChunk(
             uploadUrl,
             sliceLen,
             `bytes ${sent}-${sliceEnd - 1}/${bytes.byteLength}`,
             bytes.subarray(sent, sliceEnd),
-        );
+        ));
         const result = await parseDriveUploadResponse(response, bytes.byteLength);
         if (result.completed) return result.file;
         if (result.confirmedOffset <= sent || result.confirmedOffset > sliceEnd) {
@@ -104,15 +102,33 @@ export async function handleTusCreate(
     request: Request,
     mount: DavMount,
 ): Promise<Response> {
+    try {
+        return await createTusUpload(drive, env, principal, request, mount);
+    } catch (error) {
+        if (error instanceof DriveOAuthError) {
+            const { status, retryAfter } = error;
+            return tusError('Drive OAuth token exchange failed', status === 429 || status >= 500 ? status : 502,
+                retryAfterHeaders(retryAfter));
+        }
+        if (error instanceof StatusError) {
+            if (error.status === 401) return tusError('Drive upload authentication failed', 502);
+            return tusError(error.message, error.status, error.headers);
+        }
+        throw error;
+    }
+}
+
+async function createTusUpload(
+    drive: DriveClient,
+    env: Env,
+    principal: AuthPrincipal,
+    request: Request,
+    mount: DavMount,
+): Promise<Response> {
     const version = tusVersion(request);
     if (version) return version;
-    try {
-        if (!(await evaluateIfHeader(drive, request, mount, principal))) {
-            return tusError('Precondition Failed', 412);
-        }
-    } catch (error) {
-        if (error instanceof StatusError) return tusError(error.message, error.status);
-        throw error;
+    if (!(await evaluateIfHeader(drive, request, mount, principal))) {
+        return tusError('Precondition Failed', 412);
     }
     const owner = principal.owner;
     if (request.headers.has('Upload-Defer-Length')) {
@@ -148,23 +164,15 @@ export async function handleTusCreate(
         return tusError('Invalid upload path', 400);
     }
 
-    let metadata;
-    let modifiedTime: string | undefined;
-    let expectedChecksums: ExpectedChecksum[];
     const uploadChecksumHeader = request.headers.get('Upload-Checksum');
-    try {
-        metadata = parseTusMetadata(request.headers.get('Upload-Metadata') ?? '');
-        const rawOcMtime = request.headers.get('X-OC-Mtime');
-        const headerMtime = rawOcMtime !== null ? parseUnixMtime(rawOcMtime) : undefined;
-        modifiedTime = metadata.mtime ?? headerMtime;
-        const rawOcChecksum = request.headers.get('OC-Checksum');
-        const ocChecksum = rawOcChecksum !== null ? parseOcChecksum(rawOcChecksum) : undefined;
-        expectedChecksums = mergeExpectedChecksums(metadata.checksum, ocChecksum);
-        if (uploadChecksumHeader !== null) parseUploadChecksum(uploadChecksumHeader);
-    } catch (error) {
-        if (error instanceof StatusError) return tusError(error.message, error.status);
-        throw error;
-    }
+    const metadata = parseTusMetadata(request.headers.get('Upload-Metadata') ?? '');
+    const rawOcMtime = request.headers.get('X-OC-Mtime');
+    const headerMtime = rawOcMtime !== null ? parseUnixMtime(rawOcMtime) : undefined;
+    const modifiedTime = metadata.mtime ?? headerMtime;
+    const rawOcChecksum = request.headers.get('OC-Checksum');
+    const ocChecksum = rawOcChecksum !== null ? parseOcChecksum(rawOcChecksum) : undefined;
+    const expectedChecksums = mergeExpectedChecksums(metadata.checksum, ocChecksum);
+    if (uploadChecksumHeader !== null) parseUploadChecksum(uploadChecksumHeader);
 
     const { fpath } = mount;
     if (/[\x00-\x1f\x7f\\]/.test(fpath) || fpath.split('/').some(seg => seg === '.' || seg === '..')) {
@@ -188,21 +196,15 @@ export async function handleTusCreate(
         return tusError('Precondition Failed', 412);
     }
 
-    let initialChunk: Uint8Array;
-    try {
-        initialChunk = await readBoundedBody(request.body, {
-            maxBytes: Math.min(MAX_TUS_REQUEST_BYTES, totalSize),
-            declaredLength,
-        });
-        if (initialChunk.byteLength > 0 && !isOffsetStreamContentType(request.headers.get('Content-Type'))) {
-            return tusError('Expected application/offset+octet-stream', 415);
-        }
-        if (uploadChecksumHeader !== null) {
-            await verifyChunkChecksum(uploadChecksumHeader, initialChunk);
-        }
-    } catch (error) {
-        if (error instanceof StatusError) return tusError(error.message, error.status);
-        throw error;
+    const initialChunk = await readBoundedBody(request.body, {
+        maxBytes: Math.min(MAX_TUS_REQUEST_BYTES, totalSize),
+        declaredLength,
+    });
+    if (initialChunk.byteLength > 0 && !isOffsetStreamContentType(request.headers.get('Content-Type'))) {
+        return tusError('Expected application/offset+octet-stream', 415);
+    }
+    if (uploadChecksumHeader !== null) {
+        await verifyChunkChecksum(uploadChecksumHeader, initialChunk);
     }
 
     const origin = drive.config.publicOrigin ?? requestUrl.origin;
@@ -221,11 +223,12 @@ export async function handleTusCreate(
             existingFileId,
             metadata.filetype,
             modifiedTime,
+            async response => {
+                const failure = await driveUploadError(response, 'Drive empty upload failed');
+                return tusError(failure.message, failure.status, failure.headers);
+            },
         );
-        if (!emptyResponse.ok) {
-            await emptyResponse.body?.cancel().catch(() => undefined);
-            return tusError('Drive empty upload failed', emptyResponse.status);
-        }
+        if (!emptyResponse.ok) return emptyResponse;
         const headers = tusHeaders({ Location: location, 'Upload-Offset': '0' });
         for (const key of ['ETag', 'OC-FileID', 'OC-Perm']) {
             const value = emptyResponse.headers.get(key);
@@ -235,29 +238,25 @@ export async function handleTusCreate(
         return new Response(null, { status: 201, headers });
     }
 
-    if (initialChunk.byteLength === totalSize) {
-        const initRes = await drive.initResumableUpload({
-            existingFileId,
-            name,
-            parentId: parentMetadata.id,
-            mimeType: metadata.filetype,
-            contentLength: totalSize,
-            modifiedTime,
-        });
-        const uploadUrl = initRes.headers.get('Location') || '';
-        await initRes.body?.cancel().catch(() => undefined);
-        if (!initRes.ok || !uploadUrl) {
-            return tusError('Drive upload initialization failed', initRes.ok ? 502 : initRes.status);
-        }
+    const namespace = env.TUS_UPLOADS;
+    const singleShot = initialChunk.byteLength === totalSize;
+    if (!singleShot && !namespace) return tusError('TUS_UPLOADS Durable Object binding is required', 503);
 
-        let completedFile: UploadedDriveFile;
-        try {
-            completedFile = await uploadSingleShotCreation(drive, uploadUrl, initialChunk);
-        } catch (error) {
-            if (error instanceof StatusError) return tusError(error.message, error.status);
-            return tusError('Upload failed', 502);
-        }
+    const init = await requestDriveUpload(() => drive.initResumableUpload({
+        existingFileId,
+        name,
+        parentId: parentMetadata.id,
+        mimeType: metadata.filetype,
+        contentLength: totalSize,
+        modifiedTime,
+    }));
+    if (!init.ok) throw await driveUploadError(init, 'Drive upload initialization failed');
+    const uploadUrl = init.headers.get('Location');
+    await init.body?.cancel().catch(() => undefined);
+    if (!uploadUrl) return tusError('Drive upload initialization failed', 502);
 
+    if (singleShot) {
+        const completedFile = await uploadSingleShotCreation(drive, uploadUrl, initialChunk);
         const fileId = existingFileId ?? completedFile.id ?? null;
         if (!verifyDriveChecksums(expectedChecksums, completedFile, false)) {
             await cleanupFailedChecksum(drive, targetPath, parentMetadata.id, fileId, existingFileId === null);
@@ -275,23 +274,6 @@ export async function handleTusCreate(
         const headers = tusHeaders({ Location: location, 'Upload-Offset': String(totalSize) });
         applyCompletionHeaders(headers, { ...completedFile, ...(fileId ? { id: fileId } : {}) });
         return new Response(null, { status: 201, headers });
-    }
-
-    const namespace = env.TUS_UPLOADS;
-    if (!namespace) return tusError('TUS_UPLOADS Durable Object binding is required', 503);
-
-    const initRes = await drive.initResumableUpload({
-        existingFileId,
-        name,
-        parentId: parentMetadata.id,
-        mimeType: metadata.filetype,
-        contentLength: totalSize,
-        modifiedTime,
-    });
-    const uploadUrl = initRes.headers.get('Location') || '';
-    await initRes.body?.cancel().catch(() => undefined);
-    if (!initRes.ok || !uploadUrl) {
-        return tusError('Drive upload initialization failed', initRes.ok ? 502 : initRes.status);
     }
 
     const session: TusSession = {
@@ -312,7 +294,8 @@ export async function handleTusCreate(
     if (!initialized.ok) {
         const message = await initialized.text().catch(() => 'Upload session could not be persisted');
         const status = initialized.status >= 400 && initialized.status <= 599 ? initialized.status : 503;
-        return tusError(message || 'Upload session could not be persisted', status);
+        return tusError(message || 'Upload session could not be persisted', status,
+            retryAfterHeaders(initialized.headers.get('Retry-After')));
     }
     const confirmedOffset = initialized.headers.get('Upload-Offset') ?? String(initialChunk.byteLength);
     await initialized.body?.cancel().catch(() => undefined);

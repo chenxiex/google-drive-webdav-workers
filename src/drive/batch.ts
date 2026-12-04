@@ -1,8 +1,6 @@
-import { StatusError, TransferError } from '../http';
+import { StatusError, TransferError, retryAfterHeaders } from '../http';
 
 export const MAX_BATCH_SIZE = 100;
-export const MAX_BATCH_RETRIES = 2;
-const MAX_RETRY_DELAY_MS = 1000;
 
 export interface DriveBatchRequest {
     id: string;
@@ -22,11 +20,6 @@ export interface DriveBatchResponse {
 export interface BatchBudget {
     usedBatches: number;
     maxBatches: number;
-}
-
-export interface BatchExecutionOptions {
-    delay?: (ms: number) => Promise<void>;
-    maxRetries?: number;
 }
 
 const encoder = new TextEncoder();
@@ -150,102 +143,53 @@ export function parseBatchResponse(contentType: string | null, rawBody: string):
     return results;
 }
 
-function computeRetryDelay(attempt: number, retryAfter: string | null | undefined): number {
-    if (retryAfter && /^\d+$/.test(retryAfter.trim())) {
-        return Math.min(MAX_RETRY_DELAY_MS, Number(retryAfter.trim()) * 1000);
-    }
-    return Math.min(MAX_RETRY_DELAY_MS, 150 * (attempt + 1));
+function batchFailure(message: string, status: number, retryAfter: string | null | undefined): TransferError {
+    return new TransferError(message, status >= 400 && status <= 599 ? status : 502,
+        status >= 400 && status < 500 && status !== 408, retryAfterHeaders(retryAfter));
 }
 
-function isTransientBatchStatus(status: number): boolean {
-    return status === 429 || (status >= 500 && status <= 599);
-}
-
-export async function executeBatchWithRetry(
+export async function executeBatch(
     requests: readonly DriveBatchRequest[],
     getAccessToken: () => Promise<string>,
     budget: BatchBudget,
-    options: BatchExecutionOptions = {},
 ): Promise<DriveBatchResponse[]> {
-    if (requests.length === 0) return [];
-    const delay = options.delay ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
-    const maxRetries = options.maxRetries ?? MAX_BATCH_RETRIES;
-    const results = new Map<string, DriveBatchResponse>();
+    const results: DriveBatchResponse[] = [];
 
     for (let offset = 0; offset < requests.length; offset += MAX_BATCH_SIZE) {
-        let pending = requests.slice(offset, offset + MAX_BATCH_SIZE);
-        let attempt = 0;
-        let chunkFailed = false;
+        if (budget.usedBatches >= budget.maxBatches) {
+            throw new StatusError(`Folder COPY exceeds batch request budget (${budget.maxBatches})`, 413);
+        }
+        budget.usedBatches++;
 
-        while (pending.length > 0) {
-            if (budget.usedBatches >= budget.maxBatches) {
-                throw new StatusError(`Folder COPY exceeds batch request budget (${budget.maxBatches})`, 413);
-            }
-            budget.usedBatches++;
-
-            const boundary = 'batch_' + crypto.randomUUID().replace(/-/g, '');
-            const response = await fetch('https://www.googleapis.com/batch/drive/v3', {
-                method: 'POST',
-                headers: {
-                    Authorization: 'Bearer ' + (await getAccessToken()),
-                    'Content-Type': `multipart/mixed; boundary=${boundary}`,
-                },
-                body: serializeBatchRequest(pending, boundary),
-            });
-
-            if (!response.ok) {
-                const errText = await response.text().catch(() => '');
-                if (isTransientBatchStatus(response.status) && attempt < maxRetries) {
-                    await delay(computeRetryDelay(attempt, response.headers.get('Retry-After')));
-                    attempt++;
-                    continue;
-                }
-                throw new TransferError(
-                    'Drive batch request failed: ' + errText,
-                    response.status,
-                    response.status >= 400 && response.status < 500 && response.status !== 408,
-                );
-            }
-
-            const rawResponse = new TextDecoder().decode(await response.arrayBuffer());
-            const parsed = parseBatchResponse(response.headers.get('Content-Type'), rawResponse);
-            for (const req of pending) {
-                if (!parsed.has(req.id)) {
-                    throw new TransferError('Incomplete Drive batch response for ' + req.id, 502, false);
-                }
-            }
-
-            const retryable: DriveBatchRequest[] = [];
-            let hasNonRetriableFailure = false;
-            let retryAfterHeader: string | undefined;
-            for (const req of pending) {
-                const res = parsed.get(req.id)!;
-                if (res.status >= 200 && res.status < 300) {
-                    results.set(req.id, res);
-                } else if (isTransientBatchStatus(res.status)) {
-                    retryable.push(req);
-                    retryAfterHeader ??= res.headers['retry-after'];
-                } else {
-                    results.set(req.id, res);
-                    hasNonRetriableFailure = true;
-                }
-            }
-
-            if (hasNonRetriableFailure || retryable.length === 0 || attempt >= maxRetries) {
-                for (const req of retryable) {
-                    results.set(req.id, parsed.get(req.id)!);
-                }
-                chunkFailed = hasNonRetriableFailure || retryable.length > 0;
-                break;
-            }
-
-            await delay(computeRetryDelay(attempt, retryAfterHeader));
-            pending = retryable;
-            attempt++;
+        const chunk = requests.slice(offset, offset + MAX_BATCH_SIZE);
+        const boundary = 'batch_' + crypto.randomUUID().replace(/-/g, '');
+        const response = await fetch('https://www.googleapis.com/batch/drive/v3', {
+            method: 'POST',
+            headers: {
+                Authorization: 'Bearer ' + (await getAccessToken()),
+                'Content-Type': `multipart/mixed; boundary=${boundary}`,
+            },
+            body: serializeBatchRequest(chunk, boundary),
+        });
+        if (!response.ok) {
+            const errText = await response.text().catch(() => '');
+            throw batchFailure('Drive batch request failed: ' + errText, response.status, response.headers.get('Retry-After'));
         }
 
-        if (chunkFailed) break;
+        const rawResponse = new TextDecoder().decode(await response.arrayBuffer());
+        const parsed = parseBatchResponse(response.headers.get('Content-Type'), rawResponse);
+        for (const req of chunk) {
+            const result = parsed.get(req.id);
+            if (!result) {
+                throw new TransferError('Incomplete Drive batch response for ' + req.id, 502, false);
+            }
+            if (result.status < 200 || result.status >= 300) {
+                const message = result.json?.error?.message || result.text || `Drive batch sub-request failed with status ${result.status}`;
+                throw batchFailure(message, result.status, result.headers['retry-after']);
+            }
+            results.push(result);
+        }
     }
 
-    return requests.filter(req => results.has(req.id)).map(req => results.get(req.id)!);
+    return results;
 }

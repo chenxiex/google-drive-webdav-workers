@@ -2,13 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import {
 	type DriveBatchRequest,
 	MAX_BATCH_SIZE,
-	executeBatchWithRetry,
+	executeBatch,
 	parseBatchResponse,
 	serializeBatchRequest,
 } from '../../src/drive/batch';
 import { setFetchMock } from '../support/network';
-
-const noopDelay = async () => {};
 
 function batchHttpResponse(boundary: string, parts: Array<{ id: string; status: number; headers?: Record<string, string>; body?: string }>): Response {
 	const chunks = parts.map(p => {
@@ -71,94 +69,51 @@ describe('Drive batch serialization and parsing', () => {
 	});
 });
 
-describe('executeBatchWithRetry', () => {
-	it('chunks >100 requests and retries only transient 429/5xx sub-items without re-running succeeded siblings', async () => {
+describe('executeBatch', () => {
+	it('chunks requests and returns results in request order', async () => {
 		const reqs: DriveBatchRequest[] = Array.from({ length: 102 }, (_, i) => ({
 			id: `r${i}`,
-			method: 'POST',
-			path: '/drive/v3/files?fields=id',
-			body: { name: `f${i}` },
+			method: 'GET',
+			path: '/drive/v3/files/root',
 		}));
-		const seenBatches: string[][] = [];
-		const delays: number[] = [];
-		let callCount = 0;
-
-		setFetchMock(vi.fn(async (_input: any, init?: RequestInit) => {
-			callCount++;
+		const batches: string[][] = [];
+		setFetchMock(async (_input: any, init?: RequestInit) => {
 			const ct = (init?.headers as Record<string, string>)['Content-Type'];
 			const boundary = ct.match(/boundary=([^\s;]+)/)![1];
-			const body = String(init?.body ?? '');
-			const ids = [...body.matchAll(/Content-ID: <([^>]+)>/g)].map(m => m[1]);
-			seenBatches.push(ids);
+			const ids = [...String(init?.body).matchAll(/Content-ID: <([^>]+)>/g)].map(m => m[1]);
+			batches.push(ids);
+			return batchHttpResponse(boundary, ids.toReversed().map(id => ({ id, status: 200 })));
+		});
 
-			if (callCount === 1) {
-				expect(ids).toHaveLength(100);
-				return batchHttpResponse(boundary, ids.map(id =>
-					id === 'r5'
-						? { id, status: 429, headers: { 'Retry-After': '0' }, body: '{"error":{"message":"rate"}}' }
-						: id === 'r99'
-							? { id, status: 503, body: '{"error":{"message":"unavailable"}}' }
-							: { id, status: 200, body: JSON.stringify({ id: `out-${id}` }) },
-				));
-			}
-			if (callCount === 2) {
-				expect(ids).toEqual(['r5', 'r99']);
-				return batchHttpResponse(boundary, [
-					{ id: 'r5', status: 200, body: '{"id":"out-r5"}' },
-					{ id: 'r99', status: 500, body: '{"error":{"message":"retry once more"}}' },
-				]);
-			}
-			if (callCount === 3) {
-				expect(ids).toEqual(['r99']);
-				return batchHttpResponse(boundary, [{ id: 'r99', status: 200, body: '{"id":"out-r99"}' }]);
-			}
-			expect(ids).toEqual(['r100', 'r101']);
-			return batchHttpResponse(boundary, ids.map(id => ({ id, status: 200, body: JSON.stringify({ id: `out-${id}` }) })));
-		}));
-
-		const budget = { usedBatches: 0, maxBatches: 10 };
-		const res = await executeBatchWithRetry(reqs, async () => 'tok', budget, { delay: async ms => { delays.push(ms); } });
-		expect(res).toHaveLength(102);
-		expect(res.every(r => r.status === 200)).toBe(true);
-		expect(res[5].json.id).toBe('out-r5');
-		expect(res[99].json.id).toBe('out-r99');
-		expect(res[101].json.id).toBe('out-r101');
-		expect(budget.usedBatches).toBe(4);
-		expect(delays).toEqual([0, 300]);
+		const budget = { usedBatches: 0, maxBatches: 2 };
+		const results = await executeBatch(reqs, async () => 'tok', budget);
+		expect(batches.map(batch => batch.length)).toEqual([100, 2]);
+		expect(results.map(result => result.id)).toEqual(reqs.map(req => req.id));
+		expect(budget.usedBatches).toBe(2);
 	});
 
 	it.each([
-		[403, 1],
-		[503, 3],
-	])('returns sub-item status %i after %i batch attempts', async (status, attempts) => {
-		const reqs: DriveBatchRequest[] = [{ id: 'r0', method: 'POST', path: '/drive/v3/files', body: { name: 'a' } }];
-		setFetchMock(async (_input: any, init?: RequestInit) => {
-			const boundary = (init?.headers as Record<string, string>)['Content-Type'].match(/boundary=([^\s;]+)/)![1];
-			return batchHttpResponse(boundary, [{ id: 'r0', status, body: '{"error":{"message":"failed"}}' }]);
-		});
-		const budget = { usedBatches: 0, maxBatches: 5 };
-		const result = await executeBatchWithRetry(reqs, async () => 'tok', budget, { delay: noopDelay });
-		expect(result[0].status).toBe(status);
-		expect(budget.usedBatches).toBe(attempts);
-	});
-
-	it('retries outer 503 and rejects with 413 when batch budget is exhausted', async () => {
-		const reqs: DriveBatchRequest[] = [{ id: 'r0', method: 'GET', path: '/drive/v3/files/root' }];
-		let calls = 0;
-		setFetchMock(vi.fn(async (_input: any, init?: RequestInit) => {
-			calls++;
-			if (calls === 1) return new Response('try again', { status: 503 });
-			const boundary = (init?.headers as Record<string, string>)['Content-Type'].match(/boundary=([^\s;]+)/)![1];
-			return batchHttpResponse(boundary, [{ id: 'r0', status: 200, body: '{"id":"root"}' }]);
+		{ kind: 'outer', status: 503 },
+		{ kind: 'sub-request', status: 429 },
+	])('returns the $kind failure before sending any further batch', async ({ kind, status }) => {
+		const reqs: DriveBatchRequest[] = Array.from({ length: 101 }, (_, i) => ({
+			id: `r${i}`,
+			method: 'POST',
+			path: '/drive/v3/files',
+			body: { name: `file${i}` },
 		}));
+		const headers = { 'Retry-After': '17' };
+		const fetch = vi.fn(async (_input: any, init?: RequestInit) => {
+			if (kind === 'outer') return new Response('unavailable', { status, headers });
+			const boundary = (init?.headers as Record<string, string>)['Content-Type'].match(/boundary=([^\s;]+)/)![1];
+			return batchHttpResponse(boundary, reqs.slice(0, MAX_BATCH_SIZE).map(({ id }, index) =>
+				index === 1 ? { id, status, headers } : { id, status: 200 }));
+		});
+		setFetchMock(fetch);
 
-		const okBudget = { usedBatches: 0, maxBatches: 2 };
-		const res = await executeBatchWithRetry(reqs, async () => 'tok', okBudget, { delay: noopDelay });
-		expect(res[0].status).toBe(200);
-		expect(okBudget.usedBatches).toBe(2);
-
-		await expect(executeBatchWithRetry(reqs, async () => 'tok', { usedBatches: 2, maxBatches: 2 }, { delay: noopDelay }))
-			.rejects.toMatchObject({ status: 413 });
+		const budget = { usedBatches: 0, maxBatches: 3 };
+		await expect(executeBatch(reqs, async () => 'tok', budget)).rejects.toMatchObject({ status, headers });
+		expect(fetch).toHaveBeenCalledTimes(1);
 	});
 
 	it('throws 502 when a batch response omits a pending Content-ID', async () => {
@@ -170,7 +125,7 @@ describe('executeBatchWithRetry', () => {
 			const boundary = (init?.headers as Record<string, string>)['Content-Type'].match(/boundary=([^\s;]+)/)![1];
 			return batchHttpResponse(boundary, [{ id: 'r0', status: 200, body: '{"id":"root"}' }]);
 		}));
-		await expect(executeBatchWithRetry(reqs, async () => 'tok', { usedBatches: 0, maxBatches: 5 }, { delay: noopDelay }))
+		await expect(executeBatch(reqs, async () => 'tok', { usedBatches: 0, maxBatches: 5 }))
 			.rejects.toMatchObject({ status: 502, definitive: false });
 	});
 });

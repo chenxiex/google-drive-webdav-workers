@@ -98,7 +98,7 @@ Validators and synchronization:
 - **Unified Drive v3 validators & immutable revision downloads (`4A-1`)**:
   - Unify `GET`, `HEAD`, and `PROPFIND` file validators on Drive **v3** using `"<id>-<headRevisionId>"` (falling back to `version` when `headRevisionId` is absent), removing the Drive v2 dependency.
   - Live Drive v3 verification (2026-11-24) confirmed `headRevisionId` is populated immediately and identically across `multipart`, `media`, `resumable` final `200`, metadata-only empty `POST`, `files.get`, and `files.list`; content overwrites change `headRevisionId` and advance `version`, whereas `appProperties` updates advance `version` without changing `headRevisionId`.
-  - `GET` downloads immutable bytes from `GET /drive/v3/files/{id}/revisions/{headRevisionId}?alt=media` (live-verified `200`, `Range` `206`, out-of-bounds `416`, zero-byte `200`, and immutable `206` reads of the previous `rev1` after overwriting the file to `rev2`), falling back to `files/{id}?alt=media` on `403` (read-only shared items) or `404` (purged revision).
+  - `GET` downloads immutable bytes from `GET /drive/v3/files/{id}/revisions/{headRevisionId}?alt=media` (live-verified `200`, `Range` `206`, out-of-bounds `416`, zero-byte `200`, and immutable `206` reads of the previous `rev1` after overwriting the file to `rev2`). See [file download recovery](webdav-behavior.md#file-downloads-and-validators) for revision errors and files without a revision ID.
   - On `Range` + `If-Range`, bypass the isolate memory cache to fetch the live `headRevisionId`: if changed (or weak/date `If-Range`), return `200` with the full latest revision; if matched, serve `206` from immutable `revisions/{headRevisionId}?alt=media`.
 - Directory and Space-root `eTag`s must reflect descendant changes. In My Drive, overwriting a file left the `version` and `modifiedTime` of both its parent and grandparent unchanged. See the [live probe](probes/2026-12-03/drive-folder-version.md).
 - **Sync change discovery (OC-05, SQLite DO item index + Drive `changes.list`)**:
@@ -112,7 +112,7 @@ Validators and synchronization:
 
 | Operation | Required behavior |
 | --- | --- |
-| `GET` / `HEAD` | Original bytes, actual MIME/length, and unified Drive v3 ETag (`"<id>-<headRevisionId>"`, falling back to `version`); `GET` downloads immutable `revisions/{headRevisionId}?alt=media` (fallback `files/{id}?alt=media` on `403`/`404`) with `Range` (`206` / `416`) and live-checked `If-Range`. |
+| `GET` / `HEAD` | Original bytes, actual MIME/length, and unified Drive v3 ETag (`"<id>-<headRevisionId>"`, falling back to `version`). `GET` downloads the selected revision with `Range` (`206` / `416`) and live-checked `If-Range`. |
 | `PUT` | Bounded streaming; `201` new / `204` replace; honor `mtime` (`X-OC-Mtime`), optional whole-file `OC-Checksum` (rejecting mismatch with `400`), and preconditions (`If-Match` mismatch returns RFC standard `412 Precondition Failed`, `#11`, natively mapped to conflict/rediscovery by Desktop 7.1.1 rather than oCIS 8.2.3's `409`). |
 | `MKCOL` | `201`; missing or non-collection parent `409` globally (`9.2B`, no implicit parent creation). |
 | `MOVE` / rename | Destination validation, existing overwrite/trash-recovery semantics (`201`/`204`), `412` on `Overwrite: F` or precondition failure, reject self/descendant overlap, preserve source ID. |

@@ -1,4 +1,4 @@
-import { type BatchBudget, type DriveBatchRequest, type DriveBatchResponse, MAX_BATCH_SIZE, executeBatchWithRetry } from '../drive/batch';
+import { type BatchBudget, type DriveBatchRequest, MAX_BATCH_SIZE, executeBatch } from '../drive/batch';
 import { type DriveClient } from '../drive/client';
 import { COPY_METADATA_FIELDS, FOLDER_MIME, SYNC_FILE_FIELDS, isVisibleDriveItem } from '../drive/types';
 import { StatusError, TransferError, encodeQueryString, errorStatus, escapeQuery, splitPath } from '../http';
@@ -46,10 +46,6 @@ function fileCopyBody(source: CopyMetadata, name: string, parentId: string): Rec
     };
 }
 
-function extractBatchError(res: DriveBatchResponse): string {
-    return res.json?.error?.message || res.text || `Drive batch sub-request failed with status ${res.status}`;
-}
-
 async function listCopySubtree(drive: DriveClient, sourceId: string, budget: BatchBudget): Promise<IndexedCopyItem[]> {
     const items: IndexedCopyItem[] = [];
     const visited = new Set([sourceId]);
@@ -66,13 +62,10 @@ async function listCopySubtree(drive: DriveClient, sourceId: string, budget: Bat
                 ...(pageToken ? { pageToken } : {}),
             }),
         }));
-        const responses = await executeBatchWithRetry(requests, () => drive.getAccessToken(), budget);
+        const responses = await executeBatch(requests, () => drive.getAccessToken(), budget);
         const nextPages: typeof pages = [];
         for (const [i, { parentId }] of pages.entries()) {
             const res = responses[i];
-            if (!res || res.status < 200 || res.status >= 300) {
-                throw new StatusError(res ? extractBatchError(res) : 'Drive batch list failed', res?.status || 502);
-            }
             if (!Array.isArray(res.json?.files)) {
                 throw new TransferError('Drive batch list returned invalid payload', 502, false);
             }
@@ -131,13 +124,10 @@ async function populateFolderCopy(
                 },
         );
 
-        const writeRes = await executeBatchWithRetry(writeReqs, () => drive.getAccessToken(), budget);
+        const writeRes = await executeBatch(writeReqs, () => drive.getAccessToken(), budget);
         const nextFrontier: typeof frontier = [];
         for (const [i, { child }] of discovered.entries()) {
             const res = writeRes[i];
-            if (!res || res.status < 200 || res.status >= 300) {
-                throw new StatusError(res ? extractBatchError(res) : 'Drive batch copy failed', res?.status || 502);
-            }
             const createdId = res.json?.id;
             if (typeof createdId !== 'string' || !createdId || createdId === child.id) {
                 throw new TransferError('Drive batch write returned no valid ID', 502, false);
@@ -297,7 +287,10 @@ async function handleTransfer(
             message += '; recovery copy: ' + stageName + (stageId ? ' (ID ' + stageId + ')' : ' (creation outcome may be uncertain)');
         }
         if (target) message += '; previous destination ID: ' + target.id;
-        return new Response(message, { status: errorStatus(error) });
+        return new Response(message, {
+            status: errorStatus(error),
+            headers: error instanceof StatusError ? error.headers : undefined,
+        });
     } finally {
         // Also evict after failed/ambiguous writes, not just confirmed ones.
         // Evict after Drive writes so the confirmed result is visible locally.

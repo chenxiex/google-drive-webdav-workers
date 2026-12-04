@@ -12,6 +12,7 @@ const DAV_NAMESPACE = 'DAV:';
 const DRIVE_NAMESPACE = 'urn:google:drive';
 const OC_NAMESPACE = 'http://owncloud.org/ns';
 const MAX_PROPERTY_BODY_BYTES = 64 * 1024;
+type DavXmlPrefix = 'D' | 'd';
 
 const statusLabels: Record<number, string> = {
     200: 'OK',
@@ -76,18 +77,18 @@ export async function readPropertyBody(request: Request): Promise<string> {
     }
 }
 
-export function propstat(xml: string, status: number, protectedProperty = false): string {
-    return `<D:propstat><D:prop>${xml}</D:prop><D:status>HTTP/1.1 ${status} ${statusLabels[status] || 'Error'}</D:status>`
-        + (protectedProperty ? '<D:error><D:cannot-modify-protected-property/></D:error>' : '') + '</D:propstat>';
+export function propstat(xml: string, status: number, protectedProperty = false, prefix: DavXmlPrefix = 'D'): string {
+    return `<${prefix}:propstat><${prefix}:prop>${xml}</${prefix}:prop><${prefix}:status>HTTP/1.1 ${status} ${statusLabels[status] || 'Error'}</${prefix}:status>`
+        + (protectedProperty ? `<${prefix}:error><${prefix}:cannot-modify-protected-property/></${prefix}:error>` : '') + `</${prefix}:propstat>`;
 }
 
-export function propertyResponse(href: string, content: string): string {
-    return `<D:response><D:href>${escapeXml(href)}</D:href>${content}</D:response>`;
+export function propertyResponse(href: string, content: string, prefix: DavXmlPrefix = 'D'): string {
+    return `<${prefix}:response><${prefix}:href>${escapeXml(href)}</${prefix}:href>${content}</${prefix}:response>`;
 }
 
-export function multiStatus(content: string, extraHeaders?: Record<string, string>): Response {
+export function multiStatus(content: string, extraHeaders?: Record<string, string>, prefix: DavXmlPrefix = 'D'): Response {
     return new Response(
-        `<?xml version="1.0" encoding="UTF-8"?><D:multistatus xmlns:D="DAV:" xmlns:oc="http://owncloud.org/ns">${content}</D:multistatus>`,
+        `<?xml version="1.0" encoding="UTF-8"?><${prefix}:multistatus xmlns:${prefix}="DAV:" xmlns:oc="http://owncloud.org/ns">${content}</${prefix}:multistatus>`,
         {
             status: 207,
             headers: {
@@ -216,17 +217,19 @@ export function davProperties(
         isRoot: boolean;
         quota?: { used: string; available?: string };
         folderEtagOverride?: string;
+        davPrefix?: DavXmlPrefix;
     },
 ): Map<string, DavProperty> {
     const result = new Map<string, DavProperty>();
+    const davPrefix = options.davPrefix ?? 'D';
     const add = (name: string, value: unknown, namespace = DAV_NAMESPACE, raw = false) => {
-        const prefix = namespace === DAV_NAMESPACE ? 'D' : namespace === OC_NAMESPACE ? 'oc' : 'G';
+        const prefix = namespace === DAV_NAMESPACE ? davPrefix : namespace === OC_NAMESPACE ? 'oc' : 'G';
         const nsDecl = namespace === DAV_NAMESPACE || namespace === OC_NAMESPACE ? '' : ` xmlns:${prefix}="${namespace}"`;
         const property = { namespace, name, xml: `<${prefix}:${name}${nsDecl}>${raw ? value : escapeXml(value)}</${prefix}:${name}>` };
         result.set(propertyKey(property), property);
     };
     const folder = file.mimeType === FOLDER_MIME;
-    add('resourcetype', folder ? '<D:collection/>' : '', DAV_NAMESPACE, true);
+    add('resourcetype', folder ? `<${davPrefix}:collection/>` : '', DAV_NAMESPACE, true);
     add('displayname', file.name || '');
     if (!folder) {
         add('getcontentlength', fileSizeString(file));
@@ -237,7 +240,7 @@ export function davProperties(
     if (file.modifiedTime) add('getlastmodified', new Date(file.modifiedTime).toUTCString());
     if (file.createdTime) add('creationdate', file.createdTime);
     // Keep the existing empty lock capability element (Class 1, no locks).
-    result.set(propertyKey({ namespace: DAV_NAMESPACE, name: 'supportedlock' }), { namespace: DAV_NAMESPACE, name: 'supportedlock', xml: '<D:supportedlock/>' });
+    result.set(propertyKey({ namespace: DAV_NAMESPACE, name: 'supportedlock' }), { namespace: DAV_NAMESPACE, name: 'supportedlock', xml: `<${davPrefix}:supportedlock/>` });
     if (options.quota) {
         add('quota-used-bytes', options.quota.used);
         // No finite limit is reported for unlimited Drive accounts. Do not

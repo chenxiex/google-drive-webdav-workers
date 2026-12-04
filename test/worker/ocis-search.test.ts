@@ -139,6 +139,46 @@ describe('oCIS Drive search', () => {
         })).toBe(false);
     });
 
+    it('returns a usable Space href for iOS search', async () => {
+        const content = 'iOS search result';
+        const file: DriveFile = {
+            id: 'ios-result',
+            name: 'report #.txt',
+            mimeType: 'text/plain',
+            parents: ['level-three'],
+            size: String(content.length),
+            version: '1',
+        };
+        fixture.drive.add({ ...file, content: new TextEncoder().encode(content) });
+        await warmIndex();
+
+        const handle = fixture.drive.handle.bind(fixture.drive);
+        vi.spyOn(fixture.drive, 'handle').mockImplementation((input, init) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+            if (url.pathname === '/drive/v3/files' && url.searchParams.get('q')?.includes('contains')) {
+                return Promise.resolve(Response.json({ files: [file] }));
+            }
+            return handle(input, init);
+        });
+
+        const response = await invokeWorker(bindings, '/remote.php/dav/spaces', {
+            method: 'REPORT',
+            headers: AUTH,
+            body: report(),
+        });
+        expect(response.status).toBe(207);
+        const document = new DOMParser().parseFromString(await response.text(), 'application/xml');
+        const result = document.getElementsByTagName('d:response')[0];
+        const href = result?.getElementsByTagName('d:href')[0]?.textContent;
+        expect(href).toBe('/remote.php/dav/spaces/personal$mount-root/One%20%26%20two/%E4%B8%AD%E6%96%87/100%25/report%20%23.txt');
+        expect(result?.getElementsByTagName('d:getcontentlength')[0]?.textContent).toBe(String(content.length));
+        expect(result?.getElementsByTagName('d:status')[0]?.textContent).toBe('HTTP/1.1 200 OK');
+
+        const download = await invokeWorker(bindings, href!, { headers: AUTH });
+        expect(download.status).toBe(200);
+        expect(await download.text()).toBe(content);
+    });
+
     it.each([
         { label: 'missing credentials', body: report(), headers: {}, status: 401 },
         { label: 'malformed report', body: '<oc:search-files', headers: AUTH, status: 400 },

@@ -1,6 +1,7 @@
 import { type DriveClient } from '../drive/client';
 import { FOLDER_MIME, isVisibleDriveItem } from '../drive/types';
 import { StatusError, formatDavHref } from '../http';
+import { SPACE_PREFIX } from '../webdav/mount';
 import { davProperties, multiStatus, propertyResponse, propstat, readPropertyBody } from '../webdav/properties';
 import { elements, parseXml } from '../webdav/property-xml';
 import { personalSpaceId } from './profile';
@@ -99,20 +100,22 @@ async function searchCandidates(drive: DriveClient, q: string): Promise<SearchCa
     throw new StatusError('Search returned too many Drive pages; narrow the search', 422);
 }
 
-export async function handleSearchReport(drive: DriveClient, request: Request): Promise<Response> {
+export async function handleSearchReport(drive: DriveClient, request: Request, spacePrefix: string): Promise<Response> {
     const { pattern, limit, offset } = await readReport(request);
     const spaceId = personalSpaceId(drive.config.rootId);
+    // The iOS SDK matches qualified DAV names such as d:response literally.
+    const davPrefix = spacePrefix === SPACE_PREFIX ? 'D' : 'd';
     const q = driveSearchQuery(pattern, spaceId);
-    if (q === null) return multiStatus('');
+    if (q === null) return multiStatus('', undefined, davPrefix);
     if (!drive.sync) throw new StatusError('Drive search requires the SyncIndex binding', 503);
 
     const candidates = await searchCandidates(drive, q);
-    if (candidates.length === 0) return multiStatus('');
+    if (candidates.length === 0) return multiStatus('', undefined, davPrefix);
     const paths = await drive.sync.resolveParentPaths(
         [...new Set(candidates.map(file => file.parents[0]))],
         candidates.filter(file => file.mimeType === FOLDER_MIME).map(file => file.id),
     );
-    const hrefBase = '/dav/spaces/' + spaceId;
+    const hrefBase = spacePrefix + spaceId;
     const responses: string[] = [];
     let total = 0;
     for (const file of candidates) {
@@ -127,11 +130,13 @@ export async function handleSearchReport(drive: DriveClient, request: Request): 
             spaceId,
             isRoot: false,
             folderEtagOverride: folder ? paths.get(file.id)?.folderEtag : undefined,
+            davPrefix,
         });
         const href = formatDavHref(hrefBase, segments, folder);
-        responses.push(propertyResponse(href, propstat([...properties.values()].map(property => property.xml).join(''), 200)));
+        const propXml = [...properties.values()].map(property => property.xml).join('');
+        responses.push(propertyResponse(href, propstat(propXml, 200, false, davPrefix), davPrefix));
     }
     return multiStatus(responses.join(''), responses.length > 0
         ? { 'Content-Range': 'rows ' + offset + '-' + (offset + responses.length - 1) + '/' + total }
-        : undefined);
+        : undefined, davPrefix);
 }

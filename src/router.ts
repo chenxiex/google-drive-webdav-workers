@@ -21,7 +21,7 @@ import { SyncIndexClient } from './sync/client';
 import { handleTusCreate, handleTusUpload } from './tus/handler';
 import { handleDelete, handleGet, handleHead, handleLock, handleMkcol, handleOptions } from './webdav/handler';
 import { evaluateIfHeader } from './webdav/if-header';
-import { classifyDavPrefix, resolveDavMount } from './webdav/mount';
+import { SPACE_PREFIX, classifyDavPrefix, resolveDavMount, spaceDavPrefix } from './webdav/mount';
 import { handlePropfind, handleProppatch } from './webdav/properties';
 import { handleCopy, handleMove } from './webdav/transfer';
 import { handlePut } from './webdav/upload';
@@ -134,11 +134,8 @@ function createDriveClient(config: RuntimeConfig, env: Env): DriveClient {
 }
 
 export async function handleRequest(request: Request, env: Env, _ctx?: ExecutionContext): Promise<Response> {
-    let { pathname } = new URL(request.url);
+    const { pathname } = new URL(request.url);
     const method = request.method.toUpperCase();
-    if (method === 'REPORT' && /^\/remote\.php\/dav\/spaces(?:\/|$)/.test(pathname)) {
-        pathname = pathname.slice('/remote.php'.length);
-    }
 
     if (pathname === '/robots.txt') return new Response('User-agent: *\nDisallow: /', { status: 200 });
     if (pathname === '/favicon.ico') return new Response(null, { status: 204 });
@@ -197,12 +194,14 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             if (missingDrive) return missingDrive;
             return await handleGraphMeDrives(request, config, createDriveClient(config, env));
         }
-        if (method === 'REPORT' && (pathname === '/dav/spaces' || pathname === '/dav/spaces/')) {
+        const reportPath = pathname.endsWith('/') ? pathname : pathname + '/';
+        const reportSpacePrefix = method === 'REPORT' ? spaceDavPrefix(reportPath) : null;
+        if (reportSpacePrefix === reportPath) {
             const auth = await authenticateRequest(request, env, config, { preferBearer: true });
             if (auth instanceof Response) return auth;
             const missingDrive = assertDriveConfigured(config);
             if (missingDrive) return missingDrive;
-            return await handleSearchReport(createDriveClient(config, env), request);
+            return await handleSearchReport(createDriveClient(config, env), request, reportSpacePrefix);
         }
         const davPrefix = classifyDavPrefix(pathname, config);
         if (!davPrefix) {
@@ -250,7 +249,7 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             case 'OPTIONS':
                 return handleOptions(mount.isTusPath, Boolean(drive.sync));
             case 'REPORT':
-                if (!mount.isTusPath) return await handleSearchReport(drive, request);
+                if (!mount.isTusPath) return await handleSearchReport(drive, request, reportSpacePrefix ?? SPACE_PREFIX);
                 break;
             case 'PROPFIND':
                 return await handlePropfind(drive, request, mount);

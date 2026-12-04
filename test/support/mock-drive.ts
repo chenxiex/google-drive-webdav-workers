@@ -64,6 +64,14 @@ const notFound = (id: string): Response => apiError(404, 'notFound', `File not f
 const invalid = (location: string): Response => apiError(400, 'invalid', 'Invalid Value', location);
 function unsupported(detail: string): never { throw new Error(`MockDrive does not implement ${detail}. Extend its verified contract before using it.`); }
 
+function listPageSize(url: URL): number | Response {
+	const raw = url.searchParams.get('pageSize') ?? '100';
+	if (!/^-?\d+$/.test(raw)) return apiError(400, 'invalid', 'Invalid Value');
+	const size = Number(raw);
+	if (size < 1 || size > 1000) return apiError(400, 'invalidParameter', 'Invalid page size.', 'page_size');
+	return size;
+}
+
 async function bodyBytes(input: FetchInput, init?: FetchInit): Promise<Uint8Array> {
 	const body = init?.body !== undefined ? init.body : input instanceof Request ? input.body : null;
 	return body ? new Uint8Array(await new Response(body as BodyInit).arrayBuffer()) : new Uint8Array();
@@ -91,7 +99,7 @@ function parseMetadata(bytes: Uint8Array): Metadata | Response {
 // Drive partial-response selectors used by this worker. Unknown supported-API
 // features fail loudly instead of pretending that the real API accepted them.
 type FieldSpec = { fields: Set<string>; nested?: Record<string, FieldSpec> };
-const fileFields = new Set(['kind', 'id', 'version', 'headRevisionId', 'name', 'mimeType', 'size', 'modifiedTime', 'createdTime', 'starred', 'folderColorRgb', 'appProperties', 'parents', 'trashed', 'explicitlyTrashed', 'description', 'iconLink', 'hasThumbnail', 'thumbnailVersion', 'thumbnailLink', 'imageMediaMetadata', 'md5Checksum', 'sha1Checksum', 'sha256Checksum']);
+const fileFields = new Set(['kind', 'id', 'version', 'headRevisionId', 'name', 'mimeType', 'driveId', 'size', 'modifiedTime', 'createdTime', 'starred', 'folderColorRgb', 'appProperties', 'parents', 'trashed', 'explicitlyTrashed', 'description', 'iconLink', 'hasThumbnail', 'thumbnailVersion', 'thumbnailLink', 'imageMediaMetadata', 'md5Checksum', 'sha1Checksum', 'sha256Checksum']);
 const fileSpec: FieldSpec = { fields: fileFields };
 const fileListSpec: FieldSpec = {
 	fields: new Set(['kind', 'incompleteSearch', 'nextPageToken', 'files']),
@@ -177,7 +185,8 @@ function representation(file: DriveFile): Record<string, unknown> {
 		hasThumbnail: file.hasThumbnail ?? Boolean(file.thumbnailLink),
 		thumbnailVersion: file.thumbnailVersion ?? (file.thumbnailLink ? '1' : '0'),
 		...(file.thumbnailLink ? { thumbnailLink: file.thumbnailLink } : {}),
-		parents: [...file.parents], modifiedTime: file.modifiedTime, trashed: file.trashed ?? false, explicitlyTrashed: file.explicitlyTrashed ?? false,
+		...(file.parents.length ? { parents: [...file.parents] } : {}),
+		modifiedTime: file.modifiedTime, trashed: file.trashed ?? false, explicitlyTrashed: file.explicitlyTrashed ?? false,
 		...(!file.mimeType.startsWith('application/vnd.google-apps.') ? {
 			size: String(file.size ?? 0),
 			...(file.headRevisionId ? { headRevisionId: file.headRevisionId } : {}),
@@ -231,7 +240,6 @@ export class MockDrive {
 	private thumbnailRoutes = new Map<string, string>();
 	private changeSeq = 0;
 	private changeLog: Array<{ token: number; fileId: string; removed: boolean; time: string }> = [];
-	private minValidChangeToken = 1;
 	constructor(private oauth = {
 		clientId: driveBindings.CLIENT_ID,
 		clientSecret: driveBindings.CLIENT_SECRET,
@@ -241,19 +249,6 @@ export class MockDrive {
 	private recordChange(fileId: string, removed = false): void {
 		this.changeSeq++;
 		this.changeLog.push({ token: this.changeSeq, fileId, removed, time: new Date().toISOString() });
-	}
-	invalidateChangeTokens(): void {
-		this.changeSeq++;
-		this.minValidChangeToken = this.changeSeq + 1;
-	}
-	revokeAccess(id: string): void {
-		if (id === 'root') unsupported('revoking access on My Drive root');
-		const lost = new Set([id]);
-		for (const parent of lost) for (const child of this.children(parent)) lost.add(child.id);
-		for (const lostId of lost) this.revisions.delete(lostId);
-		this.clearThumbnailRoutes(lost);
-		this.files = this.files.filter(f => !lost.has(f.id));
-		this.recordChange(id, true);
 	}
 	private normalizeThumbnailPath(raw: string): string {
 		return new URL(raw).pathname.replace(/=s\d+$/, '');
@@ -302,9 +297,6 @@ export class MockDrive {
 			this.revisions.set(file.id, fileRevs);
 		}
 		fileRevs.set(file.headRevisionId, { content: file.content.slice(), mimeType: file.mimeType });
-	}
-	purgeRevision(fileId: string, revisionId: string): void {
-		this.revisions.get(fileId)?.delete(revisionId);
 	}
 	replaceContent(
 		fileId: string,
@@ -499,13 +491,15 @@ export class MockDrive {
 		file.parents = nextParents;
 		if (meta.name) file.name = meta.name;
 		if (meta.trashed !== undefined) file.explicitlyTrashed = meta.trashed;
-		if (meta.trashed === false && file.mimeType === FOLDER) {
-			// Live settled behavior: restoring a folder also restores descendants
-			// that had been explicitly trashed before the ancestor was trashed.
-			const restored = new Set([file.id]);
-			for (const parent of restored) for (const child of this.children(parent)) {
-				child.explicitlyTrashed = false;
-				restored.add(child.id);
+		const descendantTrash = new Map<DriveFile, { trashed?: boolean; explicitlyTrashed?: boolean }>();
+		if (meta.trashed !== undefined && file.mimeType === FOLDER && meta.trashed !== file.trashed) {
+			// Drive emits versioned changes for descendants whose Trash flags
+			// change. Restoring also clears a descendant's explicit Trash flag.
+			const descendants = new Set([file.id]);
+			for (const parent of descendants) for (const child of this.children(parent)) {
+				descendantTrash.set(child, { trashed: child.trashed, explicitlyTrashed: child.explicitlyTrashed });
+				if (!meta.trashed) child.explicitlyTrashed = false;
+				descendants.add(child.id);
 			}
 		}
 		if (meta.modifiedTime !== undefined) file.modifiedTime = new Date(meta.modifiedTime).toISOString();
@@ -528,9 +522,17 @@ export class MockDrive {
 			if (meta.modifiedTime === undefined) file.modifiedTime = new Date().toISOString();
 		}
 		this.recordChange(file.id, false);
+		for (const [child, previous] of descendantTrash) {
+			if (child.trashed !== previous.trashed || child.explicitlyTrashed !== previous.explicitlyTrashed) {
+				child.version = (BigInt(child.version ?? '1') + 1n).toString();
+				this.recordChange(child.id, false);
+			}
+		}
 	}
 	private list(url: URL): Response {
 		const q = url.searchParams.get('q') ?? '';
+		const corpus = url.searchParams.get('corpora') ?? 'user';
+		if (corpus !== 'user' || url.searchParams.has('driveId')) unsupported('files.list outside the user corpus');
 		let files = [...this.files];
 		let remaining = q.trim();
 		// Parse the conjunctions the worker uses without splitting quoted names
@@ -545,7 +547,11 @@ export class MockDrive {
 				unsupported(`query expression ${remaining}`);
 			}
 			const unescape = (s: string) => s.replace(/\\(['\\])/g, '$1');
-			if (parent) files = files.filter(f => f.parents.includes(unescape(parent[1])));
+			if (parent) {
+				const parentId = unescape(parent[1]);
+				if (!this.findById(parentId)) return notFound(parentId);
+				files = files.filter(f => f.parents.includes(parentId));
+			}
 			else if (name) files = files.filter(f => (f[name[1] as 'name' | 'mimeType'] === unescape(name[3])) === (name[2] === '='));
 			else if (trash) files = files.filter(f => (f.trashed ?? false) === (trash[1].toLowerCase() === 'true'));
 			remaining = remaining.slice(match[0].length).trim();
@@ -567,8 +573,8 @@ export class MockDrive {
 			}
 			return 0;
 		});
-		const size = Number(url.searchParams.get('pageSize') ?? 100);
-		if (!Number.isInteger(size) || size < 1 || size > 1000) return invalid('pageSize');
+		const size = listPageSize(url);
+		if (size instanceof Response) return size;
 		const pageToken = url.searchParams.get('pageToken');
 		const page = pageToken ? this.pages.get(pageToken) : undefined;
 		if (pageToken && (!page || page.query !== q || page.order !== order)) return invalid('pageToken');
@@ -589,11 +595,11 @@ export class MockDrive {
 		if (rawToken === null) return apiError(400, 'required', 'Required parameter: pageToken', 'pageToken');
 		if (!/^[1-9]\d*$/.test(rawToken)) return invalid('pageToken');
 		const tokenNum = Number(rawToken);
-		if (!Number.isSafeInteger(tokenNum) || tokenNum < this.minValidChangeToken || tokenNum > this.changeSeq + 1) {
+		if (!Number.isSafeInteger(tokenNum) || tokenNum > this.changeSeq + 1) {
 			return invalid('pageToken');
 		}
-		const size = Number(url.searchParams.get('pageSize') ?? 100);
-		if (!Number.isInteger(size) || size < 1 || size > 1000) return invalid('pageSize');
+		const size = listPageSize(url);
+		if (size instanceof Response) return size;
 		const includeRemoved = url.searchParams.get('includeRemoved') !== 'false';
 		const needChecksums = requestsChecksums(fields);
 

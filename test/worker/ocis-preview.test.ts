@@ -299,6 +299,24 @@ describe('OC-08 Android preview proxy', () => {
             parents: ['root'],
             thumbnailLink: 'https://cdn.example/thumb.webp',
         });
+        drive.add({
+            id: 'file-evil-redir',
+            name: 'evil-redir.png',
+            mimeType: 'image/png',
+            size: 4,
+            content: new Uint8Array([1, 2, 3, 4]),
+            parents: ['root'],
+            thumbnailLink: 'https://lh3.googleusercontent.com/drive-storage/evil-start',
+        });
+        drive.add({
+            id: 'file-loop-redir',
+            name: 'loop-redir.png',
+            mimeType: 'image/png',
+            size: 4,
+            content: new Uint8Array([1, 2, 3, 4]),
+            parents: ['root'],
+            thumbnailLink: 'https://lh3.googleusercontent.com/drive-storage/loop-0',
+        });
         const cdnCalls = installThumbnailFaultMock(drive, () =>
             new Response(CDN_THUMB_BYTES, { status: 200, headers: { 'Content-Type': 'image/webp' } }),
         );
@@ -323,30 +341,12 @@ describe('OC-08 Android preview proxy', () => {
             { url: 'https://lh4.googleusercontent.com/final=s220', authorization: null },
         ]);
 
-        drive.add({
-            id: 'file-evil-redir',
-            name: 'evil-redir.png',
-            mimeType: 'image/png',
-            size: 4,
-            content: new Uint8Array([1, 2, 3, 4]),
-            parents: ['root'],
-            thumbnailLink: 'https://lh3.googleusercontent.com/drive-storage/evil-start',
-        });
         const evilCalls = installThumbnailFaultMock(drive, () =>
             new Response(null, { status: 302, headers: { Location: 'https://evil.example/steal-token' } }),
         );
         expect((await invokeWorker(env, '/webdav/evil-redir.png?preview=1', { headers: AUTH })).status).toBe(502);
         expect(evilCalls.some(c => c.url.includes('evil.example'))).toBe(false);
 
-        drive.add({
-            id: 'file-loop-redir',
-            name: 'loop-redir.png',
-            mimeType: 'image/png',
-            size: 4,
-            content: new Uint8Array([1, 2, 3, 4]),
-            parents: ['root'],
-            thumbnailLink: 'https://lh3.googleusercontent.com/drive-storage/loop-0',
-        });
         installThumbnailFaultMock(drive, url => new Response(null, {
             status: 302,
             headers: { Location: `https://lh3.googleusercontent.com/drive-storage/loop-${Number(url.pathname.split('-').pop()) + 1}` },

@@ -1,9 +1,43 @@
-export type SyncMutation =
-    | { type: 'upsert'; id: string; parentId: string; isFolder: boolean }
-    | { type: 'upsert_tree'; parentId: string; replacedId?: string | null; items: Array<{ id: string; parentId: string; isFolder: boolean }> }
-    | { type: 'touch'; id: string; parentId?: string | null; isFolder: boolean }
-    | { type: 'delete'; id: string; parentId?: string | null }
-    | { type: 'move'; id: string; oldParentId?: string | null; newParentId: string; isFolder: boolean; replacedId?: string | null };
+export const MAX_FOLDER_COPY_ITEMS = 1000;
+
+export interface CopyMetadata {
+    modifiedTime?: string;
+    description?: string;
+    starred?: boolean;
+    folderColorRgb?: string;
+    appProperties?: Record<string, string>;
+}
+
+export interface SyncFile extends CopyMetadata {
+    id: string;
+    name?: string;
+    mimeType?: string;
+    parents?: string[];
+    version?: string | number;
+    trashed?: boolean;
+    explicitlyTrashed?: boolean;
+}
+
+export interface SyncMutation {
+    items: SyncFile[];
+    invalidate?: string[];
+}
+
+export interface IndexedPathItem {
+    id: string;
+    name: string;
+    mimeType: string;
+    parentId: string | null;
+}
+
+export interface IndexedCopyItem extends IndexedPathItem, CopyMetadata {
+    parentId: string;
+}
+
+export interface PathResolution {
+    item: IndexedPathItem | null;
+    ambiguity?: { parentId: string; name: string; ids: string[]; segmentIndex: number };
+}
 
 export function folderEtag(folderId: string, epoch: string, etagGen: number): string {
     return `"${folderId}-${epoch}-${etagGen}"`;

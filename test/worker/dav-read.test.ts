@@ -1,4 +1,4 @@
-import { SELF } from 'cloudflare:test';
+import { SELF, env, runDurableObjectAlarm } from 'cloudflare:test';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { FOLDER, ORIGIN, seedStandardDrive } from '../support/client';
 import type { MockDrive } from '../support/mock-drive';
@@ -197,32 +197,107 @@ describe('original file downloads', () => {
 		expect(new Uint8Array(await fullNew.arrayBuffer())).toEqual(changed);
 	});
 
-	it.each([403, 404] as const)('falls back to files/{id}?alt=media when revision download returns %s', async status => {
-		const id = `fallback-${status}-${crypto.randomUUID()}`;
+	it.each([
+		{ mode: 'range', failure: 404, expectedStatus: 206 },
+		{ mode: 'restricted revision', failure: 403, expectedStatus: 206 },
+		{ mode: 'If-Range', failure: 404, expectedStatus: 200 },
+		{ mode: 'If-Match list', failure: 404, expectedStatus: 206 },
+	])('recovers a new immutable revision with matching response validators ($mode)', async ({ mode, failure, expectedStatus }) => {
+		const id = 'recover-' + crypto.randomUUID();
 		const name = id + '.bin';
-		drive.add({ id, name, mimeType: 'application/octet-stream', parents: ['root'], size: content.length, content });
-		const revId = drive.findById(id)!.headRevisionId!;
-		if (status === 404) drive.purgeRevision(id, revId);
-
+		const oldTime = '2024-01-01T00:00:00.000Z';
+		const newTime = '2024-01-02T00:00:00.000Z';
+		drive.add({ id, name, mimeType: 'application/octet-stream', parents: ['root'], size: content.length, content, modifiedTime: oldTime });
+		const oldRevision = drive.findById(id)!.headRevisionId!;
+		const oldTag = `"${id}-${oldRevision}"`;
+		const updated = new Uint8Array(content.length + 5).fill(7);
+		drive.replaceContent(id, updated);
+		drive.findById(id)!.modifiedTime = newTime;
+		const newRevision = drive.findById(id)!.headRevisionId!;
+		const newTag = `"${id}-${newRevision}"`;
 		const handle = drive.handle.bind(drive);
-		const mediaUrls: string[] = [];
+		let metadataReads = 0;
+		const media: Array<{ path: string; range: string | null }> = [];
 		vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
-			const url = String(input);
-			if (url.includes('alt=media')) mediaUrls.push(url);
-			if (status === 403 && url.includes(`/revisions/${revId}`)) {
-				return new Response(JSON.stringify({ error: { code: 403, errors: [{ reason: 'insufficientFilePermissions' }] } }), { status: 403 });
+			const req = new Request(input, init);
+			const url = new URL(req.url);
+			if (url.pathname === `/drive/v3/files/${id}` && !url.searchParams.has('alt')) {
+				const response = await handle(input, init);
+				if (++metadataReads === 1) {
+					// The file changes after this metadata snapshot was read.
+					const payload = await response.json() as Record<string, unknown>;
+					return Response.json({ ...payload, headRevisionId: oldRevision, modifiedTime: oldTime, size: String(content.length) });
+				}
+				return response;
+			}
+			if (url.searchParams.get('alt') === 'media') {
+				media.push({ path: url.pathname, range: req.headers.get('Range') });
+				if (url.pathname.endsWith('/revisions/' + oldRevision)) {
+					const reason = failure === 403 ? 'download_restricted_for_revision' : 'notFound';
+					return Response.json({ error: { errors: [{ reason }] } }, { status: failure });
+				}
 			}
 			return handle(input, init);
 		});
+		const headers: Record<string, string> = { Range: 'bytes=1-3' };
+		if (mode === 'If-Range') headers['If-Range'] = oldTag;
+		if (mode === 'If-Match list') headers['If-Match'] = `${oldTag}, ${newTag}`;
+		const response = await request('/webdav/' + name, { headers });
+		expect(response.status).toBe(expectedStatus);
+		expect(response.headers.get('ETag')).toBe(newTag);
+		expect(response.headers.get('Content-Range')).toBe(expectedStatus === 206 ? `bytes 1-3/${updated.length}` : null);
+		expect(response.headers.get('Last-Modified')).toBe(new Date(newTime).toUTCString());
+		expect(new Uint8Array(await response.arrayBuffer())).toEqual(expectedStatus === 206 ? updated.slice(1, 4) : updated);
+		expect(metadataReads).toBe(2);
+		expect(media).toEqual([
+			{ path: `/drive/v3/files/${id}/revisions/${oldRevision}`, range: 'bytes=1-3' },
+			{ path: `/drive/v3/files/${id}/revisions/${newRevision}`, range: expectedStatus === 206 ? 'bytes=1-3' : null },
+		]);
+	});
 
-		const response = await request('/webdav/' + name, { headers: { Range: 'bytes=1-3' } });
-		expect(response.status).toBe(206);
-		expect(response.headers.get('Content-Range')).toBe('bytes 1-3/12');
-		expect(response.headers.get('ETag')).toBe(`"${id}-${revId}"`);
-		expect(new Uint8Array(await response.arrayBuffer())).toEqual(content.slice(1, 4));
-		expect(mediaUrls).toHaveLength(2);
-		expect(mediaUrls[0]).toContain(`/drive/v3/files/${id}/revisions/${revId}`);
-		expect(mediaUrls[1]).toContain(`/drive/v3/files/${id}?supportsAllDrives=true&alt=media`);
+	it.each([
+		{ mode: 'unchanged revision', failure: 404, expectedStatus: 502 },
+		{ mode: 'unchanged restricted revision', failure: 403, expectedStatus: 403 },
+		{ mode: 'removed file', failure: 404, expectedStatus: 404 },
+		{ mode: 'hidden file', failure: 404, expectedStatus: 404 },
+		{ mode: 'If-Match', failure: 404, expectedStatus: 412 },
+		{ mode: 'WebDAV If', failure: 404, expectedStatus: 412 },
+		{ mode: 'missing new revision ID', failure: 404, expectedStatus: 502 },
+		{ mode: 'second missing revision', failure: 404, expectedStatus: 502 },
+	])('ends recovery with the appropriate error ($mode)', async ({ mode, failure, expectedStatus }) => {
+		const id = 'recover-error-' + crypto.randomUUID();
+		const name = id + '.bin';
+		drive.add({ id, name, mimeType: 'application/octet-stream', parents: ['root'], size: content.length, content });
+		const oldRevision = drive.findById(id)!.headRevisionId!;
+		const oldTag = `"${id}-${oldRevision}"`;
+		const handle = drive.handle.bind(drive);
+		let metadataReads = 0;
+		const mediaPaths: string[] = [];
+		vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
+			const url = new URL(new Request(input, init).url);
+			if (url.pathname === `/drive/v3/files/${id}` && !url.searchParams.has('alt')) metadataReads++;
+			if (url.searchParams.get('alt') === 'media') {
+				mediaPaths.push(url.pathname);
+				if (mediaPaths.length === 1) {
+					if (mode === 'removed file') drive.remove(id);
+					else if (mode === 'hidden file') drive.findById(id)!.mimeType = 'application/vnd.google-apps.document';
+					else if (!mode.startsWith('unchanged')) drive.replaceContent(id, new Uint8Array(content.length).fill(9));
+					if (mode === 'missing new revision ID') drive.findById(id)!.headRevisionId = null;
+				}
+				const reason = failure === 403 ? 'download_restricted_for_revision' : 'notFound';
+				return Response.json({ error: { errors: [{ reason }] } }, { status: failure });
+			}
+			return handle(input, init);
+		});
+		const headers: Record<string, string> = { Range: 'bytes=1-3' };
+		if (mode === 'If-Match') headers['If-Match'] = oldTag;
+		if (mode === 'WebDAV If') headers.If = `([${oldTag}])`;
+		const response = await request('/webdav/' + name, { headers });
+		expect(response.status).toBe(expectedStatus);
+		await response.body?.cancel();
+		expect(metadataReads).toBe(2);
+		expect(mediaPaths).toHaveLength(mode === 'second missing revision' ? 2 : 1);
+		expect(mediaPaths.every(path => path.includes('/revisions/'))).toBe(true);
 	});
 
 	it('redirects 302 on cannotDownloadAbusiveFile without falling back to files/{id}', async () => {
@@ -255,25 +330,33 @@ describe('original file downloads', () => {
 	});
 
 	it.each([
-		{ label: 'upstream-500', revStatus: 500, fileStatus: 200, expectedStatus: 500, expectedCalls: 1 },
-		{ label: 'purged-and-missing', revStatus: 404, fileStatus: 404, expectedStatus: 404, expectedCalls: 2 },
-	])('does not mask %s on revision/file media requests ($label)', async ({ revStatus, fileStatus, expectedStatus, expectedCalls }) => {
-		const id = `err-${revStatus}-${crypto.randomUUID()}`;
+		{ status: 403, reason: 'rateLimitExceeded' },
+		{ status: 403, reason: 'userRateLimitExceeded' },
+		{ status: 403, reason: 'insufficientFilePermissions' },
+		{ status: 429, reason: 'rateLimitExceeded' },
+		{ status: 500, reason: 'backendError' },
+	])('returns Drive $status ($reason) after one media request', async ({ status, reason }) => {
+		const id = 'direct-error-' + crypto.randomUUID();
 		const name = id + '.bin';
 		drive.add({ id, name, mimeType: 'application/octet-stream', parents: ['root'], size: content.length, content });
 		const handle = drive.handle.bind(drive);
-		let mediaCalls = 0;
+		let metadataReads = 0;
+		let mediaReads = 0;
 		vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
-			const url = String(input);
-			if (url.includes('alt=media')) {
-				mediaCalls++;
-				return new Response('upstream failure', { status: url.includes('/revisions/') ? revStatus : fileStatus });
+			const url = new URL(new Request(input, init).url);
+			if (url.pathname === `/drive/v3/files/${id}` && !url.searchParams.has('alt')) metadataReads++;
+			if (url.searchParams.get('alt') === 'media') {
+				mediaReads++;
+				return Response.json({ error: { errors: [{ reason }] } }, { status, headers: { 'Retry-After': '17' } });
 			}
 			return handle(input, init);
 		});
-		const response = await request('/webdav/' + name, { headers: { Range: 'bytes=1-3', 'If-Range': '"old"' } });
-		expect(response.status).toBe(expectedStatus);
-		expect(mediaCalls).toBe(expectedCalls);
+		const response = await request('/webdav/' + name);
+		expect(response.status).toBe(status);
+		expect(response.headers.get('Retry-After')).toBe('17');
+		await response.body?.cancel();
+		expect(metadataReads).toBe(1);
+		expect(mediaReads).toBe(1);
 	});
 
 	it.each(['version-fallback', 'no-validator'] as const)('handles absent headRevisionId (%s)', async mode => {
@@ -283,11 +366,11 @@ describe('original file downloads', () => {
 		const handle = drive.handle.bind(drive);
 		const spy = vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
 			const res = await handle(input, init);
-			if (mode === 'no-validator' && (init?.method ?? 'GET') === 'GET' && !String(input).includes('alt=media')) {
+			const url = new URL(String(input));
+			if (mode === 'no-validator' && (init?.method ?? 'GET') === 'GET'
+				&& url.pathname === '/drive/v3/files/' + id && !url.searchParams.has('alt')) {
 				const payload = await res.json() as any;
-				const strip = (f: any) => { if (f?.id === id) delete f.version; };
-				strip(payload);
-				payload.files?.forEach(strip);
+				delete payload.version;
 				return new Response(JSON.stringify(payload), res);
 			}
 			return res;
@@ -309,7 +392,7 @@ describe('original file downloads', () => {
 		}
 		expect(new Uint8Array(await get.arrayBuffer())).toEqual(content);
 		const media = spy.mock.calls.find(([input]) => String(input).includes('alt=media'));
-		expect(String(media![0])).toContain(`/drive/v3/files/${id}?supportsAllDrives=true&alt=media`);
+		expect(String(media![0])).toContain(`/drive/v3/files/${id}?alt=media`);
 		expect(String(media![0])).not.toContain('/revisions/');
 	});
 
@@ -336,7 +419,7 @@ describe('original file downloads', () => {
 		expect(range.headers.get('ETag')).toBe(expectedEtag);
 	});
 
-	it('evicts stale cache on If-Range when cached file ID was trashed and replaced', async () => {
+	it('returns 404 on If-Range when the indexed file was externally trashed and replaced', async () => {
 		const id1 = 'old-' + crypto.randomUUID();
 		const id2 = 'new-' + crypto.randomUUID();
 		const name = 'replaced-' + crypto.randomUUID() + '.bin';
@@ -354,9 +437,8 @@ describe('original file downloads', () => {
 		drive.add({ id: id2, name, mimeType: 'application/octet-stream', parents: ['root'], size: replacement.length, content: replacement });
 
 		const res = await request('/webdav/' + name, { headers: { Range: 'bytes=0-1', 'If-Range': tag1 } });
-		expect(res.status).toBe(200);
-		expect(res.headers.get('ETag')).toBe(`"${id2}-${drive.findById(id2)!.headRevisionId}"`);
-		expect(new Uint8Array(await res.arrayBuffer())).toEqual(replacement);
+		expect(res.status).toBe(404);
+		expect((await request('/webdav/' + name, { method: 'PROPFIND', headers: { Depth: '0' } })).status).toBe(404);
 	});
 
 	it('forwards the client Range and preserves the partial original response', async () => {
@@ -517,15 +599,19 @@ describe('PROPFIND', () => {
 		expect(body).toContain('<D:resourcetype><D:collection/></D:resourcetype>');
 	});
 
-	it('lists nested folder children (Depth 1)', async () => {
-		const res = await request('/webdav/docs/', {
-			method: 'PROPFIND',
-			headers: { Depth: '1' },
-		});
-		const body = await res.text();
+	it('reads current child properties on each Depth 1 listing', async () => {
+		const list = async () => {
+			const response = await request('/webdav/docs/', { method: 'PROPFIND', headers: { Depth: '1' } });
+			expect(response.status).toBe(207);
+			return response.text();
+		};
+		const body = await list();
 		expect(body).toContain('<D:href>/webdav/docs/sub%26dir/</D:href>');
 		expect(body).toContain('<D:href>/webdav/docs/b%20%26%20c.txt</D:href>');
 		expect(body).toContain('<D:getcontentlength>999</D:getcontentlength>');
+
+		drive.findById('file-b')!.size = 456;
+		expect(await list()).toContain('<D:getcontentlength>456</D:getcontentlength>');
 	});
 
 	it('only returns the requested resource at Depth 0 (and quota on root)', async () => {
@@ -579,9 +665,9 @@ describe('HEAD and collection GET', () => {
 });
 
 describe('isolate cache lifetime and read consistency', () => {
-	it.each(['folder-meta', 'file-meta', 'objects'] as const)('expires %s entries without extending their lifetime on hits', async kind => {
+	it.each(['folder-meta', 'file-meta'] as const)('expires %s entries without extending their lifetime on hits', async kind => {
 		const name = 'memory-ttl-' + kind;
-		const isFolder = kind !== 'file-meta';
+		const isFolder = kind === 'folder-meta';
 		drive.add({ id: name, name, mimeType: isFolder ? FOLDER : 'text/plain', size: 123, description: 'initial', parents: ['root'] });
 		const start = Date.now();
 		let now = start;
@@ -589,22 +675,25 @@ describe('isolate cache lifetime and read consistency', () => {
 		const read = async () => {
 			const response = await request('/webdav/' + name, {
 				method: 'PROPFIND',
-				headers: { Depth: kind === 'objects' ? '1' : '0' },
+				headers: { Depth: '0' },
 			});
 			expect(response.status).toBe(207);
 			return response.text();
 		};
 		const original = await read();
-		if (kind === 'folder-meta') drive.findById(name)!.description = 'updated-folder';
-		else if (kind === 'file-meta') drive.findById(name)!.size = 456;
-		else drive.add({ id: name + '-new', name: 'new-child.txt', mimeType: 'text/plain', parents: [name] });
-		now = start + (kind === 'folder-meta' ? 300000 : 30000) - 1;
+		if (isFolder) drive.findById(name)!.description = 'updated-folder';
+		else drive.findById(name)!.size = 456;
+		if (isFolder) {
+			now = start + 250000;
+			const namespace = (env as Env).SYNC_INDEX!;
+			await runDurableObjectAlarm(namespace.get(namespace.idFromName('sync:root')));
+		}
+		now = start + (isFolder ? 300000 : 30000) - 1;
 		expect(await read()).toBe(original);
 		now++;
 		const fresh = await read();
-		if (kind === 'folder-meta') expect(fresh).toContain('updated-folder');
-		else if (kind === 'file-meta') expect(fresh).toContain('<D:getcontentlength>456</D:getcontentlength>');
-		else expect(fresh).toContain('new-child.txt');
+		if (isFolder) expect(fresh).toContain('updated-folder');
+		else expect(fresh).toContain('<D:getcontentlength>456</D:getcontentlength>');
 	});
 
 	it('bypasses leaf cache for HEAD and whole-file GET while serving short-cached PROPFIND and plain Range GET', async () => {
@@ -623,26 +712,29 @@ describe('isolate cache lifetime and read consistency', () => {
 		const tag2 = `"${fileId}-${drive.findById(fileId)!.headRevisionId}"`;
 
 		const spy = vi.spyOn(drive, 'handle');
-		const listCalls = () => spy.mock.calls.filter(([input]) => new URL(String(input)).pathname === '/drive/v3/files').length;
+		const metadataCalls = () => spy.mock.calls.filter(([input]) => {
+			const url = new URL(String(input));
+			return url.pathname === '/drive/v3/files/' + fileId && !url.searchParams.has('alt');
+		}).length;
 
 		// PROPFIND and plain Range GET use the 30s file leaf cache (0 metadata calls).
 		const prop1 = await request(path, { method: 'PROPFIND', headers: { Depth: '0' } });
 		expect(await prop1.text()).toContain(tag1.replaceAll('"', '&quot;'));
-		expect(listCalls()).toBe(0);
+		expect(metadataCalls()).toBe(0);
 
 		const plainRange = await request(path, { headers: { Range: 'bytes=0-6' } });
 		expect(plainRange.status).toBe(206);
 		expect(plainRange.headers.get('ETag')).toBe(tag1);
 		expect(new Uint8Array(await plainRange.arrayBuffer())).toEqual(v1.slice(0, 7));
-		expect(listCalls()).toBe(0);
+		expect(metadataCalls()).toBe(0);
 
-		// HEAD bypasses the leaf cache while reusing the cached parent folder (1 files.list call).
+		// HEAD resolves the indexed path and reads the leaf by ID once.
 		const head = await request(path, { method: 'HEAD' });
 		expect(head.status).toBe(200);
 		expect(head.headers.get('ETag')).toBe(tag2);
-		expect(listCalls()).toBe(1);
+		expect(metadataCalls()).toBe(1);
 
-		// Whole-file GET bypasses the leaf cache (1 files.list call) and refreshes the cache.
+		// Whole-file GET reads the leaf by ID and refreshes the metadata cache.
 		const v3 = new TextEncoder().encode('version-tri!');
 		drive.replaceContent(fileId, v3, { preserveModifiedTime: true });
 		const tag3 = `"${fileId}-${drive.findById(fileId)!.headRevisionId}"`;
@@ -651,11 +743,11 @@ describe('isolate cache lifetime and read consistency', () => {
 		expect(fullGet.status).toBe(200);
 		expect(fullGet.headers.get('ETag')).toBe(tag3);
 		expect(new Uint8Array(await fullGet.arrayBuffer())).toEqual(v3);
-		expect(listCalls()).toBe(1);
+		expect(metadataCalls()).toBe(1);
 
 		const propRefreshed = await request(path, { method: 'PROPFIND', headers: { Depth: '0' } });
 		expect(await propRefreshed.text()).toContain(tag3.replaceAll('"', '&quot;'));
-		expect(listCalls()).toBe(1);
+		expect(metadataCalls()).toBe(1);
 
 		// Trashing externally is immediately seen by HEAD and evicts the stale cache entry.
 		await drive.handle(`https://www.googleapis.com/drive/v3/files/${fileId}`, {

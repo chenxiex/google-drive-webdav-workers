@@ -17,39 +17,98 @@ describe('folderEtag and scoped MemoryCache', () => {
         const scope2 = { epoch: 'aaaa1111', gen: 2 };
         const scopeEpoch2 = { epoch: 'bbbb2222', gen: 1 };
 
-        await cache.put(scopedCacheKey('/a/file.txt/', scope1), { id: 'old' }, 'meta', 60_000);
-        await cache.put(scopedCacheKey('/a/file.txt/', scope2), { id: 'new' }, 'meta', 60_000);
-        await cache.put(scopedCacheKey('/a/file.txt/', scopeEpoch2), { id: 'reseeded' }, 'meta', 60_000);
-        await cache.put(scopedCacheKey('/a/', scope1), { id: 'folder-a' }, 'meta', 60_000);
-        await cache.put(scopedCacheKey('folder-a', scope1), [{ id: 'f1' }], 'objects', 60_000);
-        await cache.put(scopedCacheKey('/a/sub/child.txt/', scope1), { id: 'child' }, 'meta', 60_000);
-        await cache.put(scopedCacheKey('/b/keep.txt/', scope1), { id: 'keep' }, 'meta', 60_000);
+        await cache.put(scopedCacheKey('/a/file.txt/', scope1), { id: 'old' }, 60_000);
+        await cache.put(scopedCacheKey('/a/file.txt/', scope2), { id: 'new' }, 60_000);
+        await cache.put(scopedCacheKey('/a/file.txt/', scopeEpoch2), { id: 'reseeded' }, 60_000);
+        await cache.put(scopedCacheKey('/a/', scope1), { id: 'folder-a' }, 60_000);
+        await cache.put(scopedCacheKey('/a/sub/child.txt/', scope1), { id: 'child' }, 60_000);
+        await cache.put(scopedCacheKey('/b/keep.txt/', scope1), { id: 'keep' }, 60_000);
 
-        expect(await cache.get(scopedCacheKey('/a/file.txt/', scope1), 'meta')).toEqual({ id: 'old' });
-        expect(await cache.get(scopedCacheKey('/a/file.txt/', scope2), 'meta')).toEqual({ id: 'new' });
-        expect(await cache.get(scopedCacheKey('/a/file.txt/', scopeEpoch2), 'meta')).toEqual({ id: 'reseeded' });
+        expect(await cache.get(scopedCacheKey('/a/file.txt/', scope1))).toEqual({ id: 'old' });
+        expect(await cache.get(scopedCacheKey('/a/file.txt/', scope2))).toEqual({ id: 'new' });
+        expect(await cache.get(scopedCacheKey('/a/file.txt/', scopeEpoch2))).toEqual({ id: 'reseeded' });
 
-        await cache.invalidateFileAndParent('/a/file.txt/', 'folder-a');
-        expect(await cache.get(scopedCacheKey('/a/file.txt/', scope1), 'meta')).toBeNull();
-        expect(await cache.get(scopedCacheKey('/a/file.txt/', scope2), 'meta')).toBeNull();
-        expect(await cache.get(scopedCacheKey('/a/file.txt/', scopeEpoch2), 'meta')).toBeNull();
-        expect(await cache.get(scopedCacheKey('/a/', scope1), 'meta')).toBeNull();
-        expect(await cache.get(scopedCacheKey('folder-a', scope1), 'objects')).toBeNull();
-        expect(await cache.get(scopedCacheKey('/b/keep.txt/', scope1), 'meta')).toEqual({ id: 'keep' });
+        await cache.invalidateFileAndParent('/a/file.txt/');
+        expect(await cache.get(scopedCacheKey('/a/file.txt/', scope1))).toBeNull();
+        expect(await cache.get(scopedCacheKey('/a/file.txt/', scope2))).toBeNull();
+        expect(await cache.get(scopedCacheKey('/a/file.txt/', scopeEpoch2))).toBeNull();
+        expect(await cache.get(scopedCacheKey('/a/', scope1))).toBeNull();
+        expect(await cache.get(scopedCacheKey('/b/keep.txt/', scope1))).toEqual({ id: 'keep' });
 
-        await cache.invalidateTransferPath('/a/', undefined, true);
-        expect(await cache.get(scopedCacheKey('/a/sub/child.txt/', scope1), 'meta')).toBeNull();
-        expect(await cache.get(scopedCacheKey('/b/keep.txt/', scope1), 'meta')).toEqual({ id: 'keep' });
+        await cache.invalidateTransferPath('/a/', true);
+        expect(await cache.get(scopedCacheKey('/a/sub/child.txt/', scope1))).toBeNull();
+        expect(await cache.get(scopedCacheKey('/b/keep.txt/', scope1))).toEqual({ id: 'keep' });
 
-        await cache.put(scopedCacheKey('/', scope1), { id: 'root' }, 'meta', 60_000);
-        await cache.delete('/', 'meta');
-        expect(await cache.get(scopedCacheKey('/', scope1), 'meta')).toEqual({ id: 'root' });
+        await cache.put(scopedCacheKey('/', scope1), { id: 'root' }, 60_000);
+        await cache.delete('/');
+        expect(await cache.get(scopedCacheKey('/', scope1))).toEqual({ id: 'root' });
+    });
+});
+
+const authHeaders = { Authorization: 'Bearer test-access-token' };
+
+describe('MockDrive list API contract', () => {
+    it('omits driveId and parents from the My Drive root projection', async () => {
+        const drive = new MockDrive();
+        const response = await drive.handle('https://www.googleapis.com/drive/v3/files/root?fields=id,mimeType,parents,driveId&supportsAllDrives=true', { headers: authHeaders });
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({ id: 'root', mimeType: FOLDER });
+    });
+
+    it.each([
+        { parent: 'empty-folder', status: 200, expected: { files: [] } },
+        { parent: 'missing-parent', status: 404, expected: { error: { errors: [{ reason: 'notFound', location: 'fileId' }] } } },
+    ])('returns $status when listing children of $parent', async ({ parent, status, expected }) => {
+        const drive = new MockDrive();
+        drive.add({ id: 'empty-folder', name: 'Empty', mimeType: FOLDER, parents: ['root'] });
+        const query = new URLSearchParams({ q: `'${parent}' in parents and trashed = false`, fields: 'files(id)' });
+        const response = await drive.handle(`https://www.googleapis.com/drive/v3/files?${query}`, { headers: authHeaders });
+        expect(response.status).toBe(status);
+        expect(await response.json()).toMatchObject(expected);
+    });
+
+    it('rejects a files.list token after changing the query or sort order', async () => {
+        const drive = new MockDrive();
+        drive.addFiles([
+            { id: 'file-1', name: 'first', mimeType: 'text/plain', parents: ['root'] },
+            { id: 'file-2', name: 'second', mimeType: 'text/plain', parents: ['root'] },
+        ]);
+        const base = 'https://www.googleapis.com/drive/v3/files';
+        const page = new URLSearchParams({ q: 'trashed = false', pageSize: '1', fields: 'nextPageToken,files(id)' });
+        const first = await drive.handle(`${base}?${page}`, { headers: authHeaders });
+        const { nextPageToken } = await first.json<{ nextPageToken: string }>();
+        expect(nextPageToken).toBeTruthy();
+
+        for (const [key, value] of [['q', 'trashed = true'], ['orderBy', 'name']]) {
+            const changed = new URLSearchParams(page);
+            changed.set('pageToken', nextPageToken);
+            changed.set(key, value);
+            const response = await drive.handle(`${base}?${changed}`, { headers: authHeaders });
+            expect(response.status).toBe(400);
+            expect(await response.json()).toMatchObject({ error: { errors: [{ reason: 'invalid', location: 'pageToken' }] } });
+        }
+    });
+
+    it.each([
+        ['0', { reason: 'invalidParameter', location: 'page_size' }],
+        ['1001', { reason: 'invalidParameter', location: 'page_size' }],
+        ['1.5', { reason: 'invalid' }],
+    ])('rejects pageSize %s on both paginated endpoints', async (pageSize, expected) => {
+        const drive = new MockDrive();
+        const base = 'https://www.googleapis.com/drive/v3';
+        const checkpoint = await drive.handle(`${base}/changes/startPageToken`, { headers: authHeaders });
+        const { startPageToken } = await checkpoint.json<{ startPageToken: string }>();
+        for (const path of [`files?pageSize=${pageSize}`, `changes?pageToken=${startPageToken}&pageSize=${pageSize}`]) {
+            const response = await drive.handle(`${base}/${path}`, { headers: authHeaders });
+            expect(response.status).toBe(400);
+            const body = await response.json<{ error: { errors: Array<{ reason: string; location?: string }> } }>();
+            const { reason, location } = body.error.errors[0];
+            expect({ reason, ...(location ? { location } : {}) }).toEqual(expected);
+        }
     });
 });
 
 describe('MockDrive changes API contract', () => {
-    const authHeaders = { Authorization: 'Bearer test-access-token' };
-
     it('issues monotonic startPageToken and paginates deduplicated changes in token order', async () => {
         const drive = new MockDrive();
         const startRes1 = await drive.handle('https://www.googleapis.com/drive/v3/changes/startPageToken?supportsAllDrives=true&fields=startPageToken', { headers: authHeaders });
@@ -84,7 +143,7 @@ describe('MockDrive changes API contract', () => {
         expect(empty.newStartPageToken).toBe('5');
     });
 
-    it('rejects missing, invalid, out-of-range, and invalidated pageTokens with 400', async () => {
+    it('rejects missing, invalid, and out-of-range pageTokens with 400 while preserving issued tokens', async () => {
         const drive = new MockDrive();
         const startRes = await drive.handle('https://www.googleapis.com/drive/v3/changes/startPageToken', { headers: authHeaders });
         const { startPageToken } = await startRes.json<{ startPageToken: string }>();
@@ -99,22 +158,14 @@ describe('MockDrive changes API contract', () => {
             expect(res.status).toBe(400);
         }
 
-        drive.invalidateChangeTokens();
-        const invalidatedRes = await drive.handle(`https://www.googleapis.com/drive/v3/changes?pageToken=${startPageToken}`, { headers: authHeaders });
-        expect(invalidatedRes.status).toBe(400);
-
-        const refreshedStart = await drive.handle('https://www.googleapis.com/drive/v3/changes/startPageToken', { headers: authHeaders });
-        const { startPageToken: freshToken } = await refreshedStart.json<{ startPageToken: string }>();
-        const okRes = await drive.handle(`https://www.googleapis.com/drive/v3/changes?pageToken=${freshToken}`, { headers: authHeaders });
+        const okRes = await drive.handle(`https://www.googleapis.com/drive/v3/changes?pageToken=${startPageToken}`, { headers: authHeaders });
         expect(okRes.status).toBe(200);
     });
 
-    it('models trash, permanent remove, permission revoke, includeRemoved, and nested fields projection', async () => {
+    it('models trash, permanent remove, includeRemoved, and nested fields projection', async () => {
         const drive = new MockDrive();
-        drive.add({ id: 'sub', name: 'sub', mimeType: FOLDER, parents: ['root'] });
         drive.add({ id: 'f-trash', name: 't.txt', mimeType: 'text/plain', size: 1, content: new Uint8Array([1]), parents: ['root'] });
         drive.add({ id: 'f-perm', name: 'p.txt', mimeType: 'text/plain', size: 1, content: new Uint8Array([2]), parents: ['root'] });
-        drive.add({ id: 'f-lost', name: 'l.txt', mimeType: 'text/plain', size: 1, content: new Uint8Array([3]), parents: ['sub'] });
         const { startPageToken } = await (await drive.handle('https://www.googleapis.com/drive/v3/changes/startPageToken', { headers: authHeaders })).json<{ startPageToken: string }>();
 
         await drive.handle('https://www.googleapis.com/drive/v3/files/f-trash', {
@@ -123,7 +174,6 @@ describe('MockDrive changes API contract', () => {
             body: JSON.stringify({ trashed: true }),
         });
         drive.remove('f-perm');
-        drive.revokeAccess('sub');
 
         const fields = 'newStartPageToken,changes(changeType,fileId,removed,file(id,name,mimeType,parents,trashed))';
         const res = await drive.handle(`https://www.googleapis.com/drive/v3/changes?pageToken=${startPageToken}&fields=${encodeURIComponent(fields)}`, { headers: authHeaders });
@@ -137,7 +187,6 @@ describe('MockDrive changes API contract', () => {
                 file: { id: 'f-trash', name: 't.txt', mimeType: 'text/plain', parents: ['root'], trashed: true },
             },
             { changeType: 'file', fileId: 'f-perm', removed: true },
-            { changeType: 'file', fileId: 'sub', removed: true },
         ]);
 
         const noRemovedRes = await drive.handle(`https://www.googleapis.com/drive/v3/changes?pageToken=${startPageToken}&includeRemoved=false&fields=${encodeURIComponent(fields)}`, { headers: authHeaders });

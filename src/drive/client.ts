@@ -1,16 +1,20 @@
 import { type RuntimeConfig } from '../config';
 import { StatusError, TransferError, encodeQueryString, escapeQuery, trimString } from '../http';
 import { type SyncIndexClient } from '../sync/client';
-import { type SyncMutation } from '../sync/types';
+import { type IndexedPathItem, type SyncFile, type SyncMutation } from '../sync/types';
 import { type MemoryCache, isolateCache, scopedCacheKey } from './cache';
 import { getAccessToken } from './oauth';
-import { FOLDER_MIME, PROPERTY_FIELDS, type StorageQuota, UPLOAD_RESULT_FIELDS, isGoogleThumbnailHost, isVisibleDriveItem, parseThumbnailUrl } from './types';
+import { FOLDER_MIME, PROPERTY_FIELDS, SYNC_FILE_FIELDS, type StorageQuota, UPLOAD_RESULT_FIELDS, fileEtag, isGoogleThumbnailHost, isVisibleDriveItem, parseThumbnailUrl } from './types';
 
 const FOLDER_META_TTL = 300000;
 const FILE_META_TTL = 30000;
-const OBJECTS_TTL = 30000;
 const MAX_THUMBNAIL_REDIRECTS = 2;
 const THUMBNAIL_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+function normalizeMetadataPath(path: string): string {
+    path = path.startsWith('/') ? path : '/' + path;
+    return path.endsWith('/') ? path : path + '/';
+}
 
 function parseNonNegativeBigInt(value: unknown): bigint | undefined {
     if (typeof value === 'string') {
@@ -55,7 +59,7 @@ export class DriveClient {
 
     async getPropertyMetadata(id: string): Promise<any> {
         const response = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(id)
-            + '?supportsAllDrives=true&fields=' + encodeURIComponent(PROPERTY_FIELDS), {
+            + '?fields=' + encodeURIComponent(PROPERTY_FIELDS), {
             headers: { Authorization: 'Bearer ' + (await this.getAccessToken()) },
         });
         if (!response.ok) throw new StatusError('Drive property read failed: ' + await response.text(), response.status);
@@ -63,7 +67,7 @@ export class DriveClient {
     }
 
     async createFolder(name: string, parentId: string): Promise<Response> {
-        return fetch('https://www.googleapis.com/drive/v3/files?supportsAllDrives=true', {
+        return fetch('https://www.googleapis.com/drive/v3/files?fields=' + encodeURIComponent(SYNC_FILE_FIELDS), {
             method: 'POST',
             headers: await this.jsonHeaders(),
             body: JSON.stringify({ name, mimeType: FOLDER_MIME, parents: [parentId] }),
@@ -98,7 +102,7 @@ export class DriveClient {
     }
 
     async trashFile(id: string): Promise<Response> {
-        return this.updateFileMetadata(id, { trashed: true }, 'supportsAllDrives=true&fields=id');
+        return this.updateFileMetadata(id, { trashed: true }, 'fields=' + encodeURIComponent(SYNC_FILE_FIELDS));
     }
 
     async initResumableUpload(options: {
@@ -168,7 +172,7 @@ export class DriveClient {
         });
     }
 
-    private async parseTransferId(response: Response, label: string, expectedNotId?: string, expectedId?: string): Promise<{ id: string }> {
+    private async parseTransferResult(response: Response, label: string, expectedNotId?: string, expectedId?: string): Promise<SyncFile> {
         if (!response.ok) {
             throw new TransferError(label + ' failed: ' + await response.text(), response.status,
                 response.status >= 400 && response.status < 500 && response.status !== 408);
@@ -183,19 +187,19 @@ export class DriveClient {
         return result;
     }
 
-    async transferCreate(body: Record<string, unknown>, headers: Record<string, string>): Promise<{ id: string }> {
-        const response = await fetch('https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id', {
+    async transferCreate(body: Record<string, unknown>, headers: Record<string, string>): Promise<SyncFile> {
+        const response = await fetch('https://www.googleapis.com/drive/v3/files?fields=' + encodeURIComponent(SYNC_FILE_FIELDS), {
             method: 'POST', headers, body: JSON.stringify(body),
         });
-        return this.parseTransferId(response, 'Drive create');
+        return this.parseTransferResult(response, 'Drive create');
     }
 
-    async transferWrite(id: string, body: Record<string, unknown>, headers: Record<string, string>, copy = false, parents = ''): Promise<{ id: string }> {
+    async transferWrite(id: string, body: Record<string, unknown>, headers: Record<string, string>, copy = false, parents = ''): Promise<SyncFile> {
         const response = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(id)
-            + (copy ? '/copy' : '') + '?supportsAllDrives=true&fields=id' + parents, {
+            + (copy ? '/copy' : '') + '?fields=' + encodeURIComponent(SYNC_FILE_FIELDS) + parents, {
             method: copy ? 'POST' : 'PATCH', headers, body: JSON.stringify(body),
         });
-        return this.parseTransferId(response, 'Drive write for ' + id, copy ? id : undefined, copy ? undefined : id);
+        return this.parseTransferResult(response, 'Drive write for ' + id, copy ? id : undefined, copy ? undefined : id);
     }
 
     /** Resolves `path` only when it refers to an existing visible folder, otherwise `null`. */
@@ -205,12 +209,15 @@ export class DriveClient {
     }
 
     async getMetadata(path: string, options?: { bypassLeafCache?: boolean }): Promise<any> {
-        path = path.startsWith('/') ? path : '/' + path;
-        path = path.endsWith('/') ? path : path + '/';
-        if (path === '/') return this.rootMetadata();
+        path = normalizeMetadataPath(path);
         const bypassLeafCache = options?.bypassLeafCache ?? false;
-        if (!this.sync && !bypassLeafCache) {
-            const cached = await this.cache.get(path, 'meta');
+        if (this.sync) {
+            const { item } = await this.resolveIndexedPath(path);
+            return item ? this.getIndexedMetadata(path, item, bypassLeafCache) : null;
+        }
+        if (path === '/') return this.rootMetadata();
+        if (!bypassLeafCache) {
+            const cached = await this.cache.get(path);
             if (cached) return cached;
         }
 
@@ -224,10 +231,7 @@ export class DriveClient {
             const isLeaf = i === fragments.length - 1;
             if (metadata.mimeType !== FOLDER_MIME) return null;
             fullpath += name + '/';
-            const parentScope = this.sync ? await this.sync.getGeneration(metadata.id) : null;
-            const canUseCache = !this.sync || parentScope !== null;
-            const cacheKey = scopedCacheKey(fullpath, parentScope);
-            let meta = canUseCache && !(isLeaf && bypassLeafCache) ? await this.cache.get(cacheKey, 'meta') : null;
+            let meta = !(isLeaf && bypassLeafCache) ? await this.cache.get(fullpath) : null;
             if (!meta) {
                 // `getUrl` already decoded the path once; decoding again here
                 // threw a URIError for any name containing a literal "%".
@@ -235,8 +239,6 @@ export class DriveClient {
                 let visible: any;
                 do {
                     const result = await this.queryDrive({
-                        includeItemsFromAllDrives: true,
-                        supportsAllDrives: true,
                         pageSize: 1000,
                         q: `'${metadata.id}' in parents and name = '${escapeQuery(name)}' and trashed = false`,
                         fields: `nextPageToken, files(${PROPERTY_FIELDS},thumbnailLink,imageMediaMetadata)`,
@@ -246,13 +248,11 @@ export class DriveClient {
                     pageToken = result.nextPageToken;
                 } while (!visible && pageToken);
                 if (!visible) {
-                    if (isLeaf && bypassLeafCache) await this.cache.delete(fullpath, 'meta');
+                    if (isLeaf && bypassLeafCache) await this.cache.delete(fullpath);
                     return null;
                 }
-                if (canUseCache) {
-                    const ttl = visible.mimeType === FOLDER_MIME ? FOLDER_META_TTL : FILE_META_TTL;
-                    await this.cache.put(cacheKey, visible, 'meta', ttl);
-                }
+                const ttl = visible.mimeType === FOLDER_MIME ? FOLDER_META_TTL : FILE_META_TTL;
+                await this.cache.put(fullpath, visible, ttl);
                 meta = visible;
             }
             metadata = meta;
@@ -260,19 +260,96 @@ export class DriveClient {
         return metadata;
     }
 
+    /** Reads a collection validator from the path snapshot or a file validator from Drive. */
+    async getResourceEtag(path: string): Promise<string | undefined> {
+        path = normalizeMetadataPath(path);
+        if (this.sync) {
+            const { item, folderEtag } = await this.resolveIndexedPath(path);
+            if (!item) return undefined;
+            if (item.mimeType === FOLDER_MIME) return folderEtag;
+            const metadata = await this.getIndexedMetadata(path, item, true);
+            return metadata ? fileEtag(metadata) : undefined;
+        }
+
+        const metadata = await this.getMetadata(path, { bypassLeafCache: true });
+        if (!metadata) return undefined;
+        return fileEtag(path === '/' ? await this.getPropertyMetadata(metadata.id) : metadata);
+    }
+
+    private async resolveIndexedPath(path: string) {
+        const sync = this.sync!;
+        const fragments = trimString(path, '/').split('/').filter(Boolean);
+        const selections: Record<string, string> = {};
+        let resolved = await sync.resolve(fragments);
+        while (resolved.ambiguity) {
+            const { parentId, name, ids, segmentIndex } = resolved.ambiguity;
+            let pageToken: string | undefined;
+            let chosen: string | undefined;
+            do {
+                const result = await this.queryDrive({
+                    pageSize: 1000,
+                    q: `'${escapeQuery(parentId)}' in parents and name = '${escapeQuery(name)}' and trashed = false`,
+                    fields: 'nextPageToken,files(id,mimeType)',
+                    ...(pageToken ? { pageToken } : {}),
+                });
+                chosen = result.files?.find((file: SyncFile) => ids.includes(file.id) && isVisibleDriveItem(file))?.id;
+                pageToken = result.nextPageToken;
+            } while (!chosen && pageToken);
+            if (!chosen) return { item: null };
+            selections[String(segmentIndex)] = chosen;
+            resolved = await sync.resolve(fragments, selections);
+        }
+        return resolved;
+    }
+
+    private async getIndexedMetadata(path: string, item: IndexedPathItem, bypassLeafCache: boolean): Promise<any> {
+        if (!trimString(path, '/')) return { ...this.rootMetadata(), id: item.id };
+
+        const sync = this.sync!;
+        const scope = await sync.getGeneration(item.parentId ?? item.id);
+        const cacheKey = scopedCacheKey(path, scope);
+        let metadata = scope && !bypassLeafCache ? await this.cache.get(cacheKey) : null;
+        if (!metadata) {
+            const response = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(item.id)
+                + '?fields=' + encodeURIComponent(`${PROPERTY_FIELDS},thumbnailLink,imageMediaMetadata,trashed`), {
+                headers: { Authorization: 'Bearer ' + (await this.getAccessToken()) },
+            });
+            if (response.status === 404) {
+                await response.body?.cancel();
+                await this.cache.delete(path);
+                return null;
+            }
+            if (!response.ok) throw new StatusError('Drive metadata read failed: ' + await response.text(), response.status);
+            metadata = await response.json<any>();
+            if (metadata.trashed || !isVisibleDriveItem(metadata)) {
+                await this.cache.delete(path);
+                return null;
+            }
+            if (scope) {
+                const ttl = item.mimeType === FOLDER_MIME ? FOLDER_META_TTL : FILE_META_TTL;
+                await this.cache.put(cacheKey, metadata, ttl);
+            }
+        }
+        // The published index determines the path during its freshness window.
+        // Live metadata supplies content validators and properties for that ID.
+        return {
+            ...metadata,
+            id: item.id,
+            name: item.name,
+            mimeType: item.mimeType,
+            parents: item.parentId ? [item.parentId] : [],
+        };
+    }
+
     async getObjects(id: string): Promise<any[]> {
-        const scope = this.sync ? await this.sync.getGeneration(id) : null;
-        const canUseCache = !this.sync || scope !== null;
-        const cacheKey = scopedCacheKey(id, scope);
-        const cachedList = canUseCache ? await this.cache.get(cacheKey, 'objects') : null;
-        if (cachedList) return cachedList;
+        const children = this.sync ? await this.sync.getDirectory(id) : null;
+        if (this.sync && !children) return [];
+        const indexedChildren = children ? new Map(children.map(child => [child.id, child])) : null;
 
         let pageToken: string | undefined;
         const list: any[] = [];
         const params: any = {
             pageSize: 1000,
-            includeItemsFromAllDrives: true,
-            supportsAllDrives: true,
             q: `'${id}' in parents and trashed = false`,
             fields: `nextPageToken, files(${PROPERTY_FIELDS},thumbnailLink,imageMediaMetadata)`,
             orderBy: 'folder, name',
@@ -281,12 +358,17 @@ export class DriveClient {
             if (pageToken) params.pageToken = pageToken;
             const result = await this.queryDrive(params);
             pageToken = result.nextPageToken;
-            if (result.files) list.push(...result.files.filter(isVisibleDriveItem));
+            for (const file of result.files ?? []) {
+                if (!isVisibleDriveItem(file)) continue;
+                if (!indexedChildren) {
+                    list.push(file);
+                    continue;
+                }
+                const indexed = indexedChildren.get(file.id);
+                if (indexed) list.push({ ...file, name: indexed.name, mimeType: indexed.mimeType, parents: [id] });
+            }
         } while (pageToken);
 
-        if (canUseCache) {
-            await this.cache.put(cacheKey, list, 'objects', OBJECTS_TTL);
-        }
         return list;
     }
 
@@ -305,7 +387,6 @@ export class DriveClient {
 
     getFileContent(id: string, range: string | null, abuse: boolean): Promise<Response> {
         const url = new URL(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}`);
-        url.searchParams.set('supportsAllDrives', 'true');
         return this.fetchMedia(url, range, abuse);
     }
 
@@ -345,22 +426,15 @@ export class DriveClient {
         throw new StatusError('Preview thumbnail redirect blocked', 502);
     }
 
-    async queryDrive(params: Record<string, any>, retryCount: number = 0): Promise<any> {
+    async queryDrive(params: Record<string, any>): Promise<any> {
         const driveUrl = 'https://www.googleapis.com/drive/v3/files?' + encodeQueryString(params);
         const response = await fetch(driveUrl, { headers: { Authorization: 'Bearer ' + (await this.getAccessToken()) } });
-        const result: any = await response.json();
-
-        if (result.error) {
-            const errMsg = result.error.message || '';
-            const retriable = response.status === 429
-                || (typeof response.status === 'number' && response.status >= 500)
-                || errMsg.includes('Rate Limit')
-                || errMsg.includes('Quota exceeded');
-            if (retriable && retryCount < 3) {
-                await new Promise(resolve => setTimeout(resolve, 500 * Math.pow(2, retryCount)));
-                return this.queryDrive(params, retryCount + 1);
-            }
-            throw new StatusError(errMsg || 'Unknown Google Drive API Error', response.status);
+        const result = await response.json<any>().catch(() => null);
+        if (!response.ok) {
+            throw new StatusError(result?.error?.message || response.statusText || 'Drive files.list failed', response.status);
+        }
+        if (!result || result.error) {
+            throw new StatusError(result?.error?.message || 'Invalid Drive files.list response', 502);
         }
         return result;
     }

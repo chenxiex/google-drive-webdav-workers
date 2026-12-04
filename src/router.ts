@@ -12,8 +12,7 @@ import {
 } from './auth/oidc';
 import { type RuntimeConfig, resolveConfig } from './config';
 import { DriveClient } from './drive/client';
-import { getAccessToken, invalidateAccessToken } from './drive/oauth';
-import { errorStatus } from './http';
+import { StatusError, errorStatus } from './http';
 import { handleGraphMeDrives } from './ocis/graph';
 import { handleOcsCapabilities, handleOcsUser } from './ocis/ocs';
 import { type AuthPrincipal, handleOcisDavOptions, handleStatusPhp } from './ocis/profile';
@@ -128,15 +127,7 @@ function assertDriveConfigured(config: RuntimeConfig): Response | null {
 
 function createDriveClient(config: RuntimeConfig, env: Env): DriveClient {
     const sync = env.SYNC_INDEX
-        ? new SyncIndexClient(
-            env.SYNC_INDEX,
-            config.rootId,
-            () => getAccessToken(config),
-            () => {
-                invalidateAccessToken(config);
-                return getAccessToken(config);
-            },
-        )
+        ? new SyncIndexClient(env.SYNC_INDEX, config.rootId)
         : null;
     return new DriveClient(config, sync);
 }
@@ -254,7 +245,7 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             case 'MKCOL':
                 return await handleMkcol(drive, request, mount);
             case 'GET':
-                return await handleGet(drive, request, mount);
+                return await handleGet(drive, request, mount, auth);
             case 'HEAD':
                 return await (mount.isTusPath
                     ? handleTusUpload(drive, env, owner, request, mount)
@@ -284,6 +275,9 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             : typeof (e as any)?.message === 'string'
                 ? (e as any).message
                 : String(e);
-        return new Response(status + ': ' + message, { status });
+        return new Response(status + ': ' + message, {
+            status,
+            headers: e instanceof StatusError ? e.headers : undefined,
+        });
     }
 }

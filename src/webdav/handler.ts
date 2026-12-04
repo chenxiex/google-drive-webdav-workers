@@ -1,8 +1,10 @@
 import { type DriveClient } from '../drive/client';
-import { FOLDER_MIME, fileEtag } from '../drive/types';
-import { StatusError, errorStatus, splitPath } from '../http';
+import { FOLDER_MIME, type UploadedDriveFile, fileEtag } from '../drive/types';
+import { StatusError, errorStatus, retryAfterHeaders, splitPath } from '../http';
 import { evaluateHttpPreconditions, hasHttpPreconditions, lastModifiedTimestamp } from '../http-preconditions';
+import { type AuthPrincipal } from '../ocis/profile';
 import { TUS_CHECKSUM_ALGORITHMS, TUS_EXTENSIONS, TUS_VERSION } from '../tus/protocol';
+import { evaluateIfHeader } from './if-header';
 import { type DavMount } from './mount';
 import { checkWritePreconditions } from './preconditions';
 import { handlePreview } from './preview';
@@ -60,11 +62,12 @@ export async function handleMkcol(drive: DriveClient, request: Request, mount: D
     const response = await drive.createFolder(name, parentMetadata.id);
 
     if (response.ok) {
-        const created = await response.json<{ id?: string }>().catch(() => null);
-        await drive.notifySync(created?.id
-            ? { type: 'upsert', id: created.id, parentId: parentMetadata.id, isFolder: true }
-            : { type: 'touch', id: parentMetadata.id, isFolder: true });
-        await drive.cache.invalidateFileAndParent(fpath, parentMetadata.id);
+        const created = await response.json<UploadedDriveFile>().catch(() => null);
+        await drive.notifySync({
+            items: created?.id ? [{ ...created, id: created.id }] : [],
+            ...(!created?.id ? { invalidate: [parentMetadata.id] } : {}),
+        });
+        await drive.cache.invalidateFileAndParent(fpath);
         return new Response(null, { status: 201 });
     }
     return new Response(await response.text(), { status: response.status });
@@ -88,7 +91,7 @@ function conditionalReadResponse(status: 304 | 412, etag: string | undefined, la
     return response;
 }
 
-export async function handleGet(drive: DriveClient, request: Request, mount: DavMount): Promise<Response> {
+export async function handleGet(drive: DriveClient, request: Request, mount: DavMount, principal: AuthPrincipal): Promise<Response> {
     const url = new URL(request.url);
     if (url.searchParams.get('preview') === '1') {
         return await handlePreview(drive, request, mount);
@@ -97,48 +100,47 @@ export async function handleGet(drive: DriveClient, request: Request, mount: Dav
     const range = request.headers.get('Range');
     const ifRange = request.headers.get('If-Range');
     const bypassLeafCache = !range || ifRange !== null || hasHttpPreconditions(request);
-    const metadata = await drive.getMetadata(fpath, { bypassLeafCache });
-    if (!metadata) return new Response(null, { status: 404 });
+    let metadata = await drive.getMetadata(fpath, { bypassLeafCache });
+    const abuse = url.searchParams.get('abuse') === 'true';
+    let failedRevision: { fileId: string; revisionId: string; error: StatusError } | undefined;
 
     try {
-        if (metadata.mimeType === FOLDER_MIME) return methodNotAllowedOnCollection();
+        while (metadata) {
+            if (metadata.mimeType === FOLDER_MIME) return methodNotAllowedOnCollection();
 
-        const etag = fileEtag(metadata);
-        const lastModified = lastModifiedTimestamp(metadata.modifiedTime);
-        const status = evaluateHttpPreconditions(request, { etag, lastModified });
-        if (status) return conditionalReadResponse(status, etag, lastModified);
-
-        const abuse = url.searchParams.get('abuse') === 'true';
-        let effectiveRange = range;
-
-        if (range && ifRange !== null) {
-            const matches = /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(ifRange) && ifRange === etag;
-            if (!matches) effectiveRange = null;
-        }
-
-        const revisionId = typeof metadata.headRevisionId === 'string' && metadata.headRevisionId
-            ? metadata.headRevisionId
-            : null;
-        let response: Response;
-        if (revisionId) {
-            response = await drive.getRevisionContent(metadata.id, revisionId, effectiveRange, abuse);
-            if (response.status === 403) {
-                const result: any = await response.json().catch(() => ({}));
-                const reason = result?.error?.errors?.[0]?.reason;
-                if (!abuse && reason === 'cannotDownloadAbusiveFile') {
-                    return Response.redirect(url.origin + url.pathname + '?abuse=true', 302);
-                }
-                response = await drive.getFileContent(metadata.id, effectiveRange, abuse);
-            } else if (response.status === 404) {
-                await response.body?.cancel();
-                await drive.cache.invalidateFileAndParent(fpath, metadata.parents?.[0]);
-                response = await drive.getFileContent(metadata.id, effectiveRange, abuse);
+            const etag = fileEtag(metadata);
+            if (failedRevision && !(await evaluateIfHeader(drive, request, mount, principal, { etag }))) {
+                return new Response('Precondition Failed', { status: 412 });
             }
-        } else {
-            response = await drive.getFileContent(metadata.id, effectiveRange, abuse);
-        }
 
-        if (response.status >= 400 && response.status !== 416) {
+            const lastModified = lastModifiedTimestamp(metadata.modifiedTime);
+            const status = evaluateHttpPreconditions(request, { etag, lastModified });
+            if (status) return conditionalReadResponse(status, etag, lastModified);
+
+            let effectiveRange = range;
+            if (range && ifRange !== null) {
+                const matches = /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(ifRange) && ifRange === etag;
+                if (!matches) effectiveRange = null;
+            }
+
+            const revisionId = typeof metadata.headRevisionId === 'string' && metadata.headRevisionId
+                ? metadata.headRevisionId
+                : null;
+            if (failedRevision && (!revisionId
+                || (failedRevision.fileId === metadata.id && failedRevision.revisionId === revisionId))) {
+                throw failedRevision.error;
+            }
+
+            const response = revisionId
+                ? await drive.getRevisionContent(metadata.id, revisionId, effectiveRange, abuse)
+                : await drive.getFileContent(metadata.id, effectiveRange, abuse);
+            if (response.status < 400 || response.status === 416) {
+                const result = new Response(response.body, response);
+                result.headers.set('Accept-Ranges', 'bytes');
+                setFileValidators(result.headers, etag, lastModified);
+                return result;
+            }
+
             // The body is not always JSON, and `errors` is not always
             // populated; either would otherwise turn into a 500 that
             // hides Drive's real status.
@@ -147,13 +149,27 @@ export async function handleGet(drive: DriveClient, request: Request, mount: Dav
             if (!abuse && response.status === 403 && reason === 'cannotDownloadAbusiveFile') {
                 return Response.redirect(url.origin + url.pathname + '?abuse=true', 302);
             }
-            throw new StatusError(result?.error?.message || response.statusText || 'Drive error', response.status);
+            const missingRevision = revisionId !== null && response.status === 404;
+            const headers = retryAfterHeaders(response.headers.get('Retry-After'));
+            const failure = missingRevision
+                ? new StatusError('Drive file revision is unavailable', 502, headers)
+                : new StatusError(result?.error?.message || response.statusText || 'Drive error', response.status, headers);
+            if (!failedRevision && revisionId
+                && (missingRevision || (response.status === 403 && reason === 'download_restricted_for_revision'))) {
+                failedRevision = { fileId: metadata.id, revisionId, error: failure };
+                metadata = await drive.getMetadata(fpath, { bypassLeafCache: true });
+                continue;
+            }
+            throw failure;
         }
-        response = new Response(response.body, response);
-        response.headers.set('Accept-Ranges', 'bytes');
-        setFileValidators(response.headers, etag, lastModified);
-        return response;
-    } catch (e: any) { return new Response(e.message, { status: errorStatus(e) }); }
+        return new Response(null, { status: 404 });
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return new Response(message, {
+            status: errorStatus(error),
+            headers: error instanceof StatusError ? error.headers : undefined,
+        });
+    }
 }
 
 export async function handleHead(drive: DriveClient, request: Request, mount: DavMount): Promise<Response> {
@@ -192,12 +208,13 @@ export async function handleDelete(drive: DriveClient, request: Request, mount: 
         if (precondition) return precondition;
 
         let confirmed = false;
+        let deleted: UploadedDriveFile | null = null;
         let uncertain = false;
         try {
             const response = await drive.trashFile(metadata.id);
             if (response.ok) {
                 confirmed = true;
-                await response.body?.cancel();
+                deleted = await response.json<UploadedDriveFile>().catch(() => null);
                 return new Response(null, { status: 204 });
             }
             return new Response(await response.text(), { status: response.status });
@@ -207,20 +224,18 @@ export async function handleDelete(drive: DriveClient, request: Request, mount: 
         } finally {
             if (confirmed) {
                 await drive.notifySync({
-                    type: 'delete',
-                    id: metadata.id,
-                    parentId: metadata.parents?.[0],
+                    items: deleted?.id ? [{ ...deleted, id: deleted.id }] : [],
+                    ...(!deleted?.id ? { invalidate: [metadata.parents?.[0] ?? drive.config.rootId] } : {}),
                 }).catch(error => console.error('DELETE sync update failed:', error));
             } else if (uncertain) {
                 await drive.notifySync({
-                    type: 'touch',
-                    id: metadata.parents?.[0] ?? drive.config.rootId,
-                    isFolder: true,
+                    items: [],
+                    invalidate: [metadata.parents?.[0] ?? drive.config.rootId],
                 }).catch(error => console.error('DELETE sync touch failed:', error));
             }
             // Evict even after an ambiguous upstream failure. Clear local paths
             // first, and never replace the Drive outcome with a cache error.
-            await drive.cache.invalidateTransferPath(fpath, metadata.parents?.[0], metadata.mimeType === FOLDER_MIME)
+            await drive.cache.invalidateTransferPath(fpath, metadata.mimeType === FOLDER_MIME)
                 .catch(error => console.error('DELETE cache invalidation failed:', error));
         }
     }

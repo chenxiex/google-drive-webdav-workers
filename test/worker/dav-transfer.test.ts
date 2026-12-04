@@ -1,7 +1,8 @@
+import { env } from 'cloudflare:test';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { FOLDER, ORIGIN, type Mutation, recordMutations, seedStandardDrive } from '../support/client';
+import { AUTH, FOLDER, ORIGIN, type Mutation, recordMutations, seedStandardDrive } from '../support/client';
 import type { MockDrive } from '../support/mock-drive';
-import { request, useMockDrive } from '../support/worker';
+import { invokeWorker, request, useMockDrive } from '../support/worker';
 
 const fixture = useMockDrive(seedStandardDrive);
 let drive: MockDrive;
@@ -248,7 +249,7 @@ describe('recoverable overwrite operations', () => {
 });
 
 describe('MOVE / COPY destructive-operation guards', () => {
-	it.each(['MOVE', 'COPY'])('%s protects an identical Drive ID resolved through a different path', async method => {
+	it.each(['MOVE', 'COPY'])('%s protects an identical Drive ID returned by legacy path resolution', async method => {
 		const handle = drive.handle.bind(drive);
 		const mutations: string[] = [];
 		vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
@@ -265,7 +266,11 @@ describe('MOVE / COPY destructive-operation guards', () => {
 			}
 			return response;
 		});
-		expect((await overwrite(method)).status).toBe(method === 'MOVE' ? 204 : 403);
+		const response = await invokeWorker({ ...env, SYNC_INDEX: undefined } as unknown as Env, '/webdav/a.txt', {
+			method,
+			headers: { ...AUTH, Destination: ORIGIN + '/webdav/dest.txt' },
+		});
+		expect(response.status).toBe(method === 'MOVE' ? 204 : 403);
 		expect(mutations).toEqual([]);
 		expect(drive.findById('file-a')?.name).toBe('a.txt');
 		expect(drive.findById('file-dest')?.trashed).not.toBe(true);
@@ -436,15 +441,6 @@ describe('folder COPY (RFC 4918)', () => {
 		fileB.content = new TextEncoder().encode('hello-b');
 		fileB.size = 7;
 
-		await request('/webdav/docs/', {
-			method: 'PROPPATCH',
-			body: '<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:test"><D:set><D:prop><X:folderTag>shallow-val</X:folderTag><D:getlastmodified>Mon, 04 Mar 2024 05:06:07 GMT</D:getlastmodified></D:prop></D:set><D:remove><D:prop><D:displayname/></D:prop></D:remove></D:propertyupdate>',
-		});
-		await request('/webdav/docs/b%20%26%20c.txt', {
-			method: 'PROPPATCH',
-			body: '<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:test"><D:set><D:prop><X:fileTag>leaf-val</X:fileTag></D:prop></D:set></D:propertyupdate>',
-		});
-
 		drive.add({
 			id: 'file-deep',
 			name: 'deep-αβγ.bin',
@@ -457,6 +453,19 @@ describe('folder COPY (RFC 4918)', () => {
 		drive.add({ id: 'file-pwd', name: '.password', mimeType: 'text/plain', parents: ['folder-docs'], content: new Uint8Array([1]), size: 1 });
 		drive.add({ id: 'gdoc-hidden', name: 'Workspace Doc', mimeType: 'application/vnd.google-apps.document', parents: ['folder-docs'] });
 		drive.add({ id: 'shortcut-hidden', name: 'Link', mimeType: 'application/vnd.google-apps.shortcut', parents: ['folder-sub'] });
+
+		expect((await request('/webdav/docs/', {
+			method: 'PROPPATCH',
+			body: '<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:test"><D:set><D:prop><X:folderTag>shallow-val</X:folderTag><D:getlastmodified>Mon, 04 Mar 2024 05:06:07 GMT</D:getlastmodified></D:prop></D:set><D:remove><D:prop><D:displayname/></D:prop></D:remove></D:propertyupdate>',
+		})).status).toBe(207);
+		expect((await request('/webdav/docs/b%20%26%20c.txt', {
+			method: 'PROPPATCH',
+			body: '<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:test"><D:set><D:prop><X:fileTag>leaf-val</X:fileTag></D:prop></D:set></D:propertyupdate>',
+		})).status).toBe(207);
+		expect((await request('/webdav/docs/sub%26dir/', {
+			method: 'PROPPATCH',
+			body: '<D:propertyupdate xmlns:D="DAV:" xmlns:G="urn:google:drive" xmlns:X="urn:test"><D:set><D:prop><G:description>nested-desc</G:description><G:starred>true</G:starred><G:folderColorRgb>#f83a22</G:folderColorRgb><G:modifiedTime>2024-02-03T04:05:06Z</G:modifiedTime><X:nestedTag>nested-val</X:nestedTag></D:prop></D:set></D:propertyupdate>',
+		})).status).toBe(207);
 	}
 
 	it.each(['1', 'invalid', ''])('rejects invalid Depth "%s" on COPY with 400 before any mutation', async depth => {
@@ -487,7 +496,6 @@ describe('folder COPY (RFC 4918)', () => {
 		{ mode: 'overwrite-folder', expectedStatus: 204 },
 		{ mode: 'overwrite-file', expectedStatus: 204 },
 	] as const)('Depth: 0 shallow copies folder metadata and properties without batching or children ($mode -> $expectedStatus)', async ({ mode, expectedStatus }) => {
-		await seedRichDocsTree();
 		const destName = `shallow-${mode}-${crypto.randomUUID()}`;
 		const destination = mode === 'overwrite-file' ? `/webdav/${destName}` : `/webdav/${destName}/`;
 		const targetId = mode === 'new' ? undefined : `target-${crypto.randomUUID()}`;
@@ -497,6 +505,7 @@ describe('folder COPY (RFC 4918)', () => {
 		} else if (mode === 'overwrite-file') {
 			drive.add({ id: targetId!, name: destName, mimeType: 'text/plain', parents: ['root'], content: new Uint8Array([9]), size: 1 });
 		}
+		await seedRichDocsTree();
 		const batches = spyBatches();
 		const res = await request('/webdav/docs/', {
 			method: 'COPY',
@@ -526,13 +535,13 @@ describe('folder COPY (RFC 4918)', () => {
 		}
 	});
 
-	it('Depth: infinity copies full nested tree, bytes, and dead properties while skipping hidden items', async () => {
-		await seedRichDocsTree();
+	it('Depth: infinity copies indexed descendants and current properties without Drive enumeration or descendant metadata reads', async () => {
 		const targetName = 'target-' + crypto.randomUUID();
 		drive.add({ id: 'old-tree', name: targetName, mimeType: FOLDER, parents: ['root'] });
 		drive.add({ id: 'old-sub', name: 'nested', mimeType: FOLDER, parents: ['old-tree'] });
 		drive.add({ id: 'old-leaf', name: 'keep.bin', mimeType: 'application/octet-stream', parents: ['old-sub'], content: new Uint8Array([1, 2]), size: 2 });
 		drive.add({ id: 'old-trash', name: 'already-trashed', mimeType: 'text/plain', parents: ['old-tree'], trashed: true });
+		await seedRichDocsTree();
 		expect((await request(`/webdav/${targetName}/nested/keep.bin`, { method: 'HEAD' })).status).toBe(200);
 
 		const batches = spyBatches();
@@ -542,7 +551,24 @@ describe('folder COPY (RFC 4918)', () => {
 			headers: { Destination: ORIGIN + newDest, Depth: 'infinity' },
 		});
 		expect(createRes.status).toBe(201);
-		expect(batches.length).toBeGreaterThanOrEqual(3);
+		expect(batches).toHaveLength(2);
+		expect(batches.every(batch => !/^GET /m.test(batch.body))).toBe(true);
+		const copyReads = vi.mocked(drive.handle).mock.calls
+			.filter(([input, init]) => (init?.method ?? (input instanceof Request ? input.method : 'GET')) === 'GET')
+			.map(([input]) => new URL(input instanceof Request ? input.url : input));
+		expect(copyReads.filter(url => url.pathname === '/drive/v3/files')).toEqual([]);
+		const descendantIds = new Set(['folder-sub', 'file-b', 'file-deep', 'file-pwd']);
+		expect(copyReads.filter(url => descendantIds.has(url.pathname.split('/').at(-1)!))).toEqual([]);
+		const copiedRoot = drive.children('root').find(file => file.name === 'full-copy')!;
+		const copiedSub = drive.children(copiedRoot.id).find(file => file.name === 'sub&dir')!;
+		expect(copiedSub).toMatchObject({
+			description: 'nested-desc',
+			starred: true,
+			folderColorRgb: '#f83a22',
+			modifiedTime: '2024-02-03T04:05:06.000Z',
+			appProperties: drive.findById('folder-sub')!.appProperties,
+		});
+		expect(drive.children(copiedSub.id).find(file => file.name === 'deep-αβγ.bin')?.appProperties).toEqual({ nestedKey: 'nestedVal' });
 
 		const deepGet = await request(newDest + 'sub%26dir/deep-%CE%B1%CE%B2%CE%B3.bin', { method: 'GET' });
 		expect(deepGet.status).toBe(200);
@@ -565,11 +591,11 @@ describe('folder COPY (RFC 4918)', () => {
 		expect((await request(`/webdav/${targetName}/sub%26dir/deep-%CE%B1%CE%B2%CE%B3.bin`, { method: 'HEAD' })).status).toBe(200);
 	});
 
-	it('defaults to recursive COPY when Depth is omitted', async () => {
+	it.each([true, false])('defaults to recursive COPY when Depth is omitted (index enabled: %s)', async indexed => {
 		drive.add({ id: 'default-depth-leaf', name: 'leaf.txt', mimeType: 'text/plain', parents: ['folder-sub'] });
-		const response = await request('/webdav/docs/', {
+		const response = await invokeWorker({ ...env, ...(!indexed ? { SYNC_INDEX: undefined } : {}) } as Env, '/webdav/docs/', {
 			method: 'COPY',
-			headers: { Destination: ORIGIN + '/webdav/default-depth/' },
+			headers: { ...AUTH, Destination: ORIGIN + '/webdav/default-depth/' },
 		});
 		expect(response.status).toBe(201);
 		const root = drive.children('root').find(file => file.name === 'default-depth')!;
@@ -577,79 +603,56 @@ describe('folder COPY (RFC 4918)', () => {
 		expect(drive.children(folder.id).map(file => file.name)).toEqual(['leaf.txt']);
 	});
 
-	it('retries transient 429 sub-item without duplicating already-copied siblings', async () => {
-		let injected = false;
-		const batches = spyBatches(async ({ boundary, ids, index }, commit) => {
-			if (index === 1 && !injected) {
-				injected = true;
-				const realRes = await commit();
-				expect(realRes.status).toBe(200);
-				expect(ids).toHaveLength(2);
-				// Simulate item 0 committing while item 1 was rejected with 429 before creation.
-				const stagedSub = drive.files.find(f => !['folder-docs', 'folder-sub', 'file-a', 'file-dest', 'file-hostile', 'file-b'].includes(f.id) && f.name === 'sub&dir');
-				const stagedFileB = drive.files.find(f => !['folder-docs', 'folder-sub', 'file-a', 'file-dest', 'file-hostile', 'file-b'].includes(f.id) && f.name === 'b & c.txt');
-				if (stagedSub) drive.remove(stagedSub.id);
-				return batchMockResponse(boundary, [
-					{ id: ids[0], status: 200, body: { id: stagedFileB?.id ?? 'unused' } },
-					{ id: ids[1], status: 429, headers: { 'Retry-After': '0' }, body: { error: { message: 'rate limit' } } },
-				]);
-			}
-		});
-		const res = await request('/webdav/docs/', {
-			method: 'COPY',
-			headers: { Destination: ORIGIN + '/webdav/retry-copy/' },
-		});
-		expect(res.status).toBe(201);
-		expect(batches[2].ids).toHaveLength(1);
-		const copiedRoot = drive.children('root').find(f => f.name === 'retry-copy' && !f.trashed)!;
-		expect(drive.children(copiedRoot.id).map(f => f.name).sort()).toEqual(['b & c.txt', 'sub&dir']);
-	});
-
 	it.each([
-		{ label: 'definitive 403 sub-item', status: 403 },
-		{ label: 'persistent 503 sub-item', status: 503 },
-	])('aborts on $label failure, trashes unpublished stage, and keeps target untouched', async ({ status }) => {
-		const targetName = 'keep-target-' + crypto.randomUUID();
-		const targetId = 'keep-id-' + crypto.randomUUID();
-		drive.add({ id: targetId, name: targetName, mimeType: 'text/plain', parents: ['root'], content: new Uint8Array([7]), size: 1 });
-		const batches = spyBatches(async ({ boundary, ids, index }) => {
-			if (index === 1) {
-				return batchMockResponse(boundary, ids.map((id, idx) =>
-					idx === 0
-						? { id, status, headers: { 'Retry-After': '0' }, body: { error: { message: 'injected batch failure' } } }
-						: { id, status: 403, body: { error: { message: 'skipped' } } },
-				));
+		{ phase: 'Drive enumeration', indexed: false, status: 429 },
+		{ phase: 'staged writes', indexed: true, status: 503 },
+	])('returns the first failure during $phase and keeps the destination intact', async ({ indexed, status }) => {
+		const headers = { 'Retry-After': '17' };
+		const batches = spyBatches(async ({ boundary, ids, body, index }, commit) => {
+			if (index !== 0) return;
+			if (!indexed) {
+				expect(body).toMatch(/^GET /m);
+				return new Response('Drive rate limit', { status, headers });
 			}
+			expect(body).toMatch(/^POST /m);
+			// Drive may commit a write before returning a 5xx for that sub-request.
+			const response = await commit();
+			await response.body?.cancel();
+			return batchMockResponse(boundary, ids.map(id => ({
+				id, status, headers, body: { error: { message: 'Drive batch write failed' } },
+			})));
 		});
-		const res = await request('/webdav/docs/', {
+		const res = await invokeWorker({ ...env, ...(!indexed ? { SYNC_INDEX: undefined } : {}) } as Env, '/webdav/docs/', {
 			method: 'COPY',
-			headers: { Destination: ORIGIN + `/webdav/${targetName}` },
+			headers: { ...AUTH, Destination: ORIGIN + '/webdav/dest.txt' },
 		});
 		expect(res.status).toBe(status);
-		expect(batches.length).toBeGreaterThanOrEqual(2);
-		expect(drive.findById(targetId)?.trashed).not.toBe(true);
-		expect(drive.files.some(f => f.name.startsWith('.webdav-copy-') && f.trashed)).toBe(true);
-		expect(drive.files.some(f => f.name.startsWith('.webdav-copy-') && !f.trashed)).toBe(false);
+		expect(res.headers.get('Retry-After')).toBe('17');
+		expect(await res.text()).toContain(indexed ? 'Drive batch write failed' : 'Drive rate limit');
+		expect(batches).toHaveLength(1);
+		expect(drive.findById('file-dest')?.trashed).not.toBe(true);
+		const stages = drive.files.filter(f => f.name.startsWith('.webdav-copy-'));
+		expect(stages.map(stage => stage.trashed)).toEqual(indexed ? [true] : []);
 	});
 
-	it('enforces maxItems (1000) across paginated lists and cleans up unpublished stage with 413', async () => {
+	it('rejects more than 1000 indexed descendants before creating a staged copy', async () => {
 		drive.addFiles(Array.from({ length: 999 }, (_, i) => ({
 			id: `lim-${i}`, name: `n-${i}.txt`, mimeType: 'text/plain', parents: ['folder-docs'],
 		})));
-		const batches = spyBatches();
+		const spy = vi.spyOn(drive, 'handle');
 		const res = await request('/webdav/docs/', {
 			method: 'COPY',
 			headers: { Destination: ORIGIN + '/webdav/too-many/' },
 		});
 		expect(res.status).toBe(413);
-		expect(batches).toHaveLength(2);
-		expect(drive.files.some(f => f.name.startsWith('.webdav-copy-') && f.trashed)).toBe(true);
-		expect(drive.files.some(f => f.name.startsWith('.webdav-copy-') && !f.trashed)).toBe(false);
+		const writes = spy.mock.calls.map(([input, init]) => new Request(input, init)).filter(req =>
+			req.method !== 'GET' && /^\/(?:drive\/v3\/files|batch\/drive\/v3)(?:\/|$)/.test(new URL(req.url).pathname));
+		expect(writes).toEqual([]);
 	});
 
 	it('enforces maxBatches (40) on deep folder chains and cleans up unpublished stage with 413', async () => {
 		let parentId = 'folder-sub';
-		for (let level = 0; level < 21; level++) {
+		for (let level = 0; level < 41; level++) {
 			const id = `deep-dir-${level}`;
 			drive.add({ id, name: `lvl-${level}`, mimeType: FOLDER, parents: [parentId] });
 			parentId = id;

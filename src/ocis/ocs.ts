@@ -179,6 +179,22 @@ export function handleOcsUser(request: Request, version: OcsVersion, principal: 
     });
 }
 
-export function handleOcsCapabilities(request: Request, version: OcsVersion): Response {
-    return ocsResponse(request, version, CAPABILITIES_DATA);
+export function handleOcsCapabilities(request: Request, version: OcsVersion, supportsSearch: boolean): Response {
+    if (!supportsSearch) return ocsResponse(request, version, CAPABILITIES_DATA);
+    return ocsResponse(request, version, {
+        ...CAPABILITIES_DATA,
+        capabilities: {
+            ...CAPABILITIES_DATA.capabilities,
+            dav: { ...CAPABILITIES_DATA.capabilities.dav, reports: ['search-files'] },
+            search: {
+                property: {
+                    name: { enabled: true },
+                    mediatype: { enabled: true, keywords: ['document', 'spreadsheet', 'presentation', 'pdf', 'image', 'video', 'audio', 'folder', 'archive'] },
+                    mtime: { enabled: true, keywords: ['today', 'last 7 days', 'last 30 days', 'this year', 'last year'] },
+                    content: { enabled: false },
+                    scope: { enabled: false },
+                },
+            },
+        },
+    });
 }

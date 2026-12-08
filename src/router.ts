@@ -16,11 +16,12 @@ import { StatusError, errorStatus } from './http';
 import { handleGraphMeDrives } from './ocis/graph';
 import { handleOcsCapabilities, handleOcsUser } from './ocis/ocs';
 import { type AuthPrincipal, handleOcisDavOptions, handleStatusPhp } from './ocis/profile';
+import { handleSearchReport } from './ocis/search';
 import { SyncIndexClient } from './sync/client';
 import { handleTusCreate, handleTusUpload } from './tus/handler';
 import { handleDelete, handleGet, handleHead, handleLock, handleMkcol, handleOptions } from './webdav/handler';
 import { evaluateIfHeader } from './webdav/if-header';
-import { classifyDavPrefix, resolveDavMount } from './webdav/mount';
+import { SPACE_PREFIX, classifyDavPrefix, resolveDavMount, spaceDavPrefix } from './webdav/mount';
 import { handlePropfind, handleProppatch } from './webdav/properties';
 import { handleCopy, handleMove } from './webdav/transfer';
 import { handlePut } from './webdav/upload';
@@ -181,7 +182,7 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             const version = pathname.startsWith('/ocs/v1.php/') ? 1 : 2;
             return pathname.endsWith('/user')
                 ? handleOcsUser(request, version, auth)
-                : handleOcsCapabilities(request, version);
+                : handleOcsCapabilities(request, version, Boolean(env.SYNC_INDEX));
         }
         if (pathname === '/graph/v1.0/me/drives') {
             const auth = await authenticateRequest(request, env, config, { preferBearer: true });
@@ -192,6 +193,15 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             const missingDrive = assertDriveConfigured(config);
             if (missingDrive) return missingDrive;
             return await handleGraphMeDrives(request, config, createDriveClient(config, env));
+        }
+        const reportPath = pathname.endsWith('/') ? pathname : pathname + '/';
+        const reportSpacePrefix = method === 'REPORT' ? spaceDavPrefix(reportPath) : null;
+        if (reportSpacePrefix === reportPath) {
+            const auth = await authenticateRequest(request, env, config, { preferBearer: true });
+            if (auth instanceof Response) return auth;
+            const missingDrive = assertDriveConfigured(config);
+            if (missingDrive) return missingDrive;
+            return await handleSearchReport(createDriveClient(config, env), request, reportSpacePrefix);
         }
         const davPrefix = classifyDavPrefix(pathname, config);
         if (!davPrefix) {
@@ -212,7 +222,7 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
         }
 
         if (method === 'OPTIONS' && mount.kind === 'remote-webdav' && mount.fpath === '/') {
-            return handleOcisDavOptions();
+            return handleOcisDavOptions(Boolean(env.SYNC_INDEX));
         }
 
         const missingDrive = assertDriveConfigured(config);
@@ -237,7 +247,10 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
 
         switch (method) {
             case 'OPTIONS':
-                return handleOptions(mount.isTusPath);
+                return handleOptions(mount.isTusPath, Boolean(drive.sync));
+            case 'REPORT':
+                if (!mount.isTusPath) return await handleSearchReport(drive, request, reportSpacePrefix ?? SPACE_PREFIX);
+                break;
             case 'PROPFIND':
                 return await handlePropfind(drive, request, mount);
             case 'PROPPATCH':

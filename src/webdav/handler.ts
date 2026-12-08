@@ -9,11 +9,11 @@ import { type DavMount } from './mount';
 import { checkWritePreconditions } from './preconditions';
 import { handlePreview } from './preview';
 
-export function handleOptions(isTusPath = false): Response {
+export function handleOptions(isTusPath = false, supportsSearch = false): Response {
     // Locking (Class 2) is not implemented; PATCH is supported only on TUS upload URLs.
     const allowed_methods = [
         'GET', 'HEAD', 'OPTIONS', 'PUT', 'PROPFIND', 'PROPPATCH', 'MKCOL', 'DELETE', 'MOVE', 'COPY', 'POST',
-        ...(isTusPath ? ['PATCH'] : []),
+        ...(isTusPath ? ['PATCH'] : supportsSearch ? ['REPORT'] : []),
     ].join(',');
     return new Response(null, {
         status: 200,

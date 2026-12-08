@@ -39,6 +39,11 @@ export interface PathResolution {
     ambiguity?: { parentId: string; name: string; ids: string[]; segmentIndex: number };
 }
 
+export interface IndexedFolderPath {
+    segments: string[];
+    folderEtag?: string;
+}
+
 export function folderEtag(folderId: string, epoch: string, etagGen: number): string {
     return `"${folderId}-${epoch}-${etagGen}"`;
 }

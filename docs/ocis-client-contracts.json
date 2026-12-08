@@ -333,7 +333,7 @@
     },
     "tus_checksums_and_chunks": {
       "desktop_upload_metadata": "filename=<relative subpath>, checksum=\"SHA1 <hex>\", mtime=<integer Unix seconds>; creation-with-upload POST size min(remaining, max_chunk_size); reads ETag, OC-Perm, OC-FileID from completion response (falls back to PROPFIND Depth: 0).",
-      "rclone_tus_post": "rclone 1.76.0 sends whole-file OC-Checksum: SHA1:<hex> on TUS POST (wire-10485760.json #68) in addition to Upload-Metadata."
+      "rclone_tus_post": "rclone 1.76.0 can send OC-Checksum: SHA1:<hex> on TUS POST (wire-10485760.json #68). It can send the previous destination digest on overwrite. The Worker ignores this header on TUS creation, which follows the oCIS 8.2.3 behavior."
     },
     "conflict_status_412": {
       "contract": "Desktop 7.1.1 (propagateuploadcommon.cpp:252) maps HTTP 412 Precondition Failed on If-Match mismatch natively to conflict/rediscovery."

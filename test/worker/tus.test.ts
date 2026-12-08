@@ -144,9 +144,7 @@ describe('durable TUS (5A + 13B + 14A)', () => {
     it.each(['intermediate', 'final', 'final-body', 'final-308'] as const)('recovers an ambiguous Drive response (%s) after eviction without resending confirmed bytes', async failure => {
         const final = failure !== 'intermediate';
         const data = bytes(final ? ALIGN + 17 : TEN_MIB + ALIGN + 73);
-        const { url, name } = await create(data.length, undefined, '', {
-            headers: { 'OC-Checksum': 'SHA256:' + digestHex('sha256', data) },
-        });
+        const { url, name } = await create(data.length, undefined, ',checksum ' + btoa('SHA256 ' + digestHex('sha256', data)));
         const probeRange = `bytes */${data.length}`;
         const sentRanges: string[] = [];
         const probeResponses: Array<{ status: number; range: string | null }> = [];
@@ -364,8 +362,8 @@ describe('durable TUS (5A + 13B + 14A)', () => {
     it('handles 0-byte creation and overwrite directly without creating a DO', async () => {
         const mtime = 1700000000;
         const emptySha1 = digestHex('sha1', new Uint8Array(0));
-        const { url, name, response } = await create(0, undefined, ',mtime ' + btoa(String(mtime)), {
-            headers: { 'OC-Checksum': 'SHA1:' + emptySha1 },
+        const { url, name, response } = await create(0, undefined, ',mtime ' + btoa(String(mtime)) + ',checksum ' + btoa('SHA1 ' + emptySha1), {
+            headers: { 'OC-Checksum': 'malformed checksum' },
         });
         expect(response.headers.get('Upload-Offset')).toBe('0');
         const created = drive.files.find(file => file.name === name)!;
@@ -402,7 +400,6 @@ describe('durable TUS (5A + 13B + 14A)', () => {
             { 'Upload-Offset': '1', 'Upload-Length': '2' },
             { 'Upload-Length': '2', 'Upload-Metadata': 'filename ' + btoa('../escape') },
             { 'Upload-Length': '2', 'Upload-Metadata': 'filename ###' },
-            { 'Upload-Length': '2', 'Upload-Metadata': 'filename ' + btoa('a.bin') + ',checksum ' + btoa('SHA1 ' + 'a'.repeat(40)), 'OC-Checksum': 'SHA1:' + 'b'.repeat(40) },
             { 'Upload-Length': '2', 'Upload-Defer-Length': '1' },
         ] as Record<string, string>[]) {
             expect((await send('/webdav/', { method: 'POST', headers })).status).toBe(400);
@@ -595,7 +592,10 @@ describe('OC-06 client chunking, checksums, paths, and preconditions', () => {
         const data = bytes(TEN_MIB + 500);
         const name = 'single-shot.bin';
         const { url, response } = await create(data.length, name, `,checksum ${btoa('SHA256 ' + digestHex('sha256', data))}`, {
-            headers: { 'Upload-Checksum': 'sha1 ' + digestB64('sha1', data) },
+            headers: {
+                'OC-Checksum': 'SHA256:' + '0'.repeat(64),
+                'Upload-Checksum': 'sha1 ' + digestB64('sha1', data),
+            },
             body: data,
         });
         expect(response.headers.get('Upload-Offset')).toBe(String(data.length));
@@ -668,8 +668,7 @@ describe('OC-06 client chunking, checksums, paths, and preconditions', () => {
             method: 'POST',
             headers: {
                 'Upload-Length': '5',
-                'Upload-Metadata': 'filename ' + btoa('bad-single.bin'),
-                'OC-Checksum': 'SHA1:' + '0'.repeat(40),
+                'Upload-Metadata': 'filename ' + btoa('bad-single.bin') + ',checksum ' + btoa('SHA1 ' + '0'.repeat(40)),
                 'Content-Type': 'application/offset+octet-stream',
             },
             body: 'hello',
@@ -677,9 +676,7 @@ describe('OC-06 client chunking, checksums, paths, and preconditions', () => {
         expect(badSingleShot.status).toBe(460);
         expect(drive.children('root').some(f => f.name === 'bad-single.bin' && !f.trashed)).toBe(false);
 
-        const { url: badDoUrl } = await create(6, 'bad-do.bin', '', {
-            headers: { 'OC-Checksum': 'SHA256:' + 'f'.repeat(64) },
-        });
+        const { url: badDoUrl } = await create(6, 'bad-do.bin', ',checksum ' + btoa('SHA256 ' + 'f'.repeat(64)));
         expect((await patch(badDoUrl, 0, new Uint8Array([1, 2, 3]))).status).toBe(204);
         expect((await patch(badDoUrl, 3, new Uint8Array([4, 5, 6]))).status).toBe(460);
         expect(drive.children('root').some(f => f.name === 'bad-do.bin' && !f.trashed)).toBe(false);

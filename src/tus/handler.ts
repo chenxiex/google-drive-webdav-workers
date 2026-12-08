@@ -16,10 +16,8 @@ import {
     applyCompletionHeaders,
     driveUploadError,
     isOffsetStreamContentType,
-    mergeExpectedChecksums,
     parseDriveUploadResponse,
     parseNonNegativeInt,
-    parseOcChecksum,
     parseTusMetadata,
     parseUnixMtime,
     parseUploadChecksum,
@@ -169,9 +167,7 @@ async function createTusUpload(
     const rawOcMtime = request.headers.get('X-OC-Mtime');
     const headerMtime = rawOcMtime !== null ? parseUnixMtime(rawOcMtime) : undefined;
     const modifiedTime = metadata.mtime ?? headerMtime;
-    const rawOcChecksum = request.headers.get('OC-Checksum');
-    const ocChecksum = rawOcChecksum !== null ? parseOcChecksum(rawOcChecksum) : undefined;
-    const expectedChecksums = mergeExpectedChecksums(metadata.checksum, ocChecksum);
+    const expectedChecksums = metadata.checksum ? [metadata.checksum] : [];
     if (uploadChecksumHeader !== null) parseUploadChecksum(uploadChecksumHeader);
 
     const { fpath } = mount;

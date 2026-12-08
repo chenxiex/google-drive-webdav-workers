@@ -97,20 +97,6 @@ export function parseTusChecksumMetadata(value: string): ExpectedChecksum {
     return parseHexDigest(match[1], match[2], 'Invalid checksum metadata');
 }
 
-export function mergeExpectedChecksums(first?: ExpectedChecksum, second?: ExpectedChecksum): ExpectedChecksum[] {
-    const list: ExpectedChecksum[] = [];
-    for (const item of [first, second]) {
-        if (!item) continue;
-        const existing = list.find(entry => entry.algorithm === item.algorithm);
-        if (existing) {
-            if (existing.hex !== item.hex) throw new StatusError('Conflicting checksums', 400);
-        } else {
-            list.push(item);
-        }
-    }
-    return list;
-}
-
 function decodeBase64Strict(encoded: string): Uint8Array {
     if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded) || encoded.length % 4 !== 0) {
         throw new StatusError('Invalid Base64 value', 400);

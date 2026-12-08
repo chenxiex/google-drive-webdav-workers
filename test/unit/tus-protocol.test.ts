@@ -4,7 +4,6 @@ import { UPLOAD_RESULT_FIELDS } from '../../src/drive/types';
 import { StatusError } from '../../src/http';
 import {
     EMPTY_CHECKSUMS,
-    mergeExpectedChecksums,
     parseDriveUploadResponse,
     parseOcChecksum,
     parseTusChecksumMetadata,
@@ -80,21 +79,6 @@ describe('checksum parsers and verifiers', () => {
             expect(() => parseOcChecksum(header)).toThrowError(new StatusError('Invalid OC-Checksum', 400));
         },
     );
-
-    it('merges distinct algorithms and rejects conflicting digests for the same algorithm', () => {
-        expect(mergeExpectedChecksums(
-            { algorithm: 'sha1', hex: sha1Hex },
-            { algorithm: 'sha1', hex: sha1Hex },
-        )).toEqual([{ algorithm: 'sha1', hex: sha1Hex }]);
-        expect(mergeExpectedChecksums(
-            { algorithm: 'sha1', hex: sha1Hex },
-            { algorithm: 'md5', hex: md5Hex },
-        )).toEqual([{ algorithm: 'sha1', hex: sha1Hex }, { algorithm: 'md5', hex: md5Hex }]);
-        expect(() => mergeExpectedChecksums(
-            { algorithm: 'sha1', hex: sha1Hex },
-            { algorithm: 'sha1', hex: 'd'.repeat(40) },
-        )).toThrowError(new StatusError('Conflicting checksums', 400));
-    });
 
     it('verifies Upload-Checksum Base64 and hex digests and rejects mismatches with 460', async () => {
         const payload = new TextEncoder().encode('hello');

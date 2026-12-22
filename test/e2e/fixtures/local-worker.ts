@@ -1,13 +1,7 @@
-import { createRequire } from 'node:module';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { MockDrive } from '../../support/mock-drive';
-import { workerBindings } from '../../support/drive-bindings';
-
-// Use the versions already installed by Wrangler, avoiding an additional runtime.
-const requireWrangler = createRequire(createRequire(import.meta.url).resolve('wrangler/package.json'));
-const { Miniflare } = requireWrangler('miniflare');
-const { build } = requireWrangler('esbuild');
+import { buildLocalRuntime, serveMockDrive } from '../../support/local-runtime';
 
 export interface RecordedRequest {
     method: string;
@@ -32,22 +26,8 @@ function numericHeader(headers: Headers, name: string): number | undefined {
 export async function createLocalWorker() {
     const drive = new MockDrive();
     const requests: RecordedRequest[] = [];
-    const bundle = await build({ entryPoints: ['src/index.ts'], bundle: true, write: false, format: 'esm', external: ['cloudflare:workers'] });
-    const mf = new Miniflare({
-        modules: true,
-        script: bundle.outputFiles[0].text,
-        compatibilityDate: '2026-04-15',
-        durableObjects: {
-            TUS_UPLOADS: { className: 'TusUpload', useSQLite: true },
-            SYNC_INDEX: { className: 'SyncIndex', useSQLite: true },
-        },
-        bindings: workerBindings,
-        outboundService: async (request: Request) => {
-            const body = request.body ? new Uint8Array(await request.arrayBuffer()) : undefined;
-            const response = await drive.handle(request.url, { method: request.method, headers: Object.fromEntries(request.headers), body });
-            return new Response(response.body, { status: response.status, headers: response.headers });
-        },
-    });
+    const start = await buildLocalRuntime(request => serveMockDrive(drive, request));
+    const mf = start();
     const server = createServer((req, res) => {
         void (async () => {
             let size = 0;

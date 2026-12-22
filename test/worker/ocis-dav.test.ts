@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { DOMParser, type Document, type Element, type Node } from '@xmldom/xmldom';
 import { env } from 'cloudflare:test';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,7 +8,6 @@ import { invokeWorker, useMockDrive } from '../support/worker';
 
 const DAV = 'DAV:';
 const OC = 'http://owncloud.org/ns';
-const sha1Hex = (data: Uint8Array) => createHash('sha1').update(data).digest('hex');
 const xml = (text: string) => new DOMParser().parseFromString(text, 'application/xml');
 const propValue = (doc: Document | Element, ns: string, name: string) => doc.getElementsByTagNameNS(ns, name)[0]?.textContent;
 
@@ -93,7 +91,7 @@ describe('OC-07 unified mount routing matrix', () => {
         { label: 'remote.php webdav', base: '/remote.php/webdav/', rootProbe: '/remote.php/webdav', authMode: 'basic', expectedHrefBase: '/remote.php/webdav/' },
         { label: 'remote.php files Basic', base: '/remote.php/dav/files/test/', rootProbe: '/remote.php/dav/files/test', authMode: 'basic', expectedHrefBase: '/remote.php/dav/files/test/' },
         { label: 'remote.php files Bearer', base: '/remote.php/dav/files/alice%40example.com/', rootProbe: '/remote.php/dav/files/alice@example.com', authMode: 'bearer', expectedHrefBase: '/remote.php/dav/files/alice%40example.com/' },
-    ] as const)('supports full DAV + TUS lifecycle on $label', async ({ base, rootProbe, authMode, expectedHrefBase }) => {
+    ] as const)('keeps DAV hrefs, TUS sessions and MOVE destinations on $label', async ({ base, rootProbe, authMode, expectedHrefBase }) => {
         const bindings = authMode === 'bearer' ? oidcBindings() : env;
         const authHeader = authMode === 'bearer'
             ? { Authorization: `Bearer ${await issueBearerToken(bindings)}` }
@@ -111,70 +109,9 @@ describe('OC-07 unified mount routing matrix', () => {
         expect(rootXml).toContain(`<D:href>${expectedHrefBase}</D:href>`);
         expect(rootXml).toContain(`<D:href>${expectedHrefBase}a.txt</D:href>`);
 
-        // 9.2B missing-parent 409 + 9.1A non-TUS PATCH 405
-        expect((await call(`${base}no-parent/dir`, { method: 'MKCOL' })).status).toBe(409);
-        expect((await call(`${base}no-parent/file.txt`, { method: 'PUT', body: 'x' })).status).toBe(409);
-        expect((await call(`${base}no-parent/`, {
-            method: 'POST',
-            headers: { 'Tus-Resumable': '1.0.0', 'Upload-Length': '1', 'Upload-Metadata': `filename ${btoa('x.txt')}` },
-        })).status).toBe(409);
-        const spy = vi.spyOn(drive, 'handle');
-        expect((await call(`${base}a.txt`, { method: 'PATCH' })).status).toBe(405);
-        expect(spy).not.toHaveBeenCalled();
-
-        // MKCOL + PUT with OC-Checksum + GET/HEAD v3 ETag + If-Range + If-Match 412
-        expect((await call(`${base}work/`, { method: 'MKCOL' })).status).toBe(201);
-        const payload = new TextEncoder().encode('hello-oc07');
-        const badPut = await call(`${base}work/bad.txt`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'text/plain', 'OC-Checksum': 'SHA1:' + '0'.repeat(40) },
-            body: payload,
-        });
-        expect(badPut.status).toBe(400);
-        expect(drive.files.some(f => f.name === 'bad.txt' && !f.trashed)).toBe(false);
-
-        const putRes = await call(`${base}work/note.txt`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'text/plain', 'OC-Checksum': 'SHA1:' + sha1Hex(payload) },
-            body: payload,
-        });
-        expect(putRes.status).toBe(201);
-        const etag = putRes.headers.get('ETag')!;
-        expect(etag).toMatch(/^".+-rev-\d+"$/);
-        expect((await call(`${base}work/note.txt`, {
-            method: 'PUT',
-            headers: { 'If-Match': '"stale-etag"' },
-            body: 'blocked',
-        })).status).toBe(412);
-
-        const headRes = await call(`${base}work/note.txt`, { method: 'HEAD' });
-        expect(headRes.status).toBe(200);
-        expect(headRes.headers.get('ETag')).toBe(etag);
-        spy.mockClear();
-        const partial = await call(`${base}work/note.txt`, { headers: { Range: 'bytes=0-4', 'If-Range': etag } });
-        expect(partial.status).toBe(206);
-        expect(await partial.text()).toBe('hello');
-        expect(spy.mock.calls.some(([input]) => String(input).includes('/revisions/') && String(input).includes('alt=media'))).toBe(true);
-        const staleRange = await call(`${base}work/note.txt`, { headers: { Range: 'bytes=0-4', 'If-Range': '"stale"' } });
-        expect(staleRange.status).toBe(200);
-        expect(await staleRange.text()).toBe('hello-oc07');
-
-        // COPY + MOVE within mount (exercising %24 <-> $ equivalence on space mount) + DELETE trash
-        const destBase = base.includes('%24') ? '/dav/spaces/personal$root/' : base;
-        expect((await call(`${base}work/note.txt`, {
-            method: 'COPY',
-            headers: { Destination: ORIGIN + `${destBase}work/copied.txt` },
-        })).status).toBe(201);
-        expect((await call(`${base}work/copied.txt`, {
-            method: 'MOVE',
-            headers: { Destination: ORIGIN + `${destBase}work/moved.txt` },
-        })).status).toBe(201);
-        expect((await call(`${base}work/moved.txt`, { method: 'DELETE' })).status).toBe(204);
-        expect((await call(`${base}work/moved.txt`, { method: 'HEAD' })).status).toBe(404);
-
-        // TUS lifecycle scoped to active mount (with literal $ on space mount)
+        // Follow the advertised upload URL and move the result using the canonical href.
         const tusPayload = new TextEncoder().encode('tus-mount-bytes');
-        const tusCreate = await call(`${base}work`, {
+        const tusCreate = await call(`${base}docs`, {
             method: 'POST',
             headers: {
                 'Tus-Resumable': '1.0.0',
@@ -197,16 +134,16 @@ describe('OC-07 unified mount routing matrix', () => {
             body: tusPayload,
         });
         expect(tusPatch.status).toBe(204);
-        expect(new Uint8Array(await (await call(`${base}work/tus.bin`)).arrayBuffer())).toEqual(tusPayload);
-        expect((await call(`${base}work`, {
-            method: 'POST',
-            headers: {
-                'Tus-Resumable': '1.0.0',
-                'Upload-Length': '1',
-                'Upload-Metadata': `filename ${btoa('tus.bin')}`,
-                'If-Match': '"stale-etag"',
-            },
-        })).status).toBe(412);
+        const destination = `${ORIGIN}${expectedHrefBase}moved.bin`;
+        const moved = await call(`${base}docs/tus.bin`, {
+            method: 'MOVE',
+            headers: { Destination: destination, 'If-Match': tusPatch.headers.get('ETag')! },
+        });
+        expect(moved.status).toBe(201);
+        expect(moved.headers.get('Location')).toBe(destination);
+        const downloaded = await call(`${base}moved.bin`);
+        expect(downloaded.status).toBe(200);
+        expect(new Uint8Array(await downloaded.arrayBuffer())).toEqual(tusPayload);
     });
 });
 

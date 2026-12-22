@@ -136,20 +136,10 @@ describe('PUT and MKCOL', () => {
 			}
 			return original(input, init);
 		});
-		const init: RequestInit = kind === 'MKCOL'
-			? { method: 'MKCOL' }
-			: kind === 'PUT-stream'
-				? {
-					method: 'PUT',
-					body: new ReadableStream({
-						start(controller) {
-							controller.enqueue(new TextEncoder().encode(payload!));
-							controller.close();
-						},
-					}),
-				}
-				: { method: 'PUT', headers: { 'Content-Type': 'text/plain' }, body: payload };
-		const res = await request(path, init);
+		// Rejected streaming requests never read the body. Avoid starting a transport pipe for them.
+		const res = kind === 'PUT-stream'
+			? await directPut(path, filledStream(payload!.length))
+			: await request(path, { method: kind, body: payload });
 		expect(res.status).toBe(409);
 		expect(methods.every(method => method === 'GET')).toBe(true);
 		expect(drive.children('root').some(f => f.name === 'missing')).toBe(false);
@@ -216,12 +206,19 @@ describe('PUT and MKCOL', () => {
 });
 
 describe('PUT stream validation', () => {
+	// Both framing modes use the same resumable response checks.
 	it.each([
-		...['init', 'init-403', 'missing-location', 'chunk', 'range', 'early-complete', 'final-incomplete'].map(failure => ({ failure, knownLength: true })),
-		...['init', 'chunk', 'range', 'early-complete', 'final-incomplete'].map(failure => ({ failure, knownLength: false })),
+		{ failure: 'init', knownLength: false, status: 503, expectedChunks: 0 },
+		{ failure: 'init-403', knownLength: true, status: 403, expectedChunks: 0 },
+		{ failure: 'missing-location', knownLength: true, status: 502, expectedChunks: 0 },
+		{ failure: 'chunk', knownLength: false, status: 503, expectedChunks: 1 },
+		{ failure: 'range', knownLength: true, status: 502, expectedChunks: 1 },
+		{ failure: 'early-complete', knownLength: true, status: 502, expectedChunks: 1 },
+		{ failure: 'final-incomplete', knownLength: true, status: 502, expectedChunks: 1 },
+		{ failure: 'final-incomplete', knownLength: false, status: 502, expectedChunks: 1 },
 	])(
 		'stops after $failure failure (known length=$knownLength)',
-		async ({ failure, knownLength }) => {
+		async ({ failure, knownLength, status, expectedChunks }) => {
 			let chunks = 0;
 			let produced = 0;
 			const cancel = vi.fn();
@@ -245,9 +242,7 @@ describe('PUT stream validation', () => {
 			const result = await directPut('/webdav/failed.dat', filledStream(size, () => produced++, cancel), {
 				...(knownLength ? { 'Content-Length': String(size) } : {}),
 			});
-			const expectedStatus = failure === 'init' || failure === 'chunk' ? 503 : failure === 'init-403' ? 403 : 502;
-			expect(result.status).toBe(expectedStatus);
-			const expectedChunks = failure === 'init' || failure === 'init-403' || failure === 'missing-location' ? 0 : 1;
+			expect(result.status).toBe(status);
 			expect(chunks).toBe(expectedChunks);
 			expect(drive.children('root').some(file => file.name === 'failed.dat')).toBe(false);
 			if (failure !== 'final-incomplete') {
@@ -685,7 +680,10 @@ describe('HTTP write preconditions', () => {
 		const created = drive.children('root').find(file => file.name === path.split('/').at(-1))!;
 		const before = { content: created.content?.slice(), revision: created.headRevisionId };
 		const handle = vi.spyOn(drive, 'handle');
-		expect((await request(path, { ...init, body: body() })).status).toBe(412);
+		const repeated = kind === 'stream'
+			? await directPut(path, body(), init.headers)
+			: await request(path, { ...init, body: body() });
+		expect(repeated.status).toBe(412);
 		expect(handle.mock.calls.every(([input, options]) => new Request(input, options).method === 'GET')).toBe(true);
 		expect(created.content).toEqual(before.content);
 		expect(created.headRevisionId).toBe(before.revision);

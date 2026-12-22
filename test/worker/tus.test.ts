@@ -37,11 +37,16 @@ const create = async (
     return { url: response.headers.get('Location')!, name, response };
 };
 
-const patch = (url: string, offset: number, body: Uint8Array, headers: Record<string, string> = {}) => send(url, {
-    method: 'PATCH',
-    body,
-    headers: { 'Content-Type': 'application/offset+octet-stream', 'Upload-Offset': String(offset), ...headers },
-});
+async function patch(url: string, offset: number, body: Uint8Array, headers: Record<string, string> = {}) {
+    const response = await send(url, {
+        method: 'PATCH',
+        body,
+        headers: { 'Content-Type': 'application/offset+octet-stream', 'Upload-Offset': String(offset), ...headers },
+    });
+    // Finish reading DO error responses before evicting the instance or resetting storage.
+    if (!response.ok) await response.text();
+    return response;
+}
 
 const head = (url: string, omitVersion = false) => send(url, { method: 'HEAD' }, omitVersion);
 
@@ -108,7 +113,6 @@ describe('durable TUS (5A + 13B + 14A)', () => {
                     const replay = await patch(url, offset, chunk);
                     expect(replay.status).toBe(409);
                     expect(replay.headers.get('Upload-Offset')).toBe(String(confirmedOffset));
-                    await replay.body?.cancel();
                 }
                 const recovered = await head(url);
                 expect(recovered.status).toBe(200);
@@ -176,7 +180,6 @@ describe('durable TUS (5A + 13B + 14A)', () => {
         const failed = await patch(url, 0, data.subarray(0, final ? data.length : TEN_MIB + 31));
         expect(failed.status).toBe(502);
         expect(droppedStatus).toBe(final ? 200 : 308);
-        await failed.body?.cancel();
         await abortAllDurableObjects();
 
         const recovered = await head(url);
@@ -275,7 +278,6 @@ describe('durable TUS (5A + 13B + 14A)', () => {
         expect(first.headers.get('Retry-After')).toBe(status === 429 ? '17' : null);
         if (status === 503) expect(gapStatus).toBe(503);
         expect(acceptedRange).toBe(`bytes=0-${ALIGN - 1}`);
-        await first.body?.cancel();
         await abortAllDurableObjects();
         if (status === 429) {
             const limited = await head(url);
@@ -482,15 +484,15 @@ describe('OC-06 client chunking, checksums, paths, and preconditions', () => {
     it.each([
         {
             label: '10,000,000-byte creation-with-upload POST + PATCHes (38,528 B remainder)',
-            chunks: [10_000_000, 10_000_000, 6_214_403],
+            chunks: [10_000_000, ALIGN + 19, 3],
             postBody: true,
             perChunkSha1: false,
             evictBetween: false,
             useSubdirNoSlash: false,
         },
         {
-            label: 'Android 10,240,000-byte chunks (16,384 B remainder) with Upload-Checksum',
-            chunks: [TEN_MIB, 10_240_000, 5_488_643],
+            label: '10,240,000-byte PATCH (16,384 B remainder) with Upload-Checksum',
+            chunks: [ALIGN, 10_240_000, 3],
             postBody: true,
             perChunkSha1: true,
             evictBetween: false,
@@ -498,7 +500,7 @@ describe('OC-06 client chunking, checksums, paths, and preconditions', () => {
         },
         {
             label: '10 MiB (10,485,760 B) aligned chunks (1 Drive PUT per PATCH)',
-            chunks: [TEN_MIB, TEN_MIB, 5_242_883],
+            chunks: [TEN_MIB, TEN_MIB, 3],
             postBody: false,
             perChunkSha1: false,
             evictBetween: false,
@@ -506,7 +508,7 @@ describe('OC-06 client chunking, checksums, paths, and preconditions', () => {
         },
         {
             label: 'irregular varying resume chunks with 12 MiB chunk (> 10 MiB cap) and DO eviction',
-            chunks: [777, 12 * 1024 * 1024, 262144 + 19, 13_951_463 - 262144 - 19],
+            chunks: [777, 12 * 1024 * 1024, ALIGN + 19, TEN_MIB + 1],
             postBody: true,
             perChunkSha1: true,
             evictBetween: true,

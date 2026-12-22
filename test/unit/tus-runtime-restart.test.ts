@@ -1,49 +1,31 @@
 import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { workerBindings } from '../support/drive-bindings';
+import { buildLocalRuntime, serveMockDrive } from '../support/local-runtime';
 import { MockDrive } from '../support/mock-drive';
-
-const requireWrangler = createRequire(createRequire(import.meta.url).resolve('wrangler/package.json'));
-const { Miniflare } = requireWrangler('miniflare');
-const { build } = requireWrangler('esbuild');
 
 it('recovers a durable tail and inflight upload after the Worker runtime stops before Drive acceptance', async () => {
     const drive = new MockDrive();
-    const bundle = await build({ entryPoints: ['src/index.ts'], bundle: true, write: false, format: 'esm', external: ['cloudflare:workers'] });
-    const directory = await mkdtemp(join(tmpdir(), 'tus-runtime-restart-'));
     const reached = Promise.withResolvers<void>();
     const blocked = Promise.withResolvers<Response>();
     let interrupt = false;
     const probes: Array<{ requestRange: string; status: number; responseRange: string | null }> = [];
-    const options = {
-        modules: true,
-        script: bundle.outputFiles[0].text,
-        compatibilityDate: '2026-04-15',
-        durableObjects: {
-            TUS_UPLOADS: { className: 'TusUpload', useSQLite: true },
-            SYNC_INDEX: { className: 'SyncIndex', useSQLite: true },
-        },
-        durableObjectsPersist: directory,
-        bindings: workerBindings,
-        outboundService: async (request: Request) => {
-            const range = request.headers.get('Content-Range');
-            if (interrupt && range?.startsWith('bytes ') && !range.startsWith('bytes */')) {
-                reached.resolve();
-                return blocked.promise;
-            }
-            const body = request.body ? new Uint8Array(await request.arrayBuffer()) : undefined;
-            const response = await drive.handle(request.url, { method: request.method, headers: Object.fromEntries(request.headers), body });
-            if (range?.startsWith('bytes */')) {
-                probes.push({ requestRange: range, status: response.status, responseRange: response.headers.get('Range') });
-            }
-            return new Response(response.body, { status: response.status, headers: response.headers });
-        },
-    };
-    let runtime = new Miniflare(options);
+    const start = await buildLocalRuntime(async request => {
+        const range = request.headers.get('Content-Range');
+        if (interrupt && range?.startsWith('bytes ') && !range.startsWith('bytes */')) {
+            reached.resolve();
+            return blocked.promise;
+        }
+        const response = await serveMockDrive(drive, request);
+        if (range?.startsWith('bytes */')) {
+            probes.push({ requestRange: range, status: response.status, responseRange: response.headers.get('Range') });
+        }
+        return response;
+    });
+    const directory = await mkdtemp(join(tmpdir(), 'tus-runtime-restart-'));
+    let runtime = start(directory);
     const send = (path: string, init: RequestInit = {}) => runtime.dispatchFetch(new URL(path, 'https://example.com').href, {
         ...init,
         headers: { Authorization: 'Basic ' + btoa('test:pass'), 'Tus-Resumable': '1.0.0', ...init.headers },
@@ -74,7 +56,7 @@ it('recovers a durable tail and inflight upload after the Worker runtime stops b
         await runtime.dispose();
         expect(await pending).toBe('disconnected');
         interrupt = false;
-        runtime = new Miniflare(options);
+        runtime = start(directory);
         const recovered = await send(url, { method: 'HEAD' });
         expect(recovered.status).toBe(200);
         let offset = Number(recovered.headers.get('Upload-Offset'));

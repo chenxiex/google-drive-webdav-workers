@@ -127,6 +127,7 @@ export async function handleSearchReport(drive: DriveClient, request: Request, s
         const resultIndex = total++;
         if (resultIndex < offset || responses.length >= limit) continue;
         const properties = davProperties(file, {
+            mountKind: 'space',
             spaceId,
             isRoot: false,
             folderEtagOverride: folder ? paths.get(file.id)?.folderEtag : undefined,

@@ -106,6 +106,32 @@ To resolve remaining `OC-02` protocol ambiguities without a headless GUI environ
 - The [runtime restart test](../test/unit/tus-runtime-restart.test.ts) stops Miniflare after the DO starts an outbound PUT and before MockDrive accepts its body. A new Worker runtime reopens the same SQLite storage. TUS `HEAD` probes Drive, which returns `308` without a `Range`, and preserves the previously acknowledged tail.
 - The [Worker tests](../test/worker/tus.test.ts) cover lost intermediate and final Drive responses, a disconnected final response body, a lost client acknowledgement, offset conflicts, and rate limits after a partial Drive acknowledgement. They check the recovered offsets and Drive request ranges, resume with different chunk sizes, and compare the DAV download SHA-256 with the source bytes.
 
+## ownCloud Android 5.0.0 on Android 12 (2026-12-18)
+
+Tested the installed `com.owncloud.android` release (version code 50000000, build `cfaaa3151`) on a PFVM10 via ADB. The staging custom domain served the Worker with SQLite Durable Objects and a dedicated Google Drive folder. The browser handled Cloudflare Access. Evidence below combines the device UI, sanitized Worker request summaries and independent reads via the generic WebDAV mount.
+
+| Journey | Observed result |
+| --- | --- |
+| Sign in | WebFinger `404`, status `200`, anonymous `PROPFIND /remote.php/dav/files/` `401`, OIDC discovery `200`, browser authorization `302` with PKCE S256 and `oc://android.owncloud.com`, token exchange `200`. The app opened the file list and retained the account across a cold start. |
+| Space discovery | OCS v2 user and capabilities JSON and Graph `/me/drives` returned `200`. The app also requested `/graph/v1.0/me` repeatedly and received `404`. [The client falls back to an empty user ID and group list](https://github.com/owncloud/android/blob/v5.0.0/owncloudDomain/src/main/java/com/owncloud/android/domain/spaces/usecases/RefreshSpacesFromServerAsyncUseCase.kt). No group or project-space behavior was verified. |
+| Folder listing | Before the fix, `PROPFIND` returned `207` but the client showed an empty list. Device logs showed `NumberFormatException` parsing an ISO creation date. Omitting `DAV:creationdate` restored the listing. The [Android parser](https://github.com/owncloud/android/blob/v5.0.0/owncloudComLibrary/src/main/java/com/owncloud/android/lib/resources/files/RemoteFile.kt#L111-L113) calls `toLong()` on that value. The Worker now [selects properties by mount](webdav-behavior.md#drive-backed-live-properties) for all clients. |
+| Cross-client read and write | The [opt-in Android suite](../test/e2e/AGENTS.md#live-owncloud-android) drives the phone to create a folder, writes `Android 你好 #1.txt` through WebDAV, then checks the displayed contents before and after a same-length overwrite. |
+| Folder search | Entering `Android` in the test folder narrowed three files to the two matching names. No `REPORT` was observed, so this verifies only in-folder filtering. |
+| Available offline | Marked a text file for offline use, verified the completed download in the Offline tab, then overwrote it through WebDAV. Opening it there while connected displayed the new-version notice and the replacement text. The device remained online. |
+| In-app upload | Selected a generated 12,582,969-byte file via the Android file picker. A single `PUT` to the personal Space returned `201`. The WebDAV download returned `200` with identical length and SHA-256. The [Android 5.0.0 upload paths](probes/2026-12-22/android/README.md#upload-protocol) implement ordinary PUT and legacy DAV chunking. The picker’s Recent list did not consistently expose newly staged files, so this check remains manual. |
+| Image | The Space preview request for a PNG with `preview=1`, `x=256` and `y=256` returned `200`. Opening the image fetched the original with `200` and displayed it correctly. |
+| File operations | Folder creation, rename and copying the text file into the renamed folder returned `201` for `MKCOL`, `MOVE` and `COPY`. The copy read back with the original text. Deleting the nonempty folder returned `204` and removed it from the list. |
+
+**Reopening updated text.** On two runs the first tap after a same-length overwrite left the device on file details or an empty list titled with the filename. A separate manual run with an ASCII filename reproduced the empty view. Both depth-zero and directory DAV responses still reported `text/plain`, and a direct GET returned the new bytes. Returning to the parent and opening the file again displayed the new text. The device test allows one such reopen and requires the replacement body. The [reference comparison](probes/2026-12-22/android/README.md) reproduced both views on official oCIS, including the empty view after a size change.
+
+**Incoming Android shares, retested 2026-12-22.** Selecting a staging subfolder in the Android share picker previously crashed `ReceiveExternalFilesActivity`. The [reference comparison](probes/2026-12-22/android/README.md#incoming-android-shares) isolated the missing `files_sharing.search_min_length` field. After deploying the fix, staging returned the integer `3` in JSON and the corresponding element in XML on both OCS versions. The [device regression test](../test/e2e/owncloud-android.e2e.test.ts) sent text via `ACTION_SEND`, selected the personal Space and a new subfolder, and verified the uploaded contents through WebDAV. Sharing with users and public links remained disabled.
+
+### Creation time by mount (2026-12-22)
+
+A staging probe read the same Drive file through the configured generic mount and all four oCIS routes. Explicit `PROPFIND` requests with the Android 5.0.0 and generic User-Agent strings returned identical property statuses on each route. The generic mount returned `DAV:creationdate` matching `G:createdTime`. The oCIS routes returned a `404` propstat for `DAV:creationdate` and omitted it from `allprop` and `Prefer: return=minimal` responses. Both Space search `REPORT` routes omitted it too. All 22 responses preserved the same `G:createdTime` and `DAV:getlastmodified` values.
+
+The Android 5.0.0 device suite passed against this deployment in 126 seconds. It created a folder through the app and verified both revisions of the text file in the viewer. The suite still permits one reopen after an overwrite.
+
 ## Remaining acceptance gaps and retained artifacts
 
 Open gates tracked in [todo.md](../todo.md#ocis-兼容层实施计划):

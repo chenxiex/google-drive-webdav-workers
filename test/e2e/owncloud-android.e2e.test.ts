@@ -1,0 +1,69 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createLiveSandbox, type LiveSandbox } from './fixtures/live-sandbox';
+import { back, createFolder, openItem, refreshFiles, shareTextToFolder, waitFor } from './fixtures/owncloud-android';
+
+describe.skipIf(process.env.LIVE_OWNCLOUD_ANDROID !== '1')('ownCloud Android against staging', () => {
+    let sandbox: LiveSandbox;
+
+    beforeAll(async () => {
+        if (!process.env.LIVE_WEBDAV_URL?.startsWith('https://')) {
+            throw new Error('Set LIVE_WEBDAV_URL to the staging HTTPS origin used by ownCloud Android.');
+        }
+        sandbox = await createLiveSandbox();
+    }, 60_000);
+
+    afterAll(async () => {
+        await sandbox?.cleanup();
+    }, 60_000);
+
+    it('shares text through ACTION_SEND into a personal Space subfolder', async () => {
+        await refreshFiles();
+        await waitFor('the new sandbox', node => node.id === 'Filename' && node.text === sandbox.sandboxName);
+        const { name, content } = await shareTextToFolder(sandbox.sandboxName);
+        await openItem(sandbox.sandboxName);
+        await waitFor('the uploaded text file', node => node.id === 'Filename' && node.text === name);
+        await back();
+
+        const result = await sandbox.request({ method: 'GET', url: sandbox.fileUrl(name) });
+        expect(result.status).toBe(200);
+        expect(result.bodyText).toBe(content);
+    }, 240_000);
+
+    it('creates a folder on Android and opens both revisions of a WebDAV file', async () => {
+        await refreshFiles();
+        await openItem(sandbox.sandboxName);
+        const folder = await createFolder(sandbox.sandboxName);
+
+        const name = 'Android 你好 #1.txt';
+        for (const [revision, status] of [['v1', 201], ['v2', 204]] as const) {
+            // Same length and path, different bytes. The viewer must not reuse stale content.
+            const content = `ownCloud ${sandbox.sandboxName} ${revision}`;
+            const put = await sandbox.request({
+                method: 'PUT',
+                url: sandbox.fileUrl(folder + '/' + encodeURIComponent(name)),
+                headers: { 'Content-Type': 'text/plain' },
+                bodyBuffer: Buffer.from(content),
+            });
+            expect(put.status).toBe(status);
+
+            if (revision === 'v1') await openItem(folder);
+            else await refreshFiles();
+            await openItem(name);
+            if (revision === 'v2') {
+                // 5.0.0 can stop on details or an empty list while replacing the local copy.
+                // Reopen once from that state. Never accept a screen showing the old text.
+                const view = await waitFor('the replacement file view', node =>
+                    node.id === 'list_empty_dataset_title' || node.id === 'fileDetailsLayout' || node.id === 'text_preview'
+                    || node.text?.trim() === content);
+                if (view.id === 'list_empty_dataset_title' || view.id === 'fileDetailsLayout') {
+                    await back();
+                    await openItem(name);
+                }
+            }
+            await waitFor(`the downloaded ${revision} text`, node => node.text?.trim() === content);
+            await back();
+        }
+        await back();
+        await back();
+    }, 300_000);
+});

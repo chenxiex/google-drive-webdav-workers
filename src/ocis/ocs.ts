@@ -39,6 +39,8 @@ const CAPABILITIES_DATA = {
         },
         files_sharing: {
             api_enabled: false,
+            // Android requires this integer to parse capabilities even when sharing is disabled.
+            search_min_length: 3,
             resharing: false,
             public: {
                 enabled: false,

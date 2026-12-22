@@ -144,6 +144,7 @@ describe('OCS v1/v2 cloud user and capabilities', () => {
             });
             expect(caps.files_sharing).toEqual({
                 api_enabled: false,
+                search_min_length: 3,
                 resharing: false,
                 public: { enabled: false },
                 user: { profile_picture: false },
@@ -164,6 +165,7 @@ describe('OCS v1/v2 cloud user and capabilities', () => {
             expect(doc.getElementsByTagName('pollinterval')[0]?.textContent).toBe('30000');
             expect(doc.getElementsByTagName('webdav-root')[0]?.textContent).toBe('webdav');
             expect(doc.getElementsByTagName('max_chunk_size')[0]?.textContent).toBe('10485760');
+            expect(doc.getElementsByTagName('files_sharing')[0]?.getElementsByTagName('search_min_length')[0]?.textContent).toBe('3');
             expect(doc.getElementsByTagName('projects')[0]?.textContent).toBe('false');
             expect(doc.getElementsByTagName('reports')[0]?.getElementsByTagName('element')[0]?.textContent).toBe('search-files');
             expect(Array.from(doc.getElementsByTagName('supportedTypes')[0]!.getElementsByTagName('element')).map(n => n.textContent))

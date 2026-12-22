@@ -4,7 +4,7 @@ import { StatusError, errorStatus, escapeXml, formatDavHref } from '../http';
 import { hasHttpPreconditions } from '../http-preconditions';
 import { PERSONAL_SPACE_NAME, personalSpaceId } from '../ocis/profile';
 import { UPLOAD_FILE_PERM } from '../tus/protocol';
-import { type DavMount } from './mount';
+import { type DavMount, type DavMountKind } from './mount';
 import { checkWritePreconditions } from './preconditions';
 import { DavProperty, key as propertyKey, parseFind, parsePatch, propertyNameXml, readDeadProperties, writeDeadProperties } from './property-xml';
 
@@ -213,6 +213,7 @@ function fileChecksums(file: any): string | undefined {
 export function davProperties(
     file: any,
     options: {
+        mountKind: DavMountKind;
         spaceId: string;
         isRoot: boolean;
         quota?: { used: string; available?: string };
@@ -238,7 +239,8 @@ export function davProperties(
     const etag = folder ? (options.folderEtagOverride ?? fileEtag(file)) : fileEtag(file);
     if (etag) add('getetag', etag);
     if (file.modifiedTime) add('getlastmodified', new Date(file.modifiedTime).toUTCString());
-    if (file.createdTime) add('creationdate', file.createdTime);
+    // oCIS leaves DAV:creationdate undefined. Drive's createdTime is available on every mount.
+    if (options.mountKind === 'generic' && file.createdTime) add('creationdate', file.createdTime);
     // Keep the existing empty lock capability element (Class 1, no locks).
     result.set(propertyKey({ namespace: DAV_NAMESPACE, name: 'supportedlock' }), { namespace: DAV_NAMESPACE, name: 'supportedlock', xml: `<${davPrefix}:supportedlock/>` });
     if (options.quota) {
@@ -307,6 +309,7 @@ export async function handlePropfind(drive: DriveClient, request: Request, mount
     const quota = metadata.mimeType === FOLDER_MIME && depth === '0' && fpath === '/' ? await drive.getQuota() : undefined;
     const responses = files.map((file, index) => {
         const properties = davProperties(file, {
+            mountKind: mount.kind,
             spaceId,
             isRoot: index === 0 && fpath === '/',
             quota: index === 0 ? quota : undefined,

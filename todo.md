@@ -72,7 +72,7 @@
 
 设计文档：[协议边界](docs/ocis-compatibility.md)。参考探测证据：[探测报告](docs/ocis-probe-report.md)；锁定源码合同与 fixtures：[客户端合同](docs/ocis-client-contracts.json)。
 
-目标客户端：ownCloud Desktop 7.1.1（Linux/Windows）、rclone 1.76.0（兼容参照 Cyberduck CLI 9.6.0、ownCloud CLI 6.0.3）。
+目标客户端：ownCloud Desktop 7.1.1（Linux/Windows）、ownCloud Android 5.0.0、rclone 1.76.0（兼容参照 Cyberduck CLI 9.6.0、ownCloud CLI 6.0.3）。
 
 - [x] **OC-02：基于锁定源码与上游测试核定目标客户端协议合同与精确 fixtures**
   - 已完成 `owncloud/client@9525d7331115d04ab0dd7646db3d0c084c7a1599`（含 `OAIDrive.cpp`）的定向源码及上游单测 fixtures 审计，消除无 GUI 沙箱阻塞，结果固化至 [docs/ocis-client-contracts.json](docs/ocis-client-contracts.json)、[docs/ocis-compatibility.md](docs/ocis-compatibility.md) 与 [docs/ocis-probe-report.md](docs/ocis-probe-report.md)；真机运行时抓包与浏览器交互验证已并入 `OC-10` Staging 联调。
@@ -114,6 +114,10 @@
   - [Worker 故障测试](test/worker/tus.test.ts) 覆盖 Drive 已接收数据或已提交文件后响应丢失、客户端确认丢失、offset 冲突、部分确认及限流。验证 `HEAD` 与 Drive `Range` 恢复到正确偏移、按不同块大小续传、已确认字节不重发，并通过 DAV 下载校验 SHA-256。Drive 已提交但响应体中断时，保留会话供 `HEAD` 重新获取提交结果。
 
 - [ ] **OC-10：多端实机同步与真实部署验收**
+  - [x] ownCloud Android 5.0.0（Android 12）已实测浏览器登录、目录刷新、建目录、下载、应用内上传、图片预览、重命名、复制和删除。见[实机报告](docs/ocis-probe-report.md#owncloud-android-500-on-android-12-2026-12-18)和[真机 E2E](test/e2e/AGENTS.md#live-owncloud-android)。
+  - [x] OCS v1/v2 已补齐 `files_sharing.search_min_length: 3`，分享 API 和公开链接保持关闭。Android 真机 E2E 已通过系统分享入口选择个人空间子目录、上传文本并经 WebDAV 回读核对。见[对照记录](docs/probes/2026-12-22/android/README.md)。
+  - [x] 已在官方 oCIS 8.2.4 上复现 Android 同步期间首次打开文本停在详情或空目录的问题，文件长度变化时也可触发。跟踪 [owncloud/android#4761](https://github.com/owncloud/android/issues/4761)。
+  - [x] 已核对 Android 5.0.0 的[上传路径](docs/probes/2026-12-22/android/README.md#upload-protocol)。客户端未实现 TUS，当前走普通 `PUT`，受单次请求入口上限约束。
   - 通过 Staging Worker + `wrangler tail`/脱敏日志完成 Linux/Windows Desktop 7.1.1 双向同步（含单实例 WebFinger `404` 回退、实际 OAuth 回环、轮询节奏与 VFS），保留 rclone 回归。
   - 在真实部署的 Cloudflare 环境中实测超过单次入口上限的大文件上传及 DO 请求/存储成本。
 

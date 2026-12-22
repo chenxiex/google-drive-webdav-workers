@@ -16,6 +16,20 @@ All tests under `test/e2e/` are **opt-in** and excluded from the default offline
   - Enabled explicitly with `LIVE_RCLONE=1`. Requires `LIVE_WEBDAV_URL` in the environment and `RCLONE_BIN` pointing to exactly rclone `v1.76.0`.
   - Uses `vendor=infinitescale` under the configured generic `WEBDAV_PATH`, with the shared live sandbox credentials and optional `X-Dev-Gate` header. Validates downloaded TUS bytes, Drive SHA-1 and mtime. The live HTTP suite provides streaming `PUT` acceptance.
 
+### Live ownCloud Android
+
+Use a dedicated, unlocked Android device with USB debugging authorized and ownCloud 5.0.0 (`com.owncloud.android`) installed. Set `ANDROID_SERIAL` when more than one device is connected. The app must be able to reach the staging origin directly. It cannot add the fixture's `X-Dev-Gate` header.
+
+1. Deploy staging and sync secrets as described below. Keep the Access policy on `/oauth/authorize`.
+2. If staging overrides `OIDC_CLIENTS`, include `owncloud-android`. In ownCloud, enter the HTTPS origin without the DAV path. Complete Access in the browser, accept the return to ownCloud and open the personal file list. Dismiss any first-run dialogs. The signed-in account and the Basic Auth fixture must see the same isolated `ROOT_ID`.
+3. Leave the list at the top with the screen on. Run the following command without interacting with the phone.
+
+```bash
+LIVE_OWNCLOUD_ANDROID=1 LIVE_WEBDAV_URL=https://<staging-host> pnpm test:e2e test/e2e/owncloud-android.e2e.test.ts
+```
+
+The suite uses ADB and UI Automator. The `ACTION_SEND` case shares generated text into the sandbox through the personal Space picker, then reads the uploaded file back over WebDAV. The second case creates a folder in ownCloud, writes a text file there through the generic WebDAV mount and checks the Android text viewer before and after a same-length overwrite. If the first tap after replacement opens details or an empty view, it returns to the list and opens the file once more. See the [device report](../../docs/ocis-probe-report.md#owncloud-android-500-on-android-12-2026-12-18) for the observed limitation. Teardown trashes the sandbox. Sign out of the temporary account and tear down staging after verification.
+
 ---
 
 ## Staging Worker Workflow
@@ -79,6 +93,7 @@ pnpm exec wrangler delete -c wrangler.staging.jsonc --force
 | `LIVE_TUS_MB` | `12` | Total TUS multi-chunk upload size in MiB |
 | `LIVE_TUS_CHUNK_MB` | `4` | Per-`PATCH` TUS chunk size in MiB |
 | `RCLONE_BIN` | Required for selected rclone suites | Path to an exact rclone `v1.76.0` binary |
+| `LIVE_OWNCLOUD_ANDROID` | unset (`1` to enable) | Run the installed Android app against the live sandbox |
 | `LIVE_RCLONE` | unset (`1` to enable) | Explicitly enables the live rclone suite |
 | `LIVE_RCLONE_MB` | `12`, or `LIVE_RCLONE_INGRESS_MB + 10` | Live rclone payload size in MiB, required to exceed 10 MiB and any supplied ingress limit |
 | `LIVE_RCLONE_INGRESS_MB` | Optional | Confirmed deployed per-request ingress limit in MiB, used to validate payload size for OC-10 |

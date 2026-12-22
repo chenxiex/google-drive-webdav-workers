@@ -66,6 +66,8 @@ Security and token simplifications:
 
 Set `files_sharing.api_enabled = false` and `files_sharing.public.enabled = false` (Desktop defaults both to `true` when omitted), set `files_sharing.user.profile_picture = false`, disable versioning/undelete, omit `notifications` and unsupported `app_providers`/`archivers`, and omit lock capabilities. Enable `spaces.enabled = true`, `spaces.version = "1.0.0"` (required by Desktop `SpaceSupport::isValid()`), and `spaces.projects = false`, and include `ocs.data.version`. Set `core.pollinterval` to **`30000`** (milliseconds = 30 s, `#12`), matching Desktop 7.1.1's millisecond parsing (Desktop `SpacesManager` also polls `/graph/v1.0/me/drives` every 30 s).
 
+Keep `files_sharing.search_min_length` at the oCIS default of `3`. [Android requires this integer](probes/2026-12-22/android/README.md#incoming-android-shares) even when the sharing API is disabled.
+
 TUS capabilities under `files.tus_support`:
 
 ```json
@@ -88,8 +90,9 @@ TUS capabilities under `files.tus_support`:
 Retain DAV XML namespaces/escaping, `207` propstat grouping (`404` propstat for unknown properties), `Content-Type: application/xml; charset=utf-8` on `PROPFIND` responses (verified verbatim by Desktop `discoveryphase.cpp`), and `Depth: 0`/`1` only. Never mask failed or partial Drive listings as empty directories.
 
 Required property surface:
-- `DAV:`: `displayname`, `resourcetype`, `getcontenttype`, `getcontentlength`, `getlastmodified`, `creationdate`, `getetag`
+- `DAV:`: `displayname`, `resourcetype`, `getcontenttype`, `getcontentlength`, `getlastmodified`, `getetag`
 - `http://owncloud.org/ns`: `id`, `fileid`, `spaceid`, `file-parent`, `name`, `permissions` (non-empty using Desktop `" WDNVCKRSMmz"` flags, e.g. `RDNVW` / `RDNVCK` / `R`), `checksums`, `size`, `has-preview` (`"1"` or `"0"`)
+- The oCIS mounts omit `DAV:creationdate`. The [generic WebDAV mount](webdav-behavior.md#drive-backed-live-properties) exposes it, and all mounts expose `{urn:google:drive}createdTime` when available.
 - Optional (return `404` when unsupported): `share-types`, `privatelink`, `downloadURL`, `dDC`, root `data-fingerprint`
 - Use `oc:size` on collections rather than `d:getcontentlength` (do not invent recursive totals). Map `oc:id` and `oc:fileid` to stable Drive IDs that survive rename/move, and reflect actual writable permissions.
 - Support `Prefer: return=minimal` by omitting `404` propstat entries and returning `Preference-Applied: return=minimal`.

@@ -11,7 +11,7 @@ const DAV = 'DAV:';
 const OC = 'http://owncloud.org/ns';
 const sha1Hex = (data: Uint8Array) => createHash('sha1').update(data).digest('hex');
 const xml = (text: string) => new DOMParser().parseFromString(text, 'application/xml');
-const propValue = (doc: Document, ns: string, name: string) => doc.getElementsByTagNameNS(ns, name)[0]?.textContent;
+const propValue = (doc: Document | Element, ns: string, name: string) => doc.getElementsByTagNameNS(ns, name)[0]?.textContent;
 
 let signingKey: string;
 let drive: MockDrive;
@@ -73,7 +73,7 @@ async function issueBearerToken(bindings: Env): Promise<string> {
     return (await response.json<{ accessToken: string }>()).accessToken;
 }
 
-function propStatus(doc: Document, ns: string, name: string): string | null | undefined {
+function propStatus(doc: Document | Element, ns: string, name: string): string | null | undefined {
     const node = doc.getElementsByTagNameNS(ns, name)[0];
     const propstat = node?.parentNode?.parentNode;
     if (!propstat) return undefined;
@@ -288,6 +288,53 @@ describe('OC-07 auth gates, mount isolation, and single-pass decoding', () => {
 });
 
 describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth checks', () => {
+    const android = 'Mozilla/5.0 (Android) ownCloud-android/5.0.0';
+    it.each([
+        { path: '/webdav/', generic: true, userAgent: android },
+        { path: '/custom-dav/', generic: true, basePath: '/custom-dav/' },
+        { path: '/dav/spaces/personal$root/', generic: false },
+        { path: '/remote.php/dav/spaces/personal$root/', generic: false, userAgent: android },
+        { path: '/remote.php/webdav/', generic: false },
+        { path: '/remote.php/dav/files/test/', generic: false },
+    ])('serves creation times by mount on $path', async ({ path, generic, basePath, userAgent }) => {
+        const bindings = basePath ? { ...env, WEBDAV_PATH: basePath } : env;
+        const response = await invokeWorker(bindings, path, {
+            method: 'PROPFIND',
+            headers: { ...AUTH, Depth: '1', ...(userAgent ? { 'User-Agent': userAgent } : {}) },
+            body: '<D:propfind xmlns:D="DAV:" xmlns:G="urn:google:drive"><D:prop><D:creationdate/><D:getlastmodified/><G:createdTime/></D:prop></D:propfind>',
+        });
+        expect(response.status).toBe(207);
+        const doc = xml(await response.text());
+        const responses = Array.from(doc.getElementsByTagNameNS(DAV, 'response'));
+        expect(responses).toHaveLength(3);
+        for (const resource of responses) {
+            expect(propStatus(resource, DAV, 'creationdate')).toBe(generic ? 'HTTP/1.1 200 OK' : 'HTTP/1.1 404 Not Found');
+            if (generic) expect(propValue(resource, DAV, 'creationdate')).toBe('2024-01-01T00:00:00.000Z');
+            expect(propStatus(resource, DAV, 'getlastmodified')).toBe('HTTP/1.1 200 OK');
+            expect(propValue(resource, DAV, 'getlastmodified')).toBe('Mon, 01 Jan 2024 00:00:00 GMT');
+            expect(propStatus(resource, 'urn:google:drive', 'createdTime')).toBe('HTTP/1.1 200 OK');
+            expect(propValue(resource, 'urn:google:drive', 'createdTime')).toBe('2024-01-01T00:00:00.000Z');
+        }
+    });
+
+    it.each([
+        { mode: 'allprop', body: '<D:allprop/>', prefer: '' },
+        { mode: 'propname', body: '<D:propname/>', prefer: '' },
+        { mode: 'minimal', body: '<D:prop><D:creationdate/><D:getlastmodified/><G:createdTime/></D:prop>', prefer: 'return=minimal' },
+    ])('omits unavailable creationdate from oCIS $mode responses', async ({ body, prefer }) => {
+        const response = await invokeWorker(env, '/dav/spaces/personal$root/', {
+            method: 'PROPFIND',
+            headers: { ...AUTH, Depth: '0', ...(prefer ? { Prefer: prefer } : {}) },
+            body: `<D:propfind xmlns:D="DAV:" xmlns:G="urn:google:drive">${body}</D:propfind>`,
+        });
+        expect(response.status).toBe(207);
+        const doc = xml(await response.text());
+        expect(doc.getElementsByTagNameNS(DAV, 'creationdate')).toHaveLength(0);
+        expect(doc.getElementsByTagNameNS(DAV, 'getlastmodified')).toHaveLength(1);
+        expect(doc.getElementsByTagNameNS('urn:google:drive', 'createdTime')).toHaveLength(1);
+        if (prefer) expect(response.headers.get('Preference-Applied')).toBe(prefer);
+    });
+
     it('emits Desktop and Android oc:* properties, stabilizes oc:id across MOVE, and enforces root/read-only rules', async () => {
         drive.add({ id: 'custom-root', name: 'Workspace', mimeType: FOLDER, parents: ['outside-parent'] });
         drive.add({ id: 'child-dir', name: 'sub', mimeType: FOLDER, parents: ['custom-root'] });

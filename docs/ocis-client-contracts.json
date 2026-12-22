@@ -239,6 +239,7 @@
                 },
                 "files_sharing": {
                   "api_enabled": false,
+                  "search_min_length": 3,
                   "resharing": false,
                   "public": {
                     "enabled": false

@@ -62,7 +62,7 @@ describe('oCIS Drive search', () => {
         await warmIndex();
         const candidate = (id: string, name: string, parent: string, mimeType = 'text/plain'): DriveFile => ({
             id, name, parents: [parent], mimeType, size: '123', version: '7',
-            modifiedTime: '2026-12-01T12:00:00Z',
+            modifiedTime: '2026-12-01T12:00:00Z', createdTime: '2026-11-01T10:00:00Z',
         });
         const pages = [
             {
@@ -120,6 +120,9 @@ describe('oCIS Drive search', () => {
             'result-one', 'result-two', 'result-folder',
         ]);
         expect(results.every(result => result.getElementsByTagNameNS(OC, 'spaceid')[0]?.textContent === 'personal$mount-root')).toBe(true);
+        expect(document.getElementsByTagNameNS(DAV, 'creationdate')).toHaveLength(0);
+        expect(results[0].getElementsByTagNameNS('urn:google:drive', 'createdTime')[0]?.textContent).toBe('2026-11-01T10:00:00Z');
+        expect(results[0].getElementsByTagNameNS(DAV, 'getlastmodified')[0]?.textContent).toBe('Tue, 01 Dec 2026 12:00:00 GMT');
         expect(results[0].getElementsByTagNameNS(DAV, 'getcontentlength')[0]?.textContent).toBe('123');
         expect(results[0].getElementsByTagNameNS(DAV, 'getetag')[0]?.textContent).toBe('"result-one-7"');
         expect(results[2].getElementsByTagNameNS(DAV, 'getetag')[0]?.textContent).toMatch(/^"result-folder-[0-9a-f]{8}-\d+"$/);
@@ -148,6 +151,7 @@ describe('oCIS Drive search', () => {
             parents: ['level-three'],
             size: String(content.length),
             version: '1',
+            createdTime: '2026-11-01T10:00:00Z',
         };
         fixture.drive.add({ ...file, content: new TextEncoder().encode(content) });
         await warmIndex();
@@ -171,6 +175,8 @@ describe('oCIS Drive search', () => {
         const result = document.getElementsByTagName('d:response')[0];
         const href = result?.getElementsByTagName('d:href')[0]?.textContent;
         expect(href).toBe('/remote.php/dav/spaces/personal$mount-root/One%20%26%20two/%E4%B8%AD%E6%96%87/100%25/report%20%23.txt');
+        expect(document.getElementsByTagNameNS(DAV, 'creationdate')).toHaveLength(0);
+        expect(result?.getElementsByTagNameNS('urn:google:drive', 'createdTime')[0]?.textContent).toBe('2026-11-01T10:00:00Z');
         expect(result?.getElementsByTagName('d:getcontentlength')[0]?.textContent).toBe(String(content.length));
         expect(result?.getElementsByTagName('d:status')[0]?.textContent).toBe('HTTP/1.1 200 OK');
 

@@ -1,9 +1,10 @@
 import { type RuntimeConfig, resolvePublicOrigin } from '../config';
 import { StatusError } from '../http';
 import {
+    type OAuthClients,
     SUPPORTED_SCOPES,
     authenticateTokenClient,
-    getOAuthClient,
+    isAllowedRedirectUri,
     normalizeRequestedScopes,
 } from './clients';
 import {
@@ -142,7 +143,7 @@ export async function handleAuthorize(request: Request, env: Env, config: Runtim
     if (request.method.toUpperCase() !== 'GET') {
         return methodNotAllowed('GET');
     }
-    resolvePublicOrigin(request, config, OIDC_HTTPS_ERROR);
+    const origin = resolvePublicOrigin(request, config, OIDC_HTTPS_ERROR);
 
     const assertion = request.headers.get('Cf-Access-Jwt-Assertion') || '';
     let identity;
@@ -162,8 +163,8 @@ export async function handleAuthorize(request: Request, env: Env, config: Runtim
     if (clientParam.duplicate || redirectParam.duplicate || !clientParam.value || !redirectParam.value) {
         return noStoreJson({ error: 'invalid_request', error_description: 'Missing or duplicate client_id or redirect_uri' }, 400);
     }
-    const client = getOAuthClient(clientParam.value);
-    if (!client || !client.isAllowedRedirectUri(redirectParam.value)) {
+    const client = config.oidc!.clients.get(clientParam.value);
+    if (!client || !isAllowedRedirectUri(client, redirectParam.value, origin)) {
         return noStoreJson({ error: 'invalid_request', error_description: 'Client or redirect_uri is not allowlisted' }, 400);
     }
     const redirectUri = redirectParam.value;
@@ -265,7 +266,7 @@ export async function handleToken(request: Request, env: Env, config: RuntimeCon
         return noStoreJson({ error: 'invalid_request', error_description: 'Expected application/x-www-form-urlencoded' }, 400);
     }
 
-    const auth = authenticateTokenClient(request, params);
+    const auth = authenticateTokenClient(request, params, config.oidc!.clients);
     if (!auth.ok) {
         const extraHeaders = auth.status === 401 && auth.basicAttempted
             ? { 'WWW-Authenticate': `Basic realm="${origin}"` }
@@ -309,6 +310,7 @@ export async function handleToken(request: Request, env: Env, config: RuntimeCon
 
         if (
             record.clientId !== auth.client.clientId
+            || !isAllowedRedirectUri(auth.client, redirectUri, origin)
             || record.redirectUri !== redirectUri
             || !isValidCodeVerifier(codeVerifier)
             || !(await verifyPkceS256(codeVerifier, record.codeChallenge))
@@ -433,7 +435,7 @@ export async function handleRevoke(request: Request, env: Env, config: RuntimeCo
         return noStoreJson({ error: 'invalid_request', error_description: 'Expected application/x-www-form-urlencoded' }, 400);
     }
 
-    const auth = authenticateTokenClient(request, params);
+    const auth = authenticateTokenClient(request, params, config.oidc!.clients);
     if (!auth.ok) {
         const extraHeaders = auth.status === 401 && auth.basicAttempted
             ? { 'WWW-Authenticate': `Basic realm="${origin}"` }
@@ -483,7 +485,7 @@ export function extractBearerToken(request: Request): { present: boolean; token:
     return { present: true, token };
 }
 
-export async function introspectBearerToken(token: string, env: Env): Promise<BearerPrincipal | null> {
+export async function introspectBearerToken(token: string, env: Env, clients: OAuthClients): Promise<BearerPrincipal | null> {
     if (!token) return null;
     const store = getAuthStore(env);
     const res = await store.fetch('https://auth.internal/tokens/introspect', {
@@ -495,7 +497,8 @@ export async function introspectBearerToken(token: string, env: Env): Promise<Be
         await res.body?.cancel();
         return null;
     }
-    return await res.json<BearerPrincipal>();
+    const principal = await res.json<BearerPrincipal>();
+    return clients.has(principal.clientId) ? principal : null;
 }
 
 export async function handleUserInfo(request: Request, env: Env, config: RuntimeConfig): Promise<Response> {
@@ -512,7 +515,7 @@ export async function handleUserInfo(request: Request, env: Env, config: Runtime
             { 'WWW-Authenticate': `Bearer realm="${origin}"` },
         );
     }
-    const principal = bearer.token ? await introspectBearerToken(bearer.token, env) : null;
+    const principal = bearer.token ? await introspectBearerToken(bearer.token, env, config.oidc!.clients) : null;
     if (!principal) {
         return noStoreJson(
             { error: 'invalid_token', error_description: 'Bearer token is invalid or expired' },

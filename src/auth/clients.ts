@@ -1,46 +1,87 @@
+import { StatusError } from '../http';
 import { timingSafeEqual } from './basic';
+import presets from './client-presets.json';
 
 export interface OAuthClient {
     readonly clientId: string;
     readonly clientSecret: string | null;
-    readonly isPublic: boolean;
-    isAllowedRedirectUri(uri: string): boolean;
+    readonly redirectUris: readonly string[];
 }
 
 export const SUPPORTED_SCOPES = ['openid', 'offline_access', 'email', 'profile'] as const;
 
 const SUPPORTED_SCOPE_SET = new Set<string>(SUPPORTED_SCOPES);
 const SCOPE_TOKEN_RE = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
-const LOOPBACK_REDIRECT_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):(\d{1,5})\/?$/;
+const LOOPBACK_REDIRECT_RE = /^http:\/\/(127\.0\.0\.1|localhost):(\d{1,5})\/?$/;
+const LOOPBACK_TEMPLATE_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):\{port\}$/;
 
-const DESKTOP_CLIENT: OAuthClient = {
-    clientId: 'xdXOt13JKxym1B1QcEncf2XDkLAexMBFwiT9j6EfhhHFJhs2KM9jbjTmf8JBXE69',
-    clientSecret: 'UBntmLjC2yYCeHwsyj73Uwo9TAaecAetRwMw0xYcvNL9yRdLSUi0hUAHfvCHFeFh',
-    isPublic: false,
-    isAllowedRedirectUri(uri: string): boolean {
-        const match = LOOPBACK_REDIRECT_RE.exec(uri);
-        if (!match) return false;
-        const port = Number(match[1]);
-        return port >= 1 && port <= 65535;
-    },
-};
+export type OAuthClients = ReadonlyMap<string, OAuthClient>;
 
-const ANDROID_CLIENT: OAuthClient = {
-    clientId: 'OpenCloudAndroid',
-    clientSecret: null,
-    isPublic: true,
-    isAllowedRedirectUri(uri: string): boolean {
-        return uri === 'oc://android.opencloud.eu';
-    },
-};
+function validRedirect(value: unknown): value is string {
+    if (typeof value !== 'string' || /[\s\x00-\x1f\x7f#*\\]/u.test(value)) return false;
+    if (LOOPBACK_TEMPLATE_RE.test(value)) return true;
+    if (/[{}]/.test(value)) return false;
+    // A single leading slash denotes a callback on the HTTPS issuer itself.
+    if (value.startsWith('/')) return !value.startsWith('//');
+    const url = URL.parse(value);
+    if (!url || url.username || url.password) return false;
+    if (url.protocol === 'https:') return /^https:\/\/[^/]/i.test(value);
+    if (url.protocol === 'http:') {
+        return /^http:\/\/(?:127\.0\.0\.1|localhost):\d{1,5}(?:[/?]|$)/.test(value) && url.port !== '0';
+    }
+    // Native callbacks use a private scheme with an authority or a reverse-domain scheme.
+    if (['javascript:', 'data:', 'file:', 'blob:', 'vbscript:', 'ftp:', 'ws:', 'wss:'].includes(url.protocol)) return false;
+    return !!url.hostname || /^[a-z][a-z0-9+.-]*\.[a-z0-9-]+:\/[^/]/i.test(value);
+}
 
-const ALLOWLISTED_CLIENTS = new Map<string, OAuthClient>([
-    [DESKTOP_CLIENT.clientId, DESKTOP_CLIENT],
-    [ANDROID_CLIENT.clientId, ANDROID_CLIENT],
-]);
+function invalidClients(): never {
+    // Never surface JSON.parse errors or values from a binding containing credentials.
+    throw new StatusError('Server not configured: invalid OIDC_CLIENTS', 500);
+}
 
-export function getOAuthClient(clientId: string): OAuthClient | undefined {
-    return ALLOWLISTED_CLIENTS.get(clientId);
+function buildRegistry(entries: unknown): OAuthClients {
+    if (!Array.isArray(entries)) return invalidClients();
+    const clients = new Map<string, OAuthClient>();
+    for (const entry of entries) {
+        const item = typeof entry === 'string' && Object.hasOwn(presets, entry)
+            ? presets[entry as keyof typeof presets] : entry;
+        if (!item || typeof item !== 'object' || Array.isArray(item)
+            || Object.keys(item).some(key => !['client_id', 'client_secret', 'redirect_uris'].includes(key))) {
+            return invalidClients();
+        }
+        const { client_id: clientId, client_secret: clientSecret, redirect_uris: redirectUris } = item;
+        if (typeof clientId !== 'string' || !/^[\x21-\x7e]+$/.test(clientId) || clients.has(clientId)
+            || (clientSecret !== undefined && (typeof clientSecret !== 'string' || !clientSecret.trim()))
+            || !Array.isArray(redirectUris) || !redirectUris.length || !redirectUris.every(validRedirect)) {
+            return invalidClients();
+        }
+        clients.set(clientId, { clientId, clientSecret: clientSecret ?? null, redirectUris });
+    }
+    return clients;
+}
+
+const defaultClients = buildRegistry(Object.values(presets));
+
+export function resolveOAuthClients(raw?: string): OAuthClients {
+    if (raw === undefined) return defaultClients;
+    let entries: unknown;
+    try {
+        entries = JSON.parse(raw);
+    } catch {
+        return invalidClients();
+    }
+    return buildRegistry(entries);
+}
+
+export function isAllowedRedirectUri(client: OAuthClient, uri: string, origin: string): boolean {
+    return client.redirectUris.some(registered => {
+        if (LOOPBACK_TEMPLATE_RE.test(registered)) {
+            const match = LOOPBACK_REDIRECT_RE.exec(uri);
+            return !!match && Number(match[2]) >= 1 && Number(match[2]) <= 65535
+                && registered === `http://${match[1]}:{port}`;
+        }
+        return uri === (registered.startsWith('/') ? origin + registered : registered);
+    });
 }
 
 export function normalizeRequestedScopes(rawScope: string | null): string | null {
@@ -111,7 +152,7 @@ function parseBasicClientHeader(header: string): { clientId: string; clientSecre
     }
 }
 
-export function authenticateTokenClient(request: Request, params: URLSearchParams): ClientAuthResult {
+export function authenticateTokenClient(request: Request, params: URLSearchParams, clients: OAuthClients): ClientAuthResult {
     const authHeader = request.headers.get('Authorization');
     const clientIds = params.getAll('client_id');
     const clientSecrets = params.getAll('client_secret');
@@ -131,8 +172,8 @@ export function authenticateTokenClient(request: Request, params: URLSearchParam
         if (params.has('client_id') && params.get('client_id') !== parsed.clientId) {
             return { ok: false, status: 400, error: 'invalid_request', description: 'Mismatched client_id across auth methods', basicAttempted: true };
         }
-        const client = getOAuthClient(parsed.clientId);
-        if (!client || client.isPublic || client.clientSecret === null || !timingSafeEqual(client.clientSecret, parsed.clientSecret)) {
+        const client = clients.get(parsed.clientId);
+        if (!client || client.clientSecret === null || !timingSafeEqual(client.clientSecret, parsed.clientSecret)) {
             return { ok: false, status: 401, error: 'invalid_client', description: 'Client authentication failed', basicAttempted: true };
         }
         return { ok: true, client };
@@ -142,18 +183,18 @@ export function authenticateTokenClient(request: Request, params: URLSearchParam
     if (!clientId) {
         return { ok: false, status: 401, error: 'invalid_client', description: 'Missing client authentication', basicAttempted: false };
     }
-    const client = getOAuthClient(clientId);
+    const client = clients.get(clientId);
     if (!client) {
         return { ok: false, status: 401, error: 'invalid_client', description: 'Unknown client', basicAttempted: false };
     }
     const clientSecret = params.get('client_secret');
-    if (client.isPublic) {
+    if (client.clientSecret === null) {
         if (clientSecret !== null && clientSecret !== '') {
             return { ok: false, status: 401, error: 'invalid_client', description: 'Public client must not send client_secret', basicAttempted: false };
         }
         return { ok: true, client };
     }
-    if (!clientSecret || client.clientSecret === null || !timingSafeEqual(client.clientSecret, clientSecret)) {
+    if (!clientSecret || !timingSafeEqual(client.clientSecret, clientSecret)) {
         return { ok: false, status: 401, error: 'invalid_client', description: 'Client authentication failed', basicAttempted: false };
     }
     return { ok: true, client };

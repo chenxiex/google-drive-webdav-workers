@@ -1,3 +1,4 @@
+import { type OAuthClients, resolveOAuthClients } from './auth/clients';
 import { StatusError } from './http';
 
 export const DEFAULT_WEBDAV_PATH = '/webdav/';
@@ -17,6 +18,7 @@ export interface OidcConfig {
     accessTeamDomain: string;
     signingKey: string;
     signingKid?: string;
+    clients: OAuthClients;
 }
 
 export interface RuntimeConfig {
@@ -60,7 +62,7 @@ function resolveOidcConfig(env?: Partial<Env>): OidcConfig | undefined {
     const signingKey = env?.OIDC_SIGNING_KEY?.trim() || '';
     const signingKid = env?.OIDC_SIGNING_KID?.trim() || '';
 
-    if (!accessAud && !rawTeamDomain && !signingKey && !signingKid) {
+    if (!accessAud && !rawTeamDomain && !signingKey && !signingKid && env?.OIDC_CLIENTS === undefined) {
         return undefined;
     }
 
@@ -73,6 +75,7 @@ function resolveOidcConfig(env?: Partial<Env>): OidcConfig | undefined {
     }
 
     return {
+        clients: resolveOAuthClients(env?.OIDC_CLIENTS),
         accessAud,
         accessTeamDomain: normalizeOrigin(rawTeamDomain, 'CF_ACCESS_TEAM_DOMAIN', true),
         signingKey,

@@ -1,9 +1,10 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import {
     authenticateTokenClient,
-    getOAuthClient,
+    isAllowedRedirectUri,
     isScopeSubset,
     normalizeRequestedScopes,
+    resolveOAuthClients,
 } from '../../src/auth/clients';
 import {
     base64UrlDecode,
@@ -22,8 +23,10 @@ import { generateRsaPair } from '../support/rsa';
 
 const DESKTOP_ID = 'xdXOt13JKxym1B1QcEncf2XDkLAexMBFwiT9j6EfhhHFJhs2KM9jbjTmf8JBXE69';
 const DESKTOP_SECRET = 'UBntmLjC2yYCeHwsyj73Uwo9TAaecAetRwMw0xYcvNL9yRdLSUi0hUAHfvCHFeFh';
-const ANDROID_ID = 'OpenCloudAndroid';
-
+const OPENCLOUD_ANDROID_ID = 'OpenCloudAndroid';
+const OWNCLOUD_ANDROID_ID = 'e4rAsNUSIUs0lF4nbv9FmCeUkTlV9GdgTLDH1b5uie7syb90SzEVrbN7HIpmWJeD';
+const OWNCLOUD_IOS_ID = 'mxd5OQDk6es5LzOzRvidJNfXLUZS2oN3oUFeXPP8LpPrhx3UroJFduGEYIBOxkY1';
+const clients = resolveOAuthClients();
 const encoder = new TextEncoder();
 
 // Signing does not mutate keys, so all scenarios can share the expensive key generation.
@@ -81,6 +84,7 @@ describe('OAuth client allowlist and scopes', () => {
         [DESKTOP_ID, 'http://localhost:8080', true],
         [DESKTOP_ID, 'http://localhost:8080/', true],
         [DESKTOP_ID, 'http://127.0.0.1:0', false],
+        [DESKTOP_ID, 'http://localhost:{port}', false],
         [DESKTOP_ID, 'http://127.0.0.1:65536', false],
         [DESKTOP_ID, 'http://127.0.0.1:8080/cb', false],
         [DESKTOP_ID, 'http://127.0.0.1:8080?x=1', false],
@@ -90,18 +94,53 @@ describe('OAuth client allowlist and scopes', () => {
         [DESKTOP_ID, 'http://127.0.0.2:8080', false],
         [DESKTOP_ID, 'http://localhost.evil.com:8080', false],
         [DESKTOP_ID, 'oc://android.opencloud.eu', false],
-        [ANDROID_ID, 'oc://android.opencloud.eu', true],
-        [ANDROID_ID, 'oc://android.opencloud.eu/', false],
-        [ANDROID_ID, 'oc://android.opencloud.eu/cb', false],
-        [ANDROID_ID, 'http://127.0.0.1:8080', false],
+        [OWNCLOUD_IOS_ID, 'oc://ios.owncloud.com', true],
+        [OWNCLOUD_IOS_ID, 'oc://android.owncloud.com', false],
+        ['web', 'https://files.example.org/', true],
+        ['web', 'https://files.example.org/oidc-callback.html', true],
+        ['web', 'https://files.example.org/oidc-silent-redirect.html', true],
+        ['web', 'https://files.example.org.evil.test/oidc-callback.html', false],
+        ['web', 'https://files.example.org/oidc-callback.html?extra=true', false],
+        [OWNCLOUD_ANDROID_ID, 'oc://android.owncloud.com', true],
+        [OWNCLOUD_ANDROID_ID, 'oc://android.owncloud.com/', false],
+        [OWNCLOUD_ANDROID_ID, 'oc://android.opencloud.eu', false],
+        [OPENCLOUD_ANDROID_ID, 'oc://android.owncloud.com', false],
+        [OPENCLOUD_ANDROID_ID, 'oc://android.opencloud.eu', true],
+        [OPENCLOUD_ANDROID_ID, 'oc://android.opencloud.eu/', false],
+        [OPENCLOUD_ANDROID_ID, 'oc://android.opencloud.eu/cb', false],
+        [OPENCLOUD_ANDROID_ID, 'http://127.0.0.1:8080', false],
     ])('validates redirect_uri for %s (%s -> %s)', (clientId, redirectUri, expected) => {
-        const client = getOAuthClient(clientId);
-        expect(client).toBeDefined();
-        expect(client!.isAllowedRedirectUri(redirectUri)).toBe(expected);
+        const client = clients.get(clientId)!;
+        expect(isAllowedRedirectUri(client, redirectUri, 'https://files.example.org')).toBe(expected);
     });
 
-    it('rejects unknown client_id', () => {
-        expect(getOAuthClient('unknown-client')).toBeUndefined();
+    const app = { client_id: 'example', redirect_uris: ['com.example.app:/callback'] };
+    it.each([
+        ['malformed JSON', '[{"client_secret":"sensitive-value"'],
+        ['non-array', '{}'],
+        ['unknown preset', '["unrecognized"]'],
+        ['duplicate ID', JSON.stringify(['owncloud-web', { ...app, client_id: 'web' }])],
+        ['empty ID', JSON.stringify([{ ...app, client_id: '' }])],
+        ['misspelled secret', JSON.stringify([{ ...app, client_secert: 'sensitive-value' }])],
+        ['blank secret', JSON.stringify([{ ...app, client_secret: ' ' }])],
+        ['no callback', JSON.stringify([{ ...app, redirect_uris: [] }])],
+        ...['http://example.org/cb', 'https://*.example.org/', '//evil.example', 'javascript:alert(1)',
+            'https://user@example.org/', 'https://example.org/#fragment', 'https://example.org:{port}/',
+            'http://localhost:0', 'http://localhost:{port}/other'].map(uri =>
+            [uri, JSON.stringify([{ ...app, redirect_uris: [uri] }])]),
+    ])('rejects invalid OIDC_CLIENTS without disclosing values (%s)', (_label, raw) => {
+        expect(() => resolveOAuthClients(raw)).toThrowError(
+            expect.objectContaining({ status: 500, message: 'Server not configured: invalid OIDC_CLIENTS' }),
+        );
+    });
+
+    it('binds a custom public app to its exact callbacks, including fixed loopback paths', () => {
+        const callbacks = ['com.example.app:/callback', 'http://127.0.0.1:1234/callback'];
+        const custom = resolveOAuthClients(JSON.stringify([{ ...app, redirect_uris: callbacks }]));
+        const client = custom.get(app.client_id)!;
+        const allowed = (uri: string) => isAllowedRedirectUri(client, uri, 'https://files.example.org');
+        expect(callbacks.every(allowed)).toBe(true);
+        expect(allowed('http://127.0.0.1:5678/callback')).toBe(false);
     });
 
     it('normalizes requested scopes and validates refresh subsets', () => {
@@ -120,18 +159,19 @@ describe('OAuth client allowlist and scopes', () => {
     it.each([
         ['Desktop Basic', desktopBasic, {}, { ok: true, client: { clientId: DESKTOP_ID } }],
         ['Desktop POST', undefined, { client_id: DESKTOP_ID, client_secret: DESKTOP_SECRET }, { ok: true, client: { clientId: DESKTOP_ID } }],
-        ['Android public', undefined, { client_id: ANDROID_ID }, { ok: true, client: { clientId: ANDROID_ID } }],
-        ['Android empty secret', undefined, { client_id: ANDROID_ID, client_secret: '' }, { ok: true, client: { clientId: ANDROID_ID } }],
+        ['ownCloud Android missing secret', undefined, { client_id: OWNCLOUD_ANDROID_ID }, { ok: false, status: 401, error: 'invalid_client' }],
+        ['OpenCloud Android public', undefined, { client_id: OPENCLOUD_ANDROID_ID }, { ok: true, client: { clientId: OPENCLOUD_ANDROID_ID } }],
+        ['OpenCloud Android empty secret', undefined, { client_id: OPENCLOUD_ANDROID_ID, client_secret: '' }, { ok: true, client: { clientId: OPENCLOUD_ANDROID_ID } }],
         ['mixed Basic and POST', desktopBasic, { client_secret: DESKTOP_SECRET }, { ok: false, status: 400, error: 'invalid_request' }],
         ['incorrect Desktop secret', undefined, { client_id: DESKTOP_ID, client_secret: 'wrong' }, { ok: false, status: 401, error: 'invalid_client' }],
-        ['Android secret', undefined, { client_id: ANDROID_ID, client_secret: 'secret' }, { ok: false, status: 401, error: 'invalid_client' }],
-        ['Android Basic', 'Basic ' + btoa(`${ANDROID_ID}:`), {}, { ok: false, status: 401, error: 'invalid_client' }],
+        ['OpenCloud Android secret', undefined, { client_id: OPENCLOUD_ANDROID_ID, client_secret: 'secret' }, { ok: false, status: 401, error: 'invalid_client' }],
+        ['OpenCloud Android Basic', 'Basic ' + btoa(`${OPENCLOUD_ANDROID_ID}:`), {}, { ok: false, status: 401, error: 'invalid_client' }],
     ] satisfies Array<[string, string | undefined, Record<string, string>, object]>)('validates %s client authentication', (_label, authorization, params, expected) => {
         const request = new Request('https://example.com/oauth/token', {
             method: 'POST',
             headers: authorization ? { Authorization: authorization } : undefined,
         });
-        expect(authenticateTokenClient(request, new URLSearchParams(params))).toMatchObject(expected);
+        expect(authenticateTokenClient(request, new URLSearchParams(params), clients)).toMatchObject(expected);
     });
 });
 
@@ -159,7 +199,7 @@ describe('RS256 signing key and ID token', () => {
         const jwt = await signIdToken(withCustomKid, {
             iss: 'https://files.example.com',
             sub: 'user-1',
-            aud: ANDROID_ID,
+            aud: OPENCLOUD_ANDROID_ID,
             iat: 1700000000,
             exp: 1700003600,
         });
@@ -208,6 +248,7 @@ describe('Cloudflare Access JWT verification', () => {
             accessAud: baseAud,
             accessTeamDomain: teamDomain,
             signingKey: 'unused',
+            clients,
         };
     }
 

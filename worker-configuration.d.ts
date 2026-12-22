@@ -20,6 +20,7 @@ declare namespace Cloudflare {
 		CF_ACCESS_TEAM_DOMAIN?: string;
 		OIDC_SIGNING_KEY?: string;
 		OIDC_SIGNING_KID?: string;
+		OIDC_CLIENTS?: string;
 		PUBLIC_ORIGIN?: string;
 	}
 }

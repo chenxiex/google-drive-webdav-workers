@@ -51,6 +51,7 @@ Instead of editing [src/config.ts](src/config.ts), configure variables via Cloud
 | `CF_ACCESS_TEAM_DOMAIN` | No | Cloudflare Access team domain (`https://<team>.cloudflareaccess.com`). | `https://team.cloudflareaccess.com` |
 | `OIDC_SIGNING_KEY` | No | Static RSA private key (base64 PKCS#8 DER, PKCS#8 PEM, or private JWK JSON) used to sign OIDC ID tokens. | `MIIEvQIBADANBg...` |
 | `OIDC_SIGNING_KID` | No | Optional key ID (`kid`) for `OIDC_SIGNING_KEY` (auto-derived if omitted). | `oidc-key-2026` |
+| `OIDC_CLIENTS` | No | JSON array of [OAuth presets and custom client registrations](docs/webdav-behavior.md#oauth-client-registry). Omit for defaults or Basic-only mode. | `["owncloud-desktop","owncloud-ios"]` |
 | `PUBLIC_ORIGIN` | No | Optional canonical `https://` origin URL for OAuth/OIDC metadata instead of the incoming request origin. | `https://dav.example.com` |
 
 `CLIENT_ID` and `CLIENT_SECRET` must belong to the same OAuth client, and `REFRESH_TOKEN` must have been issued to that client (tokens obtained with shared rclone credentials will not work). Missing Google OAuth bindings fail closed with a `500` configuration error. `.env.example` contains placeholders only.
@@ -77,7 +78,7 @@ Cloudflare Access is a Zero Trust edge policy rather than a Worker binding, so i
 
    If you prefer a `.pem` file (`openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out oidc-private.pem`), you can upload it directly via `pnpm exec wrangler secret put OIDC_SIGNING_KEY < oidc-private.pem`, paste it multi-line inside quotes in `.env`, or convert it to a single line with `base64 < oidc-private.pem | tr -d '\n'`.
 
-4. **Configure Worker Secrets and Deploy**: Upload `CF_ACCESS_AUD`, `CF_ACCESS_TEAM_DOMAIN`, and `OIDC_SIGNING_KEY` (plus optional `OIDC_SIGNING_KID` and `PUBLIC_ORIGIN`):
+4. **Configure Worker Secrets and Deploy**: Upload `CF_ACCESS_AUD`, `CF_ACCESS_TEAM_DOMAIN`, and `OIDC_SIGNING_KEY` (plus optional `OIDC_SIGNING_KID`, `OIDC_CLIENTS` and `PUBLIC_ORIGIN`):
 
    ```bash
    pnpm exec wrangler secret put CF_ACCESS_AUD
@@ -87,6 +88,8 @@ Cloudflare Access is a Zero Trust edge policy rather than a Worker binding, so i
    ```
 
    Alternatively, populate `.env` from [.env.example](.env.example) and run `node scripts/sync-staging-secrets.mjs --config wrangler.jsonc`. Setting these secrets auto-activates OAuth/OIDC support. Once OIDC is configured, `USERS` becomes optional: keep it for HTTP Basic WebDAV clients (such as `rclone` or Finder), or omit it to allow OAuth/Bearer access only.
+
+   With OIDC enabled, the default registry includes ownCloud Desktop, Android, iOS/iPadOS, Web and OpenCloud Android. To restrict this list or register another client, set `OIDC_CLIENTS` as shown in [.env.example](.env.example). The value replaces the complete registry. Use a Worker secret for any private credentials. See [OAuth client registration](docs/webdav-behavior.md#oauth-client-registry) for callbacks and compatibility limits.
 
 5. **Verify**:
    - Confirm discovery and public JWKS endpoints bypass Access and return `200` JSON directly (no login redirect):

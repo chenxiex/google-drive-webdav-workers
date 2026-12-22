@@ -80,7 +80,7 @@ async function authenticateRequest(
             return new Response('Unauthorized', { status: 401, headers: buildChallenges(false) });
         }
         const bearer = extractBearerToken(request);
-        const principal = bearer.token ? await introspectBearerToken(bearer.token, env) : null;
+        const principal = bearer.token ? await introspectBearerToken(bearer.token, env, config.oidc.clients) : null;
         if (!principal) {
             return new Response('Unauthorized', { status: 401, headers: buildChallenges(true) });
         }

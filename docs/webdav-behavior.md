@@ -9,18 +9,51 @@
 
 ## Authentication and OAuth/OIDC
 
-- **WebDAV authentication & activation**: WebDAV supports HTTP Basic authentication against `USERS` and Bearer token authentication when Cloudflare Access OIDC is configured. Without OIDC configured, missing or empty `USERS` fails closed with `500`. Setting any of `CF_ACCESS_AUD`, `CF_ACCESS_TEAM_DOMAIN`, `OIDC_SIGNING_KEY`, or `OIDC_SIGNING_KID` auto-activates OIDC; partial or invalid configuration (including non-`https://` `CF_ACCESS_TEAM_DOMAIN` or `PUBLIC_ORIGIN`) fails closed with `500`. When OIDC is active, `USERS` becomes optional (omitting it runs Bearer-only mode). All OAuth/OIDC endpoints require HTTPS.
+- **WebDAV authentication & activation**: WebDAV supports HTTP Basic authentication against `USERS` and Bearer token authentication when Cloudflare Access OIDC is configured. Without OIDC configured, missing or empty `USERS` fails closed with `500`. Setting any of `CF_ACCESS_AUD`, `CF_ACCESS_TEAM_DOMAIN`, `OIDC_SIGNING_KEY`, `OIDC_SIGNING_KID` or `OIDC_CLIENTS` auto-activates OIDC; partial or invalid configuration (including non-`https://` `CF_ACCESS_TEAM_DOMAIN` or `PUBLIC_ORIGIN`) fails closed with `500`. When OIDC is active, `USERS` becomes optional (omitting it runs Bearer-only mode). All OAuth/OIDC endpoints require HTTPS.
 - **Mounted view and principal isolation**: Basic (`basic:<username>`) and Bearer (`oidc:<sub>`) principals share the configured Google Drive `ROOT_ID` view while keeping OAuth tokens and TUS upload session ownership isolated per authenticated principal.
 - **Cloudflare Access boundary**: Cloudflare Access must protect **only** `/oauth/authorize`; `/.well-known/*`, `/oauth/token`, `/oauth/userinfo`, `/oauth/jwks`, `/oauth/revoke`, and WebDAV paths must bypass Access so non-browser clients are not redirected.
 - **Discovery & JWKS**:
   - `GET` and `HEAD` on `/.well-known/webfinger` return `404 Not Found` (`405` for other methods) in this single-instance Worker profile while keeping `/.well-known/` reserved.
   - `GET` and `HEAD` on `/.well-known/openid-configuration` return the issuer and `/oauth/*` endpoints resolved from `PUBLIC_ORIGIN` (or the incoming HTTPS request origin), advertising `response_types_supported: ["code"]`, `grant_types_supported: ["authorization_code", "refresh_token"]`, `code_challenge_methods_supported: ["S256"]`, `id_token_signing_alg_values_supported: ["RS256"]`, `token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post", "none"]`, and omitting `registration_endpoint`.
   - `GET` and `HEAD` on `/oauth/jwks` publish the public RSA JWK derived from `OIDC_SIGNING_KEY` (which accepts PKCS#8 PEM with literal or `\n`-escaped newlines, base64-encoded PKCS#8 DER/PEM, or private RSA JWK JSON; uses explicit `OIDC_SIGNING_KID` or its RFC 7638 JWK thumbprint `kid`) and never expose private key material.
-- **Authorization (`/oauth/authorize`)**: Accepts `GET` only and requires a valid `Cf-Access-Jwt-Assertion` header verified against `CF_ACCESS_AUD` and `${CF_ACCESS_TEAM_DOMAIN}/cdn-cgi/access/certs` (JWKS cached in-isolate with key-rotation refresh). Enforces PKCE `S256` and allowlisted clients/redirects (ownCloud Desktop confidential client with loopback `http://127.0.0.1:<port>` or `http://localhost:<port>`), records a short-lived single-use authorization code in `AuthStore`, and redirects (`302`) with `code` and original `state`.
+- **Authorization (`/oauth/authorize`)**: Accepts `GET` only and requires a valid `Cf-Access-Jwt-Assertion` header verified against `CF_ACCESS_AUD` and `${CF_ACCESS_TEAM_DOMAIN}/cdn-cgi/access/certs` (JWKS cached in-isolate with key-rotation refresh). Enforces PKCE `S256`, records a short-lived single-use authorization code in `AuthStore`, and redirects (`302`) with `code` and the original `state`. Each client has its own callback allowlist.
 - **Token, UserInfo, and Revocation**:
   - `POST /oauth/token` supports `authorization_code` (atomic single-use code consumption, PKCE `S256` verification, exact `redirect_uri` check) and reusable `refresh_token` grants, authenticates clients via `client_secret_basic`, `client_secret_post`, or `none` (public clients), and returns opaque `access_token` (`expires_in: 3600`), `refresh_token`, and an `RS256`-signed `id_token` (`sub`, `preferred_username`, `email`, `name`, optional `nonce`).
   - `GET /oauth/userinfo` returns `sub`, `preferred_username`, `email`, and `name` for a valid Bearer access token (`401` with a `Bearer` challenge otherwise).
   - `POST /oauth/revoke` implements RFC 7009 revocation for access and refresh tokens (revoking a refresh token cascades to access tokens issued from it; unknown tokens return `200`).
+
+### OAuth client registry
+
+`OIDC_CLIENTS` controls applications signing in to this Worker. Google Drive's `CLIENT_ID` and `CLIENT_SECRET` belong to a separate OAuth flow. Leave `OIDC_CLIENTS` unset for Basic-only deployments. With OIDC enabled, omitting it enables all five [built-in registrations](../src/auth/client-presets.json).
+
+| Preset | Client and source | Allowed callbacks |
+| --- | --- | --- |
+| `owncloud-desktop` | [ownCloud Desktop](https://github.com/owncloud/client/blob/v7.2.0/src/gui/creds/oauth.cpp#L354-L405) on Windows, macOS and Linux | HTTP loopback on `127.0.0.1` or `localhost` with a dynamic port |
+| `owncloud-android` | [ownCloud Android](https://github.com/owncloud/android/blob/v5.0.0/owncloudApp/src/main/res/values/setup.xml#L76-L96) | `oc://android.owncloud.com` |
+| `owncloud-ios` | [ownCloud iPhone and iPad](https://github.com/owncloud/ios-app/blob/v12.7.1/doc/configuration.adoc) | `oc://ios.owncloud.com` |
+| `owncloud-web` | [ownCloud Web](https://github.com/owncloud/ocis/blob/v8.2.4/services/idp/pkg/config/defaults/defaultconfig.go#L74-L86), client ID `web` | `/`, `/oidc-callback.html`, `/oidc-silent-redirect.html` on the HTTPS issuer origin |
+| `opencloud-android` | [OpenCloud Android](https://github.com/opencloud-eu/android/blob/v1.2.0/opencloudApp/src/main/res/values/setup.xml#L86-L105), client ID `OpenCloudAndroid` | `oc://android.opencloud.eu` |
+
+The ownCloud native presets use the shared app credentials published in the [oCIS 8.2.4 IdP registry](https://github.com/owncloud/ocis/blob/v8.2.4/services/idp/pkg/config/defaults/defaultconfig.go#L88-L116). These values are distributed with the clients and cannot prove app identity. Cloudflare Access authenticates the user, and every client must use PKCE S256. The Web and OpenCloud Android presets use `none` for token endpoint authentication.
+
+Set the binding to a JSON array of preset names and custom registrations. It replaces the whole list. This example keeps two presets and adds a public native app and a private service.
+
+```json
+[
+    "owncloud-desktop",
+    "owncloud-android",
+    { "client_id": "mobile", "redirect_uris": ["com.example.mobile:/callback"] },
+    { "client_id": "service", "client_secret": "replace-me", "redirect_uris": ["https://service.example.org/oauth/callback"] }
+]
+```
+
+- Each object requires a unique `client_id` and a nonempty `redirect_uris` array. To replace a preset with your own settings, omit its name and supply one complete registration. Unknown presets, duplicate IDs, invalid callbacks and malformed JSON fail closed with `500`.
+- Omit `client_secret` for public clients. Otherwise use a nonempty secret and send it via HTTP Basic or the token request form. Store the full JSON as a Worker secret when it contains private credentials. See [.env.example](../.env.example) for the quoted dotenv syntax.
+- Callback matching is exact. A leading slash resolves against `PUBLIC_ORIGIN` or the incoming HTTPS issuer origin. Register an absolute HTTPS URL for a separate site. Private native schemes are supported. Only `http://127.0.0.1:{port}` and `http://localhost:{port}` permit variable ports (1–65535, optional trailing slash, no other path or query). Wildcards, fragments and URL credentials are rejected.
+- Removing a client ID blocks authorization, token exchange, refresh, revocation and use of its existing Bearer tokens while absent. This leaves stored grants intact. Re-enabling the ID can restore access until expiry or revocation. Revoke grants before removal when permanent invalidation is needed. `[]` disables all OAuth clients and leaves WebDAV Basic authentication available if configured.
+- To restore defaults, remove the Worker binding. The secrets sync script only uploads nonempty entries and does not delete existing bindings.
+
+Registration covers the OAuth flow. The Worker does not host ownCloud Web or its callback pages. A separate Web origin needs matching absolute callbacks and a suitable CORS policy at the deployment boundary. The [iOS SDK refresh code](https://github.com/owncloud/ios-sdk/blob/master/ownCloudSDK/Authentication/OCAuthenticationMethodOpenIDConnect.m#L139-L145) may send form credentials alongside [HTTP Basic](https://github.com/owncloud/ios-sdk/blob/master/ownCloudSDK/Authentication/OCAuthenticationMethodOAuth2.m#L945-L982). The Worker rejects mixed authentication methods. Verify refresh on the target iOS build.
 
 ## oCIS bootstrap discovery, OCS, and personal Space
 

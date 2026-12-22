@@ -54,7 +54,7 @@ LIVE_RCLONE=1 LIVE_WEBDAV_URL=https://<staging-host> RCLONE_BIN=/path/to/rclone 
 pnpm exec wrangler delete -c wrangler.staging.jsonc --force
 ```
 
-`scripts/sync-staging-secrets.mjs` uploads only non-empty keys from the runtime allowlist (`CLIENT_ID`, `CLIENT_SECRET`, `REFRESH_TOKEN`, `USERS`, `ROOT_ID`, `WEBDAV_PATH`, `NAME`, `CF_ACCESS_AUD`, `CF_ACCESS_TEAM_DOMAIN`, `OIDC_SIGNING_KEY`, `OIDC_SIGNING_KID`, `PUBLIC_ORIGIN`).
+`scripts/sync-staging-secrets.mjs` uploads only non-empty keys from the runtime allowlist (`CLIENT_ID`, `CLIENT_SECRET`, `REFRESH_TOKEN`, `USERS`, `ROOT_ID`, `WEBDAV_PATH`, `NAME`, `CF_ACCESS_AUD`, `CF_ACCESS_TEAM_DOMAIN`, `OIDC_SIGNING_KEY`, `OIDC_SIGNING_KID`, `OIDC_CLIENTS`, `PUBLIC_ORIGIN`).
 
 ---
 

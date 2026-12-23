@@ -248,16 +248,48 @@ describe('remote.php discovery and auth probes', () => {
     });
 });
 
-describe('Graph /graph/v1.0/me/drives personal Space', () => {
+describe('Graph discovery', () => {
+    it.each(['/graph/v1.0/me', '/graph/v1.0/me/drives'])('requires authentication and read-only access for %s', async path => {
+        const bindings = oidcBindings();
+        const challenge = await callWorker(bindings, path);
+        expect(challenge.status).toBe(401);
+        expect(challenge.headers.get('WWW-Authenticate')).toContain('Bearer ');
+        const post = await callWorker(bindings, path, { method: 'POST', headers: AUTH });
+        expect(post.status).toBe(405);
+        expect(post.headers.get('Allow')).toBe('GET, HEAD');
+    });
+
+    it('serves the Basic user without Drive credentials or invented email and group data', async () => {
+        const bindings = { ...env, CLIENT_ID: '', CLIENT_SECRET: '', REFRESH_TOKEN: '' };
+        const path = '/graph/v1.0/me';
+        const response = await callWorker(bindings, path, { headers: AUTH });
+        expect(response.status).toBe(200);
+        expect(response.headers.get('Content-Type')).toBe('application/json; charset=utf-8');
+        expect(response.headers.get('Cache-Control')).toBe('no-store');
+        expect(await response.json()).toEqual({ id: 'basic:test', displayName: 'test', userType: 'Member' });
+
+        const head = await callWorker(bindings, path, { method: 'HEAD', headers: AUTH });
+        expect(head.status).toBe(200);
+        expect(head.headers.get('Cache-Control')).toBe('no-store');
+        expect(await head.text()).toBe('');
+    });
+
+    it('returns a stable Bearer identity and expands group membership for Android Space refresh', async () => {
+        const bindings = oidcBindings();
+        const headers = { Authorization: `Bearer ${await issueBearerToken(bindings)}` };
+        const user = { id: 'oidc:cf-sub-alice', displayName: 'Alice Example', userType: 'Member', mail: 'alice@example.com' };
+        const profile = await callWorker(bindings, '/graph/v1.0/me', { headers });
+        expect(await profile.json()).toEqual(user);
+        const expanded = await callWorker(bindings, '/graph/v1.0/me?%24expand=memberOf', { headers });
+        expect(expanded.status).toBe(200);
+        expect(await expanded.json()).toEqual({ ...user, memberOf: [] });
+    });
+
     it('returns one personal Space for Basic and Bearer principals against shared ROOT_ID', async () => {
         const drive = new MockDrive();
         installDriveMock(drive);
         const bindings = oidcBindings();
         const token = await issueBearerToken(bindings);
-
-        expect((await callWorker(bindings, '/graph/v1.0/me/drives')).status).toBe(401);
-        const postRes = await callWorker(bindings, '/graph/v1.0/me/drives', { method: 'POST', headers: AUTH });
-        expect(postRes.status).toBe(405);
 
         for (const authHeader of [AUTH.Authorization, `Bearer ${token}`]) {
             const res = await callWorker(bindings, '/graph/v1.0/me/drives', { headers: { Authorization: authHeader } });

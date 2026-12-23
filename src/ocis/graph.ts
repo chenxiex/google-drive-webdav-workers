@@ -1,8 +1,7 @@
-import { type RuntimeConfig, resolvePublicOrigin } from '../config';
 import { type DriveClient } from '../drive/client';
 import { FOLDER_MIME, type StorageQuota, fileEtag } from '../drive/types';
 import { StatusError } from '../http';
-import { PERSONAL_SPACE_NAME, personalSpaceId } from './profile';
+import { type AuthPrincipal, PERSONAL_SPACE_NAME, personalSpaceId } from './profile';
 
 export interface GraphQuota {
     total: bigint;
@@ -69,16 +68,31 @@ export function serializeGraphDrivesJson(drive: GraphDriveInput): string {
     return `{"value":[${baseJson.slice(0, -1)},"quota":${quotaJson}}]}`;
 }
 
-export async function handleGraphMeDrives(
-    request: Request,
-    config: RuntimeConfig,
-    drive: DriveClient,
-): Promise<Response> {
-    const method = request.method.toUpperCase();
-    if (method !== 'GET' && method !== 'HEAD') {
-        return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
-    }
-    const origin = resolvePublicOrigin(request, config, 'HTTPS is required for Graph endpoints');
+function graphResponse(body: string | null): Response {
+    return new Response(body, {
+        headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+        },
+    });
+}
+
+export function handleGraphMe(request: Request, principal: AuthPrincipal): Response {
+    if (request.method === 'HEAD') return graphResponse(null);
+    const expandGroups = new URL(request.url).searchParams.getAll('$expand')
+        .some(value => value.split(',').some(field => field.trim() === 'memberOf'));
+    return graphResponse(JSON.stringify({
+        // The DAV login may be an email address. Graph IDs must survive email changes.
+        id: principal.owner,
+        displayName: principal.displayName,
+        userType: 'Member',
+        mail: principal.email,
+        ...(expandGroups ? { memberOf: [] } : {}),
+    }));
+}
+
+export async function handleGraphMeDrives(request: Request, origin: string, drive: DriveClient): Promise<Response> {
+    const { config } = drive;
     const [rootMeta, rawQuota] = await Promise.all([
         drive.getPropertyMetadata(config.rootId),
         drive.getQuota().catch(() => undefined),
@@ -91,7 +105,7 @@ export async function handleGraphMeDrives(
     const rootEtag = drive.sync
         ? (await drive.sync.poll()).rootEtag
         : computeSpaceRootEtag(rootMeta, config.rootId);
-    const body = method === 'HEAD'
+    const body = request.method === 'HEAD'
         ? null
         : serializeGraphDrivesJson({
             id: spaceId,
@@ -104,11 +118,5 @@ export async function handleGraphMeDrives(
             quota: buildGraphQuota(rawQuota),
         });
 
-    return new Response(body, {
-        status: 200,
-        headers: {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': 'no-store',
-        },
-    });
+    return graphResponse(body);
 }

@@ -48,6 +48,7 @@ Required endpoints (base-path routing must be integration-tested; canonical resp
 | `GET /ocs/{v1,v2}.php/cloud/user` | OCS envelope with non-null `data.id` and `data["display-name"]` in XML/JSON. |
 | `GET /ocs/{v1,v2}.php/cloud/capabilities` | OCS envelope with `data.capabilities` and `data.version`; honor `OCS-APIREQUEST` and XML/JSON selection. |
 | authenticated `OPTIONS /remote.php/webdav` (with or without trailing `/`) | Discovery response advertising supported DAV/TUS capabilities (reference returns `204`). |
+| `GET /graph/v1.0/me` | Current authenticated user with a stable, provider-scoped ID. `$expand=memberOf` includes an empty group list for this personal Space profile. |
 | `GET /graph/v1.0/me/drives` | Graph `value` array containing the personal Space. |
 
 OCS representation details:

@@ -10,11 +10,11 @@ import {
     handleWebFinger,
     introspectBearerToken,
 } from './auth/oidc';
-import { type RuntimeConfig, resolveConfig } from './config';
+import { type RuntimeConfig, resolveConfig, resolvePublicOrigin } from './config';
 import { CHUNK_PREFIX, handleChunkRequest } from './chunking/handler';
 import { createDriveClient } from './drive/client';
 import { StatusError, errorStatus } from './http';
-import { handleGraphMeDrives } from './ocis/graph';
+import { handleGraphMe, handleGraphMeDrives } from './ocis/graph';
 import { handleOcsCapabilities, handleOcsUser } from './ocis/ocs';
 import { type AuthPrincipal, handleOcisDavOptions, handleStatusPhp } from './ocis/profile';
 import { handleSearchReport } from './ocis/search';
@@ -177,15 +177,17 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
                 ? handleOcsUser(request, version, auth)
                 : handleOcsCapabilities(request, version, Boolean(env.SYNC_INDEX), Boolean(env.CHUNK_UPLOADS));
         }
-        if (pathname === '/graph/v1.0/me/drives') {
+        if (pathname === '/graph/v1.0/me' || pathname === '/graph/v1.0/me/drives') {
             const auth = await authenticateRequest(request, env, config, { preferBearer: true });
             if (auth instanceof Response) return auth;
             if (method !== 'GET' && method !== 'HEAD') {
                 return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
             }
+            const origin = resolvePublicOrigin(request, config, 'HTTPS is required for Graph endpoints');
+            if (pathname === '/graph/v1.0/me') return handleGraphMe(request, auth);
             const missingDrive = assertDriveConfigured(config);
             if (missingDrive) return missingDrive;
-            return await handleGraphMeDrives(request, config, createDriveClient(config, env));
+            return await handleGraphMeDrives(request, origin, createDriveClient(config, env));
         }
         const reportPath = pathname.endsWith('/') ? pathname : pathname + '/';
         const reportSpacePrefix = method === 'REPORT' ? spaceDavPrefix(reportPath) : null;

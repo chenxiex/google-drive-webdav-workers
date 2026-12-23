@@ -547,26 +547,29 @@ describe('OIDC discovery, JWKS, authorize, token, and userinfo', () => {
             await instance.alarm();
             expect(state.storage.sql.exec<{ c: number }>('SELECT COUNT(*) AS c FROM access_tokens').one().c).toBe(0);
         });
-        expect((await callWorker(bindings, '/oauth/userinfo', {
-            headers: { Authorization: `Bearer ${tokens.access_token}` },
-        })).status).toBe(401);
+        const profile = '/graph/v1.0/me?$expand=memberOf';
+        expect((await callWorker(bindings, profile, { headers })).status).toBe(401);
 
-        // Mint a fresh access token via refresh, then revoke the refresh token
+        // Android retries the profile request after a client_secret_post
+        // refresh with the complete original scope.
         const freshRes = await callWorker(bindings, '/oauth/token', {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/x-www-form-urlencoded',
-                Authorization: basic(clientId, clientSecret),
-            },
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body: new URLSearchParams({
                 grant_type: 'refresh_token',
+                client_id: clientId,
+                client_secret: clientSecret,
+                scope: 'openid offline_access email profile',
                 refresh_token: tokens.refresh_token,
             }).toString(),
         });
+        expect(freshRes.status).toBe(200);
         const freshAccess = (await freshRes.json<{ access_token: string }>()).access_token;
-        expect((await callWorker(bindings, '/oauth/userinfo', {
+        const retried = await callWorker(bindings, profile, {
             headers: { Authorization: `Bearer ${freshAccess}` },
-        })).status).toBe(200);
+        });
+        expect(retried.status).toBe(200);
+        expect(await retried.json()).toMatchObject({ id: 'oidc:cf-sub-alice', memberOf: [] });
 
         const revokeRes = await callWorker(bindings, '/oauth/revoke', {
             method: 'POST',

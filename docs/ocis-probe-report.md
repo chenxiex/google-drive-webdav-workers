@@ -129,6 +129,12 @@ Tested the installed `com.owncloud.android` release (version code 50000000, buil
 
 **Incoming Android shares, retested 2026-12-22.** Selecting a staging subfolder in the Android share picker previously crashed `ReceiveExternalFilesActivity`. The [reference comparison](probes/2026-12-22/android/README.md#incoming-android-shares) isolated the missing `files_sharing.search_min_length` field. After deploying the fix, staging returned the integer `3` in JSON and the corresponding element in XML on both OCS versions. The [device regression test](../test/e2e/owncloud-android.e2e.test.ts) sent text via `ACTION_SEND`, selected the personal Space and a new subfolder, and verified the uploaded contents through WebDAV. Sharing with users and public links remained disabled.
 
+### Android background transfers and token refresh (2026-12-23)
+
+The PFVM10's default background policy froze ownCloud during automatic uploads. One photo reached Drive but appeared as failed on the phone. Two videos completed after bringing ownCloud to the foreground. With full background activity enabled, a JPEG and MP4 uploaded in the background, matched their original SHA-256 values and appeared as successful on the phone.
+
+The phone renewed an expired access token and retried the Graph request without another browser login. A 48 MiB upload interrupted after its first part entered the failed list. One tap after reconnecting restarted the upload at part 0. The downloaded SHA-256 matched the original. The Space picker also requested the unsupported management endpoint `/api/v0/settings/permissions-list` and still allowed a personal Space destination. See the [device checks and request sequence](probes/2026-12-23/android/README.md).
+
 ### Creation time by mount (2026-12-22)
 
 A staging probe read the same Drive file through the configured generic mount and all four oCIS routes. Explicit `PROPFIND` requests with the Android 5.0.0 and generic User-Agent strings returned identical property statuses on each route. The generic mount returned `DAV:creationdate` matching `G:createdTime`. The oCIS routes returned a `404` propstat for `DAV:creationdate` and omitted it from `allprop` and `Prefer: return=minimal` responses. Both Space search `REPORT` routes omitted it too. All 22 responses preserved the same `G:createdTime` and `DAV:getlastmodified` values.

@@ -1,6 +1,9 @@
 import { DOMParser } from '@xmldom/xmldom';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
@@ -21,11 +24,18 @@ async function screen() {
     const doc = new DOMParser().parseFromString(xml, 'application/xml');
     return Array.from(doc.getElementsByTagName('node'))
         .filter(node => node.getAttribute('package') === PACKAGE)
-        .map(node => ({
-            id: node.getAttribute('resource-id')?.split('/').pop(),
-            text: node.getAttribute('text'),
-            bounds: node.getAttribute('bounds')?.match(/\d+/g)?.map(Number),
-        }));
+        .map(node => {
+            const id = node.getAttribute('resource-id')?.split('/').pop();
+            const row = id === 'ListItemLayout' ? Array.from(node.getElementsByTagName('node')) : [];
+            const child = (name: string) => row.find(n => n.getAttribute('resource-id')?.endsWith('/' + name));
+            return {
+                id,
+                text: node.getAttribute('text'),
+                bounds: node.getAttribute('bounds')?.match(/\d+/g)?.map(Number),
+                // Android 5.0.0 shows the completion date only for a successful transfer.
+                uploaded: child('upload_date') && !child('upload_status') ? child('upload_name')?.getAttribute('text') : null,
+            };
+        });
 }
 
 type Node = Awaited<ReturnType<typeof screen>>[number];
@@ -125,5 +135,51 @@ export async function shareLargeFile(sandbox: string, sizeMiB: number) {
         return { name, digest };
     } finally {
         await adb('shell', `content delete --uri ${collection} ${where}`);
+    }
+}
+
+// The operator grants ownCloud access to a dedicated DCIM folder through
+// Android's system picker. Never enumerate or modify the real camera roll.
+export async function withCameraSamples(
+    folder: string,
+    verify: (samples: { name: string; bytes: Buffer }[]) => Promise<void>,
+) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(folder) || folder.toLowerCase() === 'camera') {
+        throw new Error('Use an isolated test folder directly under DCIM');
+    }
+    const source = '/sdcard/DCIM/' + folder;
+    await adb('shell', 'test', '-d', source);
+    const dir = await mkdtemp(join(tmpdir(), 'oc-media-'));
+    const base = 'OCprobe-' + randomUUID();
+    const names = [base + '.jpg', base + '.mp4'];
+    const pushed: string[] = [];
+    try {
+        await run(process.env.FFMPEG_BIN || 'ffmpeg', [
+            '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=12:d=1',
+            '-frames:v', '1', join(dir, names[0]), '-c:v', 'libx264', join(dir, names[1]),
+        ]);
+        const samples = [];
+        await adb('shell', 'input', 'keyevent', 'KEYCODE_HOME');
+        for (const name of names) {
+            const file = join(dir, name);
+            const path = source + '/' + name;
+            await adb('push', file, path);
+            pushed.push(path);
+            samples.push({ name, bytes: await readFile(file) });
+        }
+        await verify(samples);
+        // A frozen app may have sent the body and missed the acknowledgement.
+        // Check the client too, but only foreground it after both downloads match.
+        if ((await screen()).length) throw new Error('ownCloud was foregrounded during the background upload check');
+        await adb('shell', 'am', 'start', '-W', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER',
+            '-n', PACKAGE + '/.ui.activity.SplashActivity');
+        await tap(await waitFor('the uploads tab', node => node.id === 'nav_uploads'));
+        for (const name of names) {
+            await waitFor('a successful ' + name.slice(-3) + ' upload in the app', node => node.uploaded === name);
+        }
+        await back();
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+        if (pushed.length) await adb('shell', 'rm', '-f', ...pushed);
     }
 }

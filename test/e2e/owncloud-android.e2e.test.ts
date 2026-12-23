@@ -1,6 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createLiveSandbox, type LiveSandbox } from './fixtures/live-sandbox';
-import { back, createFolder, openItem, refreshFiles, shareLargeFile, shareTextToFolder, waitFor } from './fixtures/owncloud-android';
+import { createLiveSandbox, type LiveSandbox, sha256Hex } from './fixtures/live-sandbox';
+import { back, createFolder, openItem, refreshFiles, shareLargeFile, shareTextToFolder, waitFor, withCameraSamples } from './fixtures/owncloud-android';
+
+const cameraFolder = process.env.LIVE_ANDROID_CAMERA_DIR;
+const scanPeriod = 15 * 60_000;
 
 describe.skipIf(process.env.LIVE_OWNCLOUD_ANDROID !== '1')('ownCloud Android against staging', () => {
     let sandbox: LiveSandbox;
@@ -80,4 +83,35 @@ describe.skipIf(process.env.LIVE_OWNCLOUD_ANDROID !== '1')('ownCloud Android aga
         await back();
         await back();
     }, 300_000);
+
+    it.skipIf(!cameraFolder)('uploads new camera photos and videos in the background', async () => {
+        const target = process.env.LIVE_ANDROID_CAMERA_TARGET;
+        if (!target || !/^[a-zA-Z0-9_-]+$/.test(target)) {
+            throw new Error('Set LIVE_ANDROID_CAMERA_TARGET to a dedicated top-level staging folder');
+        }
+        const destination = sandbox.baseUrl + target + '/';
+        await withCameraSamples(cameraFolder!, async samples => {
+            const urls = samples.map(sample => destination + sample.name);
+            try {
+                // Follow the 30-second OCS poll interval. Only proceed once both uploads are visible.
+                await expect.poll(async () => {
+                    for (const url of urls) {
+                        if ((await sandbox.request({ method: 'HEAD', url })).status !== 200) return false;
+                    }
+                    return true;
+                }, { interval: 30_000, timeout: 2 * scanPeriod }).toBe(true);
+                for (const [index, url] of urls.entries()) {
+                    const result = await sandbox.request({ method: 'GET', url, hashResponse: true });
+                    expect(result.status).toBe(200);
+                    expect(result.bytes).toBe(samples[index].bytes.length);
+                    expect(result.sha256).toBe(sha256Hex(samples[index].bytes));
+                }
+            } finally {
+                for (const url of urls) {
+                    const { status } = await sandbox.request({ method: 'DELETE', url });
+                    expect([204, 404]).toContain(status);
+                }
+            }
+        });
+    }, 2 * scanPeriod + 120_000);
 });

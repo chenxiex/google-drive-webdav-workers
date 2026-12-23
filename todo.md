@@ -119,6 +119,8 @@
   - [x] 已在官方 oCIS 8.2.4 上复现 Android 同步期间首次打开文本停在详情或空目录的问题，文件长度变化时也可触发。跟踪 [owncloud/android#4761](https://github.com/owncloud/android/issues/4761)。
   - [x] 已核对 Android 5.0.0 的[上传路径](docs/probes/2026-12-22/android/README.md#upload-protocol)。客户端未实现 TUS。已支持[顺序 Chunking NG](docs/webdav-behavior.md#owncloud-chunking-ng)，超过 10,240,000 字节的文件可分块上传。覆盖时旧文件进入回收站，替换文件使用新的 Drive ID。已验收 Android 真机 105 MiB 新建和 HTTP 12 MiB 覆盖。
   - [x] 2026-12-23 用 `LIVE_CHUNKING_MB=105` 通过 [Chunking NG 覆盖 E2E](test/e2e/live-deployment.e2e.test.ts)。真实 Drive 上用 105 MiB 文件覆盖 1 KiB 原文件，`MOVE` 约 4.16 秒返回 `204`，文件 ID 已变更，下载大小、SHA-256 和修改时间均匹配。
+  - [x] [Android 5.0.0 补测](docs/probes/2026-12-23/android/README.md)确认访问令牌过期后可自动刷新。48 MiB 上传中断后客户端提示失败，恢复网络并手动重试，从第 0 块重新上传，下载 SHA-256 一致。
+  - [x] 已补测相机目录的照片和视频自动上传。PFVM10 默认后台限制下观察到进程冻结、上传延迟及客户端误报失败。允许完全后台行为后，JPEG 和 MP4 均在后台传完，下载校验和客户端任务状态一致。见[可选真机 E2E](test/e2e/AGENTS.md#background-camera-uploads)。
   - 通过 Staging Worker + `wrangler tail`/脱敏日志完成 Linux/Windows Desktop 7.1.1 双向同步（含单实例 WebFinger `404` 回退、实际 OAuth 回环、轮询节奏与 VFS），保留 rclone 回归。
   - 在真实部署的 Cloudflare 环境中实测超过单次入口上限的大文件上传及 DO 请求/存储成本。
 

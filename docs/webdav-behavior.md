@@ -141,6 +141,18 @@ Property semantics follow [RFC 4918](https://www.rfc-editor.org/rfc/rfc4918.html
 - `MKCOL` accepts an empty request body. A nonempty body returns `415 Unsupported Media Type` before creating a collection. [RFC 4918 §9.3](https://www.rfc-editor.org/rfc/rfc4918.html#section-9.3)
 - Uploads do not automatically retry or roll back on error; an ambiguous network/upstream failure can follow a committed write, so inspect the destination before retrying.
 
+## ownCloud Chunking NG
+
+With the SQLite Durable Object binding `CHUNK_UPLOADS` (class `ChunkUpload`, migration `v4-chunks`), the OCS capabilities include `files.bigfilechunking: true` and `dav.chunking: "1.0"`. Without the binding the Worker disables this route and advertises the previous disabled values. The same policy applies to all clients. ownCloud Android 5.0.0 uses this protocol for files larger than 10,240,000 bytes and ordinary PUT for smaller files and files exactly at that boundary. See the [Android probe](probes/2026-12-22/android/README.md#upload-protocol).
+
+1. `MKCOL /remote.php/dav/uploads/<user>/<transfer>` creates a session scoped to the Drive root and authenticated principal. `DELETE` cancels the session. An alarm expires it 24 hours after creation.
+2. `PUT <session>/0`, `PUT <session>/1`, etc. accept sequential decimal parts of at most 16 MiB each, including a trailing empty part. Successful writes return `201`. The session stores each part's length and SHA-256 to recognize an identical retry (`204`). A different body for the same part or a gap returns `409`. Parallel out-of-order uploads and edits to earlier parts are unsupported. `PROPFIND` on the session lists accepted part numbers and lengths.
+3. `MOVE <session>/.file` requires `OC-Total-Length` matching the accepted byte count and a same-origin `Destination` under `/remote.php/dav/files/<user>/`. The destination must have an existing parent. The Worker checks overwrite and destination preconditions before committing the last block and accepts `X-OC-Mtime` and a whole-file `OC-Checksum`. Success returns `201` for a new file or `204` for a replacement, with the published file's `ETag`, `OC-FileID` and `OC-Perm`.
+
+Each PUT forwards aligned blocks to one unknown-length Drive resumable session. The Durable Object retains up to 256 KiB of file data, including a final block at exact alignment boundaries. After a lost acknowledgement the client can repeat the same PUT. The Worker queries Drive's confirmed offset and sends only the remaining prefix of the part that can be flushed. A new transfer ID starts a separate upload.
+
+**Replacement changes the file ID.** On MOVE the Worker commits the remaining bytes under a temporary Drive name containing a literal slash (`.webdav-upload/<UUID>`), filtered out of DAV listings and the sync index. It uses the [MOVE replacement procedure](#move--copy-replacement) to trash the old file and publish the new one. The old file retains its own revisions in Trash. Links, independent permissions and custom properties do not transfer to the new file. Use ordinary PUT or TUS for in-place updates. If the final rename outcome is uncertain, the Worker leaves both files untouched for inspection and rejects another publish attempt for that session. The error includes the known Drive IDs. A confirmed rejection triggers best-effort restoration of the old destination.
+
 ## TUS and rclone uploads
 
 TUS is a separate resumable-upload protocol outside WebDAV; an ordinary WebDAV `PUT` receiving `413` will not automatically retry with TUS.

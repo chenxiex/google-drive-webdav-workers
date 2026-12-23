@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createLiveSandbox, type LiveSandbox } from './fixtures/live-sandbox';
-import { back, createFolder, openItem, refreshFiles, shareTextToFolder, waitFor } from './fixtures/owncloud-android';
+import { back, createFolder, openItem, refreshFiles, shareLargeFile, shareTextToFolder, waitFor } from './fixtures/owncloud-android';
 
 describe.skipIf(process.env.LIVE_OWNCLOUD_ANDROID !== '1')('ownCloud Android against staging', () => {
     let sandbox: LiveSandbox;
@@ -28,6 +28,20 @@ describe.skipIf(process.env.LIVE_OWNCLOUD_ANDROID !== '1')('ownCloud Android aga
         expect(result.status).toBe(200);
         expect(result.bodyText).toBe(content);
     }, 240_000);
+
+    it('uploads a large MediaStore file through ACTION_SEND and verifies the download', async () => {
+        await refreshFiles();
+        await waitFor('the new sandbox', node => node.id === 'Filename' && node.text === sandbox.sandboxName);
+        const sizeMiB = Number(process.env.LIVE_CHUNKING_MB || 12);
+        if (!Number.isSafeInteger(sizeMiB) || sizeMiB < 10) {
+            throw new Error('Android requires LIVE_CHUNKING_MB to be an integer of at least 10 MiB');
+        }
+        const { name, digest } = await shareLargeFile(sandbox.sandboxName, sizeMiB);
+        const result = await sandbox.getAndHash(name);
+        expect(result.status).toBe(200);
+        expect(result.bytes).toBe(sizeMiB * 1024 * 1024);
+        expect(result.sha256).toBe(digest);
+    }, 1_200_000);
 
     it('creates a folder on Android and opens both revisions of a WebDAV file', async () => {
         await refreshFiles();

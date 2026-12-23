@@ -28,7 +28,7 @@ Use a dedicated, unlocked Android device with USB debugging authorized and ownCl
 LIVE_OWNCLOUD_ANDROID=1 LIVE_WEBDAV_URL=https://<staging-host> pnpm test:e2e test/e2e/owncloud-android.e2e.test.ts
 ```
 
-The suite uses ADB and UI Automator. The `ACTION_SEND` case shares generated text into the sandbox through the personal Space picker, then reads the uploaded file back over WebDAV. The second case creates a folder in ownCloud, writes a text file there through the generic WebDAV mount and checks the Android text viewer before and after a same-length overwrite. If the first tap after replacement opens details or an empty view, it returns to the list and opens the file once more. See the [device report](../../docs/ocis-probe-report.md#owncloud-android-500-on-android-12-2026-12-18) for the observed limitation. Teardown trashes the sandbox. Sign out of the temporary account and tear down staging after verification.
+The suite uses ADB and UI Automator. The large-file case generates a 12 MiB MediaStore file by default in Downloads, shares it through the app, compares the downloaded SHA-256 to the phone copy and removes the generated file. Set `LIVE_CHUNKING_MB=105` to exercise an upload beyond a 100 MB ingress limit. The device needs enough space for the file and the ownCloud cache. The `ACTION_SEND` case shares generated text into the sandbox through the personal Space picker, then reads the uploaded file back over WebDAV. The file-viewer case creates a folder in ownCloud, writes a text file there through the generic WebDAV mount and checks the Android text viewer before and after a same-length overwrite. If the first tap after replacement opens details or an empty view, it returns to the list and opens the file once more. See the [device report](../../docs/ocis-probe-report.md#owncloud-android-500-on-android-12-2026-12-18) for the observed limitation. Teardown trashes the sandbox. Sign out of the temporary account and tear down staging after verification.
 
 ---
 
@@ -45,13 +45,13 @@ The suite uses ADB and UI Automator. The `ACTION_SEND` case shares generated tex
 ### 2. Deploy, Test, and Tear Down
 
 ```bash
-# 1. Deploy isolated staging Worker + TUS_UPLOADS and AUTH_DO SQLite DOs
+# 1. Deploy the isolated staging Worker with the SQLite DO bindings and migrations from wrangler.staging.example.jsonc
 pnpm exec wrangler deploy -c wrangler.staging.jsonc
 
 # 2. Sync allowlisted runtime bindings from .env (excludes X_DEV_GATE; Worker validates config at runtime)
 node scripts/sync-staging-secrets.mjs
 
-# 3. Run live E2E tests (default: 12 MiB streaming PUT + 12 MiB multi-chunk TUS)
+# 3. Run live E2E tests (default: 12 MiB each for streaming PUT, TUS and sequential Chunking NG replacement)
 LIVE_WEBDAV_URL=https://<staging-host> pnpm test:e2e test/e2e/live-deployment.e2e.test.ts
 
 # Optional: large-payload / isolate-memory acceptance (e.g. OC-06 / OC-10)
@@ -75,7 +75,7 @@ pnpm exec wrangler delete -c wrangler.staging.jsonc --force
 ## Writing Live E2E Tests & Fixtures
 
 - **Reuse the sandbox fixture**: import `createLiveSandbox`, `loadLiveConfig`, `deterministicBytes`, and `sha256Hex` from `test/e2e/fixtures/live-sandbox.ts`.
-  - `createLiveSandbox()` creates an isolated `e2e-sandbox-<timestamp>-<rand>/` folder under `WEBDAV_PATH` via `MKCOL` and exposes `putStream()`, `getAndHash()`, `tusUpload()`, `request()`, and `cleanup()`.
+  - `createLiveSandbox()` creates an isolated `e2e-sandbox-<timestamp>-<rand>/` folder under `WEBDAV_PATH` via `MKCOL` and exposes `putStream()`, `getAndHash()`, `chunkedUpload()`, `tusUpload()`, `request()`, and `cleanup()`.
   - Create one suite-level sandbox in `beforeAll` and always call `await sandbox?.cleanup()` in `afterAll` (moves the temporary folder to Google Drive Trash).
 - **Gate opt-in execution**: wrap live HTTP suites in `describe.skipIf(!process.env.LIVE_WEBDAV_URL)`. Live rclone additionally requires `LIVE_RCLONE=1` and fails setup if the target URL or pinned binary is missing.
 - **Keep scope focused on our system**: test real Worker + Durable Object + Google Drive integration contracts (streaming memory behavior, TUS chunk persistence, Drive v3 ETags/revisions/range reads, Drive metadata/listing consistency). Do **not** add tests for Cloudflare platform behavior (e.g. Edge WAF `403` rules or plan-level `413` ingress limits) or duplicate unit/mocked assertions already covered in `test/worker/`.
@@ -90,6 +90,7 @@ pnpm exec wrangler delete -c wrangler.staging.jsonc --force
 | `LIVE_WEBDAV_USER` / `LIVE_WEBDAV_PASS` | Optional override | Overrides `USERS` credentials for Basic Auth |
 | `X_DEV_GATE` | Optional (`.env` or env) | Sent as `X-Dev-Gate` header when present to pass Edge WAF |
 | `LIVE_PUT_MB` | `12` | Streaming resumable `PUT` payload size in MiB |
+| `LIVE_CHUNKING_MB` | `12` | Sequential Android-style DAV replacement size in MiB, above 10,240,000 bytes |
 | `LIVE_TUS_MB` | `12` | Total TUS multi-chunk upload size in MiB |
 | `LIVE_TUS_CHUNK_MB` | `4` | Per-`PATCH` TUS chunk size in MiB |
 | `RCLONE_BIN` | Required for selected rclone suites | Path to an exact rclone `v1.76.0` binary |

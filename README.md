@@ -6,7 +6,7 @@ A Cloudflare Workers script that transforms Google Drive into a WebDAV server.
 
 - **WebDAV Support**: Mount your Google Drive in Windows Explorer, macOS Finder, Infuse, rclone, and other DAV clients.
 - **High Performance**: Uses Cloudflare Workers with bounded isolate-local caching.
-- **Resumable Uploads**: Supports Google Drive resumable uploads for streaming `PUT` and Durable Object-backed TUS sessions.
+- **Resumable Uploads**: Supports streaming `PUT`, TUS, and [sequential ownCloud Chunking NG](docs/webdav-behavior.md#owncloud-chunking-ng) uploads to Google Drive.
 - **Multi-Status Support**: Implements WebDAV operations (`PROPFIND`, `PROPPATCH`, `MKCOL`, `MOVE`, `COPY`, `DELETE`, etc.).
 - **Environment Variables**: Configure credentials and behavior via Cloudflare bindings and secrets.
 
@@ -31,7 +31,7 @@ See [WebDAV behavior details](docs/webdav-behavior.md) for protocol semantics an
 2. **Deploy to Cloudflare**:
 
    - Install dependencies with `pnpm install --frozen-lockfile` and deploy with `pnpm exec wrangler deploy`. Choose your Worker name in `wrangler.jsonc` first.
-   - Keep the Durable Object bindings and migrations in `wrangler.jsonc`; resumable TUS uploads and OAuth tokens require durable storage.
+   - Keep the Durable Object bindings and migrations in `wrangler.jsonc`. When upgrading a custom configuration, add `CHUNK_UPLOADS` and migration `v4-chunks` to enable Chunking NG. A chunked overwrite moves the old file to Trash and gives the replacement a new Drive ID. Ordinary PUT and TUS continue to update the original file in place.
    - Set `CLIENT_ID`, `CLIENT_SECRET`, `REFRESH_TOKEN`, and `USERS` (or optional Cloudflare Access + OIDC secrets below) before using the Worker. Store sensitive values as Cloudflare encrypted secrets rather than committing them to source.
 
 ## Environment Variables

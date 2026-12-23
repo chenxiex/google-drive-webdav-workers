@@ -7,6 +7,7 @@ declare namespace Cloudflare {
 	}
 	interface Env {
 		TUS_UPLOADS: DurableObjectNamespace<import("./src/tus/upload-do").TusUpload>;
+		CHUNK_UPLOADS?: DurableObjectNamespace<import("./src/chunking/upload-do").ChunkUpload>;
 		AUTH_DO?: DurableObjectNamespace<import("./src/auth/auth-do").AuthStore>;
 		SYNC_INDEX?: DurableObjectNamespace<import("./src/sync/index-do").SyncIndex>;
 		CLIENT_ID: string;

@@ -15,6 +15,7 @@ for (let i = 0; i < BASE_PATTERN.length; i++) {
 export interface LiveConfig {
 	origin: string;
 	basePath: string;
+	username: string;
 	authHeader: string;
 	gateHeaders: Record<string, string>;
 }
@@ -53,6 +54,10 @@ export interface LiveSandbox {
 		durationMs: number;
 	}>;
 	getAndHash: (name: string, headers?: Record<string, string>) => Promise<LiveResponse>;
+    chunkedUpload: (name: string, totalBytes: number, mtime: number) => Promise<{
+        response: LiveResponse;
+        sha256: string;
+    }>;
 	tusUpload: (name: string, totalBytes: number, chunkBytes: number) => Promise<{
 		chunks: number;
 		sha256: string;
@@ -196,6 +201,7 @@ export function loadLiveConfig(envFile = '.env'): LiveConfig {
 	return {
 		origin: parsedUrl.origin,
 		basePath,
+		username: user,
 		authHeader: 'Basic ' + Buffer.from(`${user}:${pass}`, 'utf8').toString('base64'),
 		gateHeaders: gate ? { 'X-Dev-Gate': gate } : {},
 	};
@@ -240,7 +246,7 @@ async function sendStreamRequest({
 		req.on('timeout', () => {
 			stopWriting = true;
 			wake();
-			req.destroy(new Error(`Request timed out after ${timeoutMs}ms: ${method} ${parsed.pathname}`));
+			req.destroy(Object.assign(new Error(`Request timed out after ${timeoutMs}ms: ${method}`), { code: 'ETIMEDOUT' }));
 		});
 
 		req.on('error', (err) => {
@@ -418,6 +424,60 @@ export async function createLiveSandbox(envFile = '.env'): Promise<LiveSandbox> 
 				hashResponse: true,
 			});
 		},
+        async chunkedUpload(name: string, totalBytes: number, mtime: number) {
+            const user = encodeURIComponent(config.username);
+            const collection = `${config.origin}/remote.php/dav/uploads/${user}/${crypto.randomUUID()}`;
+            const created = await request({ url: collection, method: 'MKCOL' });
+            if (created.status !== 201) throw new Error(`Chunking MKCOL failed (${created.status})`);
+            const hash = crypto.createHash('sha256');
+            const chunkSize = 10_240_000;
+            const cleanupChunks = async () => {
+                const removed = await request({ url: collection, method: 'DELETE' });
+                if (removed.status !== 204 && removed.status !== 404) {
+                    throw new Error(`Chunking cleanup failed (${removed.status})`);
+                }
+            };
+            try {
+                let index = 0;
+                for (let offset = 0; offset < totalBytes; offset += chunkSize, index++) {
+                    const bytes = deterministicBytes(offset, Math.min(chunkSize, totalBytes - offset));
+                    hash.update(bytes);
+                    const put = () => request({
+                        url: `${collection}/${index}`,
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/octet-stream' },
+                        bodyBuffer: bytes,
+                    });
+                    // A connection can fail after Drive accepted the part. Replay identical bytes only.
+                    const part = await put().catch(error => {
+                        if (error.code !== 'ECONNRESET' && error.code !== 'ETIMEDOUT') throw error;
+                        return put();
+                    });
+                    if (part.status !== 201 && part.status !== 204) {
+                        throw new Error(`Chunking PUT ${index} failed (${part.status})`);
+                    }
+                }
+                // Android 5.0.0 sends one additional empty part after the data.
+                const empty = await request({ url: `${collection}/${index}`, method: 'PUT', bodyBuffer: Buffer.alloc(0) });
+                if (empty.status !== 201 && empty.status !== 204) {
+                    throw new Error(`Chunking empty PUT failed (${empty.status})`);
+                }
+                const target = [sandboxName, ...name.split('/')].map(encodeURIComponent).join('/');
+                const response = await request({
+                    url: `${collection}/.file`,
+                    method: 'MOVE',
+                    headers: {
+                        Destination: `${config.origin}/remote.php/dav/files/${user}/${target}`,
+                        'OC-Total-Length': String(totalBytes),
+                        'X-OC-Mtime': String(mtime),
+                    },
+                    timeoutMs: 10_000,
+                });
+                return { response, sha256: hash.digest('hex') };
+            } finally {
+                await cleanupChunks();
+            }
+        },
 		async tusUpload(name: string, totalBytes: number, chunkBytes: number) {
 			if (chunkBytes <= 0) throw new Error('chunkBytes must be positive');
 			const startedAt = Date.now();

@@ -39,7 +39,9 @@ export interface StorageQuota {
  * Excludes Google Workspace native documents and Drive Shortcuts while keeping
  * folders and ordinary files visible to WebDAV clients.
  */
-export function isVisibleDriveItem(file: { mimeType?: string }): boolean {
+export function isVisibleDriveItem(file: { mimeType?: string; name?: string }): boolean {
+    // A literal slash is legal in a Drive name, but never in a DAV path segment.
+    if (file.name && /^\.webdav-upload\/[0-9a-f-]{36}$/.test(file.name)) return false;
     return !file.mimeType?.startsWith(GOOGLE_APPS_MIME_PREFIX) || file.mimeType === FOLDER_MIME;
 }
 

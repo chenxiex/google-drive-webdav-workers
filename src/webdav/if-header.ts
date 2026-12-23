@@ -284,7 +284,7 @@ export async function evaluateParsedIf(
 export async function evaluateIfHeader(
     drive: DriveClient,
     request: Request,
-    mount: DavMount,
+    mount: Pick<DavMount, 'fpath'>,
     principal: AuthPrincipal,
     selectedResource?: { etag: string | undefined },
 ): Promise<boolean> {

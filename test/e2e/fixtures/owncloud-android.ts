@@ -30,8 +30,8 @@ async function screen() {
 
 type Node = Awaited<ReturnType<typeof screen>>[number];
 
-export async function waitFor(label: string, matches: (node: Node) => boolean) {
-    const deadline = Date.now() + 60_000;
+export async function waitFor(label: string, matches: (node: Node) => boolean, timeoutMs = 60_000) {
+    const deadline = Date.now() + timeoutMs;
     do {
         const nodes = await screen();
         const match = nodes.find(matches);
@@ -65,15 +65,19 @@ export async function back() {
     await adb('shell', 'input', 'keyevent', 'KEYCODE_BACK');
 }
 
+async function selectShareFolder(sandbox: string) {
+    await tap(await waitFor('the personal Space picker', node => node.id === 'spaces_list_item_card'));
+    await tap(await waitFor('the share destination', node => node.id === 'filename' && node.text === sandbox));
+    await waitFor('the selected share folder', node => !node.id && node.text === sandbox);
+    await tap(await waitFor('the upload action', node => node.id === 'uploader_choose_folder'));
+}
+
 export async function shareTextToFolder(sandbox: string) {
     const subject = 'AndroidShare';
     const content = `shared-${randomUUID()}`;
     await adb('shell', 'am', 'start', '-W', '-a', 'android.intent.action.SEND', '-t', 'text/plain',
         '--es', 'android.intent.extra.TEXT', content, '--es', 'android.intent.extra.SUBJECT', subject, '-p', PACKAGE);
-    await tap(await waitFor('the personal Space picker', node => node.id === 'spaces_list_item_card'));
-    await tap(await waitFor('the share destination', node => node.id === 'filename' && node.text === sandbox));
-    await waitFor('the selected share folder', node => !node.id && node.text === sandbox);
-    await tap(await waitFor('the upload action', node => node.id === 'uploader_choose_folder'));
+    await selectShareFolder(sandbox);
     await waitFor('the suggested filename', node => node.id === 'inputFileName' && node.text === subject);
     await tap(await waitFor('confirm text upload', node => node.id === 'button1'));
     await waitFor('the file list after sharing', node => node.id === 'root_toolbar_title');
@@ -93,4 +97,33 @@ export async function createFolder(sandbox: string) {
     await tap(await waitFor('confirm folder creation', node => node.id === 'button1'));
     await waitFor('the created folder', node => node.id === 'Filename' && node.text === name);
     return name;
+}
+
+// MediaStore provides a content URI readable by the share receiver on scoped storage.
+export async function shareLargeFile(sandbox: string, sizeMiB: number) {
+    const name = `Android-${randomUUID()}.bin`;
+    const collection = 'content://media/external/file';
+    const where = `--where "_display_name='${name}'"`;
+    await adb('shell', `content insert --uri ${collection} --bind _display_name:s:${name} --bind mime_type:s:application/octet-stream --bind relative_path:s:Download/`);
+    try {
+        const row = await adb('shell', `content query --uri ${collection} --projection _id ${where}`);
+        const id = row.match(/_id=(\d+)/)?.[1];
+        if (!id) throw new Error('Android MediaStore did not create the test file');
+        const uri = `${collection}/${id}`;
+        const output = await adb('shell', `dd if=/dev/urandom bs=1048576 count=${sizeMiB} 2>/dev/null | content write --uri ${uri} && sha256sum /sdcard/Download/${name}`);
+        const digest = output.match(/^[0-9a-f]{64}/m)?.[0];
+        if (!digest) throw new Error('Could not read the generated Android file');
+        // Android grants URI read access through Intent.data. EXTRA_STREAM alone
+        // opens the picker but can leave the receiver unable to copy the file.
+        await adb('shell', 'am', 'start', '-W', '-a', 'android.intent.action.SEND', '-d', uri, '-t', 'application/octet-stream',
+            '--eu', 'android.intent.extra.STREAM', uri, '--grant-read-uri-permission', '-n', PACKAGE + '/.ui.activity.ReceiveExternalFilesActivity');
+        await selectShareFolder(sandbox);
+        await waitFor('the file list after sharing', node => node.id === 'root_toolbar_title');
+        await openItem(sandbox);
+        await waitFor('the completed large file', node => node.id === 'Filename' && node.text === name, 900_000);
+        await back();
+        return { name, digest };
+    } finally {
+        await adb('shell', `content delete --uri ${collection} ${where}`);
+    }
 }

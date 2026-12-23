@@ -1,6 +1,6 @@
 import { type RuntimeConfig } from '../config';
 import { StatusError, TransferError, encodeQueryString, escapeQuery, trimString } from '../http';
-import { type SyncIndexClient } from '../sync/client';
+import { SyncIndexClient } from '../sync/client';
 import { type IndexedPathItem, type SyncFile, type SyncMutation } from '../sync/types';
 import { type MemoryCache, isolateCache, scopedCacheKey } from './cache';
 import { getAccessToken } from './oauth';
@@ -25,6 +25,13 @@ function parseNonNegativeBigInt(value: unknown): bigint | undefined {
         return BigInt(value);
     }
     return undefined;
+}
+
+export function createDriveClient(config: RuntimeConfig, env: Env): DriveClient {
+    const sync = env.SYNC_INDEX
+        ? new SyncIndexClient(env.SYNC_INDEX, config.rootId)
+        : null;
+    return new DriveClient(config, sync);
 }
 
 export class DriveClient {

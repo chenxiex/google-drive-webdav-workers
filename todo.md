@@ -117,7 +117,8 @@
   - [x] ownCloud Android 5.0.0（Android 12）已实测浏览器登录、目录刷新、建目录、下载、应用内上传、图片预览、重命名、复制和删除。见[实机报告](docs/ocis-probe-report.md#owncloud-android-500-on-android-12-2026-12-18)和[真机 E2E](test/e2e/AGENTS.md#live-owncloud-android)。
   - [x] OCS v1/v2 已补齐 `files_sharing.search_min_length: 3`，分享 API 和公开链接保持关闭。Android 真机 E2E 已通过系统分享入口选择个人空间子目录、上传文本并经 WebDAV 回读核对。见[对照记录](docs/probes/2026-12-22/android/README.md)。
   - [x] 已在官方 oCIS 8.2.4 上复现 Android 同步期间首次打开文本停在详情或空目录的问题，文件长度变化时也可触发。跟踪 [owncloud/android#4761](https://github.com/owncloud/android/issues/4761)。
-  - [x] 已核对 Android 5.0.0 的[上传路径](docs/probes/2026-12-22/android/README.md#upload-protocol)。客户端未实现 TUS，当前走普通 `PUT`，受单次请求入口上限约束。
+  - [x] 已核对 Android 5.0.0 的[上传路径](docs/probes/2026-12-22/android/README.md#upload-protocol)。客户端未实现 TUS。已支持[顺序 Chunking NG](docs/webdav-behavior.md#owncloud-chunking-ng)，超过 10,240,000 字节的文件可分块上传。覆盖时旧文件进入回收站，替换文件使用新的 Drive ID。已验收 Android 真机 105 MiB 新建和 HTTP 12 MiB 覆盖。
+  - [x] 2026-12-23 用 `LIVE_CHUNKING_MB=105` 通过 [Chunking NG 覆盖 E2E](test/e2e/live-deployment.e2e.test.ts)。真实 Drive 上用 105 MiB 文件覆盖 1 KiB 原文件，`MOVE` 约 4.16 秒返回 `204`，文件 ID 已变更，下载大小、SHA-256 和修改时间均匹配。
   - 通过 Staging Worker + `wrangler tail`/脱敏日志完成 Linux/Windows Desktop 7.1.1 双向同步（含单实例 WebFinger `404` 回退、实际 OAuth 回环、轮询节奏与 VFS），保留 rclone 回归。
   - 在真实部署的 Cloudflare 环境中实测超过单次入口上限的大文件上传及 DO 请求/存储成本。
 

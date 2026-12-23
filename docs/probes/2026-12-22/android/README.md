@@ -34,4 +34,20 @@ Each reference overwrite returned 204. The directory PROPFIND identified a non-c
 
 Both the [file system](https://github.com/owncloud/android/blob/v5.0.0/owncloudApp/src/main/java/com/owncloud/android/workers/UploadFileFromFileSystemWorker.kt#L230-L299) and [content URI](https://github.com/owncloud/android/blob/v5.0.0/owncloudApp/src/main/java/com/owncloud/android/workers/UploadFileFromContentUriWorker.kt#L239-L273) paths default to a single PUT. Neither implements TUS. The [capability check](https://github.com/owncloud/android/blob/v5.0.0/owncloudDomain/src/main/java/com/owncloud/android/domain/capabilities/model/OCCapability.kt#L60-L63) requires `files.bigfilechunking=true` and a numeric `dav.chunking >= 1.0` to use legacy DAV chunking for files strictly larger than [10,240,000 bytes](https://github.com/owncloud/android/blob/v5.0.0/owncloudComLibrary/src/main/java/com/owncloud/android/lib/resources/files/chunks/ChunkedUploadFromFileSystemOperation.kt#L81-L120). That flow creates a temporary collection, uploads numbered parts using PUT, and moves the assembled `.file` to the destination.
 
-The Worker advertises `files.tus_support` and disables legacy chunking. The 12,582,912-byte share above used one PUT, as did the earlier 12,582,969-byte staging upload. Single-request ingress limits still apply to this client.
+Before enabling [Chunking NG](../../../webdav-behavior.md#owncloud-chunking-ng), the Worker advertised only `files.tus_support` for resumable uploads. The 12,582,912-byte share above used one PUT, as did the earlier 12,582,969-byte staging upload.
+
+### Sequential Chunking NG on staging
+
+With `CHUNK_UPLOADS` bound, the Android 5.0.0 app shared a 105 MiB MediaStore file from the phone into the personal Space. The first ADB share opened the picker without starting a transfer. Resending the intent with the same URI in both the data field and `EXTRA_STREAM` plus a read grant started the upload. The [device fixture](../../../../test/e2e/fixtures/owncloud-android.ts) now supplies both fields. A fully automated 12 MiB rerun passed in 127 seconds, including the download and SHA-256 comparison.
+
+| Request | Observed result |
+| --- | --- |
+| `MKCOL` under `/remote.php/dav/uploads/<user>/` | `201` |
+| `PUT` parts 0 through 9 | 10,240,000 bytes each, all `201` |
+| `PUT` parts 10 and 11 | 7,700,480 bytes and 0 bytes, both `201` |
+| `MOVE .file` | `201` in about 3 seconds at the Worker |
+| WebDAV download | 110,100,480 bytes, SHA-256 equal to the phone file |
+
+The Android test covers creation. The [live HTTP test](../../../../test/e2e/live-deployment.e2e.test.ts) exercised the same request sequence to overwrite an existing file with 12 MiB. MOVE returned `204` in about 5.6 seconds at the Worker. The new file ID differed from the old one, and its downloaded bytes and modification time matched the source.
+
+On 2026-12-23 the same live HTTP test ran with `LIVE_CHUNKING_MB=105` to match the device upload size. It replaced a 1 KiB file on Google Drive with 110,100,480 bytes in 11 data parts and one empty part. The Worker returned `204` for MOVE in 4.16 seconds. The file ID changed, and the downloaded length, SHA-256 and Last-Modified matched the upload. The test and sandbox cleanup took 54 seconds.

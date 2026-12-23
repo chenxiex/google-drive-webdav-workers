@@ -129,6 +129,8 @@ describe('OCS v1/v2 cloud user and capabilities', () => {
                 supportedTypes: ['sha1', 'md5', 'sha256'],
                 preferredUploadType: 'sha1',
             });
+            expect(caps.files.bigfilechunking).toBe(true);
+            expect(caps.dav.chunking).toBe('1.0');
             expect(caps.files.tus_support).toEqual({
                 version: '1.0.0',
                 resumable: '1.0.0',
@@ -164,6 +166,8 @@ describe('OCS v1/v2 cloud user and capabilities', () => {
             const doc = new DOMParser().parseFromString(capText, 'application/xml');
             expect(doc.getElementsByTagName('pollinterval')[0]?.textContent).toBe('30000');
             expect(doc.getElementsByTagName('webdav-root')[0]?.textContent).toBe('webdav');
+            expect(doc.getElementsByTagName('bigfilechunking')[0]?.textContent).toBe('true');
+            expect(doc.getElementsByTagName('chunking')[0]?.textContent).toBe('1.0');
             expect(doc.getElementsByTagName('max_chunk_size')[0]?.textContent).toBe('10485760');
             expect(doc.getElementsByTagName('files_sharing')[0]?.getElementsByTagName('search_min_length')[0]?.textContent).toBe('3');
             expect(doc.getElementsByTagName('projects')[0]?.textContent).toBe('false');

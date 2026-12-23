@@ -1,10 +1,11 @@
 import { type BatchBudget, type DriveBatchRequest, MAX_BATCH_SIZE, executeBatch } from '../drive/batch';
 import { type DriveClient } from '../drive/client';
-import { COPY_METADATA_FIELDS, FOLDER_MIME, SYNC_FILE_FIELDS, isVisibleDriveItem } from '../drive/types';
+import { COPY_METADATA_FIELDS, FOLDER_MIME, SYNC_FILE_FIELDS, type UploadedDriveFile, isVisibleDriveItem } from '../drive/types';
 import { StatusError, TransferError, encodeQueryString, errorStatus, escapeQuery, splitPath } from '../http';
 import { hasHttpPreconditions } from '../http-preconditions';
 import { type CopyMetadata, type IndexedCopyItem, MAX_FOLDER_COPY_ITEMS, type SyncFile } from '../sync/types';
 import { type AuthPrincipal } from '../ocis/profile';
+import { applyCompletionHeaders } from '../tus/protocol';
 import { type DavMount, resolveDestinationMount } from './mount';
 import { checkWritePreconditions } from './preconditions';
 
@@ -184,7 +185,7 @@ async function handleTransfer(
         return new Response(null, { status: 412 });
     }
     const { parent } = splitPath(fpath);
-    const { name, parent: destParent } = splitPath(destPath);
+    const { parent: destParent } = splitPath(destPath);
     const sourceParentId = source.parents?.[0];
     // Same-directory operations already have the parent ID. Only resolve
     // the destination parent when needed; do not add read-after-write probes.
@@ -201,14 +202,42 @@ async function handleTransfer(
     const precondition = await checkWritePreconditions(drive, request, source);
     if (precondition) return precondition;
 
-    const parentId = parentMetadata.id;
-    const isFolder = source.mimeType === FOLDER_MIME;
     const budget = { usedBatches: 0, maxBatches: FOLDER_COPY_LIMITS.maxBatches };
-    const descendants = copy && isFolder && depth === 'infinity'
+    const descendants = copy && source.mimeType === FOLDER_MIME && depth === 'infinity'
         ? (await drive.sync?.getCopySubtree(source.id)) ?? await listCopySubtree(drive, source.id, budget)
         : null;
+    const { response } = await publishTransfer(drive, {
+        source, target, fpath, destPath, destination, parentId: parentMetadata.id,
+        copy, descendants, budget,
+    });
+    return response;
+}
+
+interface PublishTransferOptions {
+    source: UploadedDriveFile & { id: string };
+    target?: Pick<SyncFile, 'id' | 'mimeType'> | null;
+    fpath: string;
+    destPath: string;
+    destination?: string;
+    parentId: string;
+    copy: boolean;
+    descendants: IndexedCopyItem[] | null;
+    budget: BatchBudget;
+    chunk?: { modifiedTime?: string };
+}
+
+interface TransferResult {
+    response: Response;
+    uncertain?: boolean;
+}
+
+async function publishTransfer(drive: DriveClient, options: PublishTransferOptions): Promise<TransferResult> {
+    const { source, target, fpath, destPath, destination, parentId, copy, descendants, budget, chunk } = options;
+    const { name } = splitPath(destPath);
+    const sourceParentId = source.parents?.[0] ?? (chunk ? drive.config.rootId : undefined);
+    const isFolder = source.mimeType === FOLDER_MIME;
     const needsStage = copy && (Boolean(target) || descendants !== null);
-    const headers = await drive.jsonHeaders();
+    let headers: Record<string, string> = {};
     let targetTrashed = false;
     let publishAttempted = false;
     let stageId: string | undefined;
@@ -218,6 +247,7 @@ async function handleTransfer(
     let completed = false;
     const stageName = needsStage ? '.webdav-copy-' + crypto.randomUUID() : undefined;
     try {
+        headers = await drive.jsonHeaders();
         if (copy && isFolder) {
             const created = await drive.transferCreate(folderCopyBody(source, stageName || name, parentId), headers);
             published = created;
@@ -246,17 +276,26 @@ async function handleTransfer(
             const parents = sourceParentId !== parentId
                 ? '&addParents=' + encodeURIComponent(parentId) + (sourceParentId ? '&removeParents=' + encodeURIComponent(sourceParentId) : '')
                 : '';
-            published = await drive.transferWrite(source.id, { name }, headers, false, parents);
+            if (chunk) publishAttempted = true;
+            published = await drive.transferWrite(source.id, {
+                name,
+                ...(chunk?.modifiedTime !== undefined ? { modifiedTime: chunk.modifiedTime } : {}),
+            }, headers, false, parents);
         }
         completed = true;
-        await drive.notifySync({
+        const notification = drive.notifySync({
             items: [...(replaced ? [replaced] : []), ...(published ? [published] : []), ...copiedItems],
             ...(!published ? { invalidate: [parentId] } : {}),
         });
-        return new Response(null, {
-            status: target ? 204 : 201,
-            ...(!copy && !target ? { headers: { Location: destination } } : {}),
-        });
+        if (chunk) {
+            await notification.catch(error => console.error('Chunk upload sync update failed:', error));
+        } else {
+            await notification;
+        }
+        const responseHeaders = new Headers();
+        if (!copy && !target && destination) responseHeaders.set('Location', destination);
+        if (chunk) applyCompletionHeaders(responseHeaders, { ...source, ...published });
+        return { response: new Response(null, { status: target ? 204 : 201, headers: responseHeaders }) };
     } catch (error) {
         let message = error instanceof Error ? error.message : String(error);
         const definitive = error instanceof TransferError && error.definitive;
@@ -287,10 +326,14 @@ async function handleTransfer(
             message += '; recovery copy: ' + stageName + (stageId ? ' (ID ' + stageId + ')' : ' (creation outcome may be uncertain)');
         }
         if (target) message += '; previous destination ID: ' + target.id;
-        return new Response(message, {
-            status: errorStatus(error),
-            headers: error instanceof StatusError ? error.headers : undefined,
-        });
+        if (chunk) message += '; upload stage ID: ' + source.id;
+        return {
+            uncertain: publishAttempted && !definitive,
+            response: new Response(message, {
+                status: errorStatus(error),
+                headers: error instanceof StatusError ? error.headers : undefined,
+            }),
+        };
     } finally {
         // Also evict after failed/ambiguous writes, not just confirmed ones.
         // Evict after Drive writes so the confirmed result is visible locally.
@@ -314,4 +357,26 @@ export function handleMove(drive: DriveClient, request: Request, mount: DavMount
 
 export function handleCopy(drive: DriveClient, request: Request, mount: DavMount, principal: AuthPrincipal): Promise<Response> {
     return handleTransfer(drive, request, mount, principal, true);
+}
+
+// The caller validates the final destination before committing the staged upload.
+export async function publishChunkUpload(drive: DriveClient, options: {
+    file: UploadedDriveFile & { id: string };
+    stagePath: string;
+    targetPath: string;
+    parentId: string;
+    targetId?: string;
+    modifiedTime?: string;
+}): Promise<TransferResult> {
+    return publishTransfer(drive, {
+        source: options.file,
+        target: options.targetId ? { id: options.targetId } : undefined,
+        fpath: options.stagePath,
+        destPath: options.targetPath,
+        parentId: options.parentId,
+        copy: false,
+        descendants: null,
+        budget: { usedBatches: 0, maxBatches: FOLDER_COPY_LIMITS.maxBatches },
+        chunk: { modifiedTime: options.modifiedTime },
+    });
 }

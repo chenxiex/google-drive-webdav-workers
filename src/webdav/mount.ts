@@ -59,6 +59,11 @@ export function classifyDavPrefix(
     return null;
 }
 
+export function matchesDavUser(user: string, principal: AuthPrincipal): boolean {
+    return user === principal.id || user === principal.email
+        || (principal.owner.startsWith('oidc:') && user === principal.owner.slice(5));
+}
+
 export function resolveDavMount(
     pathname: string,
     config: Pick<RuntimeConfig, 'basePath' | 'rootId'>,
@@ -89,10 +94,7 @@ export function resolveDavMount(
         const rawUserSeg = slashIndex === -1 ? rest : rest.slice(0, slashIndex);
         if (!rawUserSeg) return null;
         const decodedUser = decodeSegment(rawUserSeg);
-        const matchesPrincipal = decodedUser === principal.id
-            || (principal.email !== undefined && decodedUser === principal.email)
-            || (principal.owner.startsWith('oidc:') && decodedUser === principal.owner.slice(5));
-        if (!matchesPrincipal) {
+        if (!matchesDavUser(decodedUser, principal)) {
             return null;
         }
         const rawTail = slashIndex === -1 ? '' : rest.slice(slashIndex + 1);
@@ -110,7 +112,7 @@ export function resolveDavMount(
 export function resolveDestinationMount(
     destinationHeader: string,
     requestUrl: string,
-    sourceMount: DavMount,
+    sourceMount: Pick<DavMount, 'kind'>,
     config: Pick<RuntimeConfig, 'basePath' | 'rootId' | 'publicOrigin'>,
     principal: AuthPrincipal,
 ): DavMount {

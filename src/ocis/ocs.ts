@@ -181,13 +181,19 @@ export function handleOcsUser(request: Request, version: OcsVersion, principal: 
     });
 }
 
-export function handleOcsCapabilities(request: Request, version: OcsVersion, supportsSearch: boolean): Response {
-    if (!supportsSearch) return ocsResponse(request, version, CAPABILITIES_DATA);
+export function handleOcsCapabilities(request: Request, version: OcsVersion, supportsSearch: boolean, supportsChunks: boolean): Response {
+    const { capabilities } = CAPABILITIES_DATA;
+    const caps = supportsChunks ? {
+        ...capabilities,
+        files: { ...capabilities.files, bigfilechunking: true },
+        dav: { ...capabilities.dav, chunking: '1.0' },
+    } : capabilities;
+    if (!supportsSearch) return ocsResponse(request, version, { ...CAPABILITIES_DATA, capabilities: caps });
     return ocsResponse(request, version, {
         ...CAPABILITIES_DATA,
         capabilities: {
-            ...CAPABILITIES_DATA.capabilities,
-            dav: { ...CAPABILITIES_DATA.capabilities.dav, reports: ['search-files'] },
+            ...caps,
+            dav: { ...caps.dav, reports: ['search-files'] },
             search: {
                 property: {
                     name: { enabled: true },

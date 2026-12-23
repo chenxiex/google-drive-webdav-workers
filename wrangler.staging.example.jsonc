@@ -18,6 +18,7 @@
 	"durable_objects": {
 		"bindings": [
 			{ "name": "TUS_UPLOADS", "class_name": "TusUpload" },
+			{ "name": "CHUNK_UPLOADS", "class_name": "ChunkUpload" },
 			{ "name": "AUTH_DO", "class_name": "AuthStore" },
 			{ "name": "SYNC_INDEX", "class_name": "SyncIndex" }
 		]
@@ -25,6 +26,7 @@
 	"migrations": [
 		{ "tag": "v1-tus", "new_sqlite_classes": ["TusUpload"] },
 		{ "tag": "v2-auth", "new_sqlite_classes": ["AuthStore"] },
-		{ "tag": "v3-sync", "new_sqlite_classes": ["SyncIndex"] }
+		{ "tag": "v3-sync", "new_sqlite_classes": ["SyncIndex"] },
+		{ "tag": "v4-chunks", "new_sqlite_classes": ["ChunkUpload"] }
 	]
 }

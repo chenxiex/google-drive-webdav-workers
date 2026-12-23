@@ -6,6 +6,7 @@ const compat = {
 	compatibilityDate: '2026-04-15',
 	durableObjects: {
 		TUS_UPLOADS: { className: 'TusUpload', useSQLite: true },
+		CHUNK_UPLOADS: { className: 'ChunkUpload', useSQLite: true },
 		AUTH_DO: { className: 'AuthStore', useSQLite: true },
 		SYNC_INDEX: { className: 'SyncIndex', useSQLite: true },
 	},

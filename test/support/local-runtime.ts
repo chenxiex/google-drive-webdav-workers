@@ -23,6 +23,7 @@ export async function buildLocalRuntime(outboundService: (request: Request) => P
         compatibilityDate: '2026-04-15',
         durableObjects: {
             TUS_UPLOADS: { className: 'TusUpload', useSQLite: true },
+            CHUNK_UPLOADS: { className: 'ChunkUpload', useSQLite: true },
             SYNC_INDEX: { className: 'SyncIndex', useSQLite: true },
         },
         bindings: workerBindings,

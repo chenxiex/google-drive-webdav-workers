@@ -11,6 +11,7 @@
     "test:unit": "vitest run --project unit",
     "test:worker": "vitest run --project worker",
     "test:e2e": "vitest run --config test/e2e/vitest.config.mts",
+    "test:e2e:slow": "vitest run --config test/e2e/vitest.config.mts --tags-filter=slow",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit && tsc -p test/tsconfig.json --noEmit",
     "check": "pnpm typecheck && pnpm lint && pnpm test --run",

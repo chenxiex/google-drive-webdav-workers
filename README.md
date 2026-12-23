@@ -102,3 +102,4 @@ Cloudflare Access is a Zero Trust edge policy rather than a Worker binding, so i
 ## Documentation
 
 - [WebDAV & OAuth/OIDC behavior](docs/webdav-behavior.md) — Implemented protocol semantics and boundaries.
+- [Testing and staging](test/e2e/AGENTS.md#choosing-a-test-run) — `pnpm check` runs offline. Regular `pnpm test:e2e` excludes slow cases such as Android background uploads. Run those explicitly with `pnpm test:e2e:slow`.

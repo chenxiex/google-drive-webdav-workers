@@ -2,6 +2,16 @@
 
 All tests under `test/e2e/` are **opt-in** and excluded from the default offline `pnpm test --run` / `pnpm check` suite.
 
+## Choosing a test run
+
+| Command | What runs |
+| --- | --- |
+| `pnpm check` | Type checks, lint and offline unit and Worker tests |
+| `pnpm test:e2e` | Regular E2E cases with their existing fixture requirements and environment gates. The default Vitest filter excludes `slow`, even when all camera variables are set. |
+| `pnpm test:e2e:slow` | Only cases tagged `slow`, subject to the same fixture requirements and environment gates. Currently this selects [background camera uploads](#background-camera-uploads). |
+
+Use a controlled clock or a simulated event when that covers the behavior. Tag a case with `{ tags: ['slow'] }` when it must wait for a real device or external service to schedule work. Document the trigger, observed duration and timeout alongside its run command. A generous network timeout alone does not warrant the tag.
+
 ## E2E Suites
 
 - **Offline `rclone` E2E** (`test/e2e/rclone.e2e.test.ts`, Miniflare + `MockDrive`):
@@ -32,6 +42,8 @@ The suite uses ADB and UI Automator. The large-file case generates a 12 MiB Medi
 
 ### Background camera uploads
 
+**Slow, opt-in.** The last automated run took 12 minutes 53 seconds. Android schedules the installed app's folder scan on a 15-minute cycle. Mocking the Vitest clock cannot trigger it. Allow up to 30 minutes for the files to appear and 32 minutes for the test case, plus suite setup and teardown. The test continues as soon as both files are visible. A filename or `-t` filter on the regular command still excludes this case.
+
 On the dedicated phone, create an empty folder such as `DCIM/OCtest`. Create a separate top-level staging folder such as `OCmedia`. In ownCloud settings, enable automatic picture and video uploads for the staging account. For both media types, choose that local folder with the system picker, keep the originals and select the same remote folder. Leave settings so Android schedules the worker. Never select a folder containing personal media.
 
 With FFmpeg (including libx264) installed on the workstation, run the camera case separately from the personal file list. It generates a JPEG and an MP4, puts ownCloud in the background and pushes the files into the chosen folder. It checks DAV visibility every 30 seconds for up to two 15-minute scan periods, verifies both downloads against the source hashes and opens the uploads tab to check the two success rows. Cleanup removes only the generated files. After the test, turn off both automatic uploads and remove the test folders before signing out.
@@ -39,7 +51,7 @@ With FFmpeg (including libx264) installed on the workstation, run the camera cas
 Leave the screen unlocked and avoid opening ownCloud during the run. Record the device's background activity policy. If the OS freezes ownCloud, the transfer list may show a failure even after Drive accepted the bytes. See the [PFVM10 observations](../../docs/probes/2026-12-23/android/README.md#automatic-photo-and-video-uploads).
 
 ```bash
-LIVE_OWNCLOUD_ANDROID=1 LIVE_WEBDAV_URL=https://<staging-host> LIVE_ANDROID_CAMERA_DIR=OCtest LIVE_ANDROID_CAMERA_TARGET=OCmedia pnpm test:e2e test/e2e/owncloud-android.e2e.test.ts -t 'new camera'
+LIVE_OWNCLOUD_ANDROID=1 LIVE_WEBDAV_URL=https://<staging-host> LIVE_ANDROID_CAMERA_DIR=OCtest LIVE_ANDROID_CAMERA_TARGET=OCmedia pnpm test:e2e:slow test/e2e/owncloud-android.e2e.test.ts
 ```
 
 ---
@@ -107,7 +119,7 @@ pnpm exec wrangler delete -c wrangler.staging.jsonc --force
 | `LIVE_TUS_CHUNK_MB` | `4` | Per-`PATCH` TUS chunk size in MiB |
 | `RCLONE_BIN` | Required for selected rclone suites | Path to an exact rclone `v1.76.0` binary |
 | `LIVE_OWNCLOUD_ANDROID` | unset (`1` to enable) | Run the installed Android app against the live sandbox |
-| `LIVE_ANDROID_CAMERA_DIR` | unset (camera case skipped) | Dedicated local directory name under DCIM, using letters, digits, hyphens or underscores |
+| `LIVE_ANDROID_CAMERA_DIR` | unset (camera case skipped) | Dedicated local directory name under DCIM for `test:e2e:slow`, using letters, digits, hyphens or underscores |
 | `LIVE_ANDROID_CAMERA_TARGET` | Required for the camera case | Dedicated top-level staging folder name with the same character restrictions |
 | `FFMPEG_BIN` | `ffmpeg` | Workstation FFmpeg executable for generating camera samples |
 | `LIVE_RCLONE` | unset (`1` to enable) | Explicitly enables the live rclone suite |

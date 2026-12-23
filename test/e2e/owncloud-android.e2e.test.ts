@@ -84,7 +84,10 @@ describe.skipIf(process.env.LIVE_OWNCLOUD_ANDROID !== '1')('ownCloud Android aga
         await back();
     }, 300_000);
 
-    it.skipIf(!cameraFolder)('uploads new camera photos and videos in the background', async () => {
+    it.skipIf(!cameraFolder)('uploads new camera photos and videos in the background', {
+        tags: ['slow'],
+        timeout: 2 * scanPeriod + 120_000,
+    }, async () => {
         const target = process.env.LIVE_ANDROID_CAMERA_TARGET;
         if (!target || !/^[a-zA-Z0-9_-]+$/.test(target)) {
             throw new Error('Set LIVE_ANDROID_CAMERA_TARGET to a dedicated top-level staging folder');
@@ -113,5 +116,5 @@ describe.skipIf(process.env.LIVE_OWNCLOUD_ANDROID !== '1')('ownCloud Android aga
                 }
             }
         });
-    }, 2 * scanPeriod + 120_000);
+    });
 });

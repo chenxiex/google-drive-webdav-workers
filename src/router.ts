@@ -203,7 +203,7 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             if (auth instanceof Response) return auth;
             const missingDrive = assertDriveConfigured(config);
             if (missingDrive) return missingDrive;
-            return await handleChunkRequest(request, config, auth, env.CHUNK_UPLOADS);
+            return await handleChunkRequest(request, createDriveClient(config, env), auth, env.CHUNK_UPLOADS);
         }
         const davPrefix = classifyDavPrefix(pathname, config);
         if (!davPrefix) {

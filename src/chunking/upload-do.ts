@@ -1,16 +1,13 @@
 import { DurableObject } from 'cloudflare:workers';
 import { resolveConfig } from '../config';
-import { type DriveClient, createDriveClient } from '../drive/client';
-import { FOLDER_MIME, type UploadedDriveFile } from '../drive/types';
-import { StatusError, decodeSegment, escapeXml, splitPath } from '../http';
+import { DriveClient } from '../drive/client';
+import { StatusError, decodeSegment, escapeXml } from '../http';
 import {
     DRIVE_FLUSH_SIZE, MAX_TUS_REQUEST_BYTES, TUS_ALIGNMENT, driveUploadError,
-    parseDriveUploadResponse, parseNonNegativeInt, parseOcChecksum, parseUnixMtime,
+    parseDriveUploadResponse, parseNonNegativeInt, parseOcChecksum,
     readBoundedBody, requestDriveUpload, verifyDriveChecksums,
 } from '../tus/protocol';
-import { evaluateIfHeader } from '../webdav/if-header';
-import { checkWritePreconditions } from '../webdav/preconditions';
-import { publishChunkUpload } from '../webdav/transfer';
+import { type CleanupRetry, type Stage, checkStage, isStage, nextCleanupRetry, recoverStage } from './cleanup';
 
 const LIFETIME = 24 * 60 * 60 * 1000;
 
@@ -28,7 +25,16 @@ interface Session {
     tail: Uint8Array;
     pending?: Part;
     closing?: boolean;
-    publishing?: { stageId: string; targetId?: string };
+    rootId?: string;
+    stage?: Stage;
+    publishing?: { stageId: string; targetId?: string; claim?: string };
+    cleanup?: CleanupRetry;
+}
+
+export interface Publication {
+    file: Stage;
+    claim: string;
+    expires: number;
 }
 
 function partKey(index: number): string {
@@ -60,62 +66,94 @@ export class ChunkUpload extends DurableObject<Env> {
         });
     }
 
-    alarm(): Promise<void> {
+    // A late acknowledgement from a prior MOVE must not release a newer claim.
+    finish(claim: string, outcome: 'published' | 'rejected' | 'uncertain'): Promise<void> {
         return this.serialize(async () => {
             const session = await this.ctx.storage.get<Session>('session');
-            if (session && session.expires > Date.now()) await this.ctx.storage.setAlarm(session.expires);
-            else await this.clear(session);
+            if (!session?.publishing || session.publishing.claim !== claim || session.cleanup) return;
+            if (outcome === 'published') return this.clear();
+            if (outcome === 'rejected') delete session.publishing;
+            else delete session.publishing.claim;
+            await this.ctx.storage.put('session', session);
         });
     }
 
-    private async clear(session?: Session): Promise<void> {
-        // Before MOVE the unknown-length Drive session has no visible file.
-        // Never trash a file whose final rename might have succeeded.
-        if (session?.closing && !session.publishing && session.uploadUrl) {
-            const drive = createDriveClient(resolveConfig(this.env), this.env);
-            const response = await requestDriveUpload(() => drive.uploadResumableChunk(
-                session.uploadUrl!, 0, `bytes */${session.size}`, new Uint8Array(),
-            ));
-            if (response.ok) {
-                const file = await response.json<UploadedDriveFile>();
-                if (file.id && file.name === session.stageName) {
-                    const metadata = await drive.getPropertyMetadata(file.id);
-                    if (metadata.name === session.stageName) {
-                        const cleanup = await drive.trashFile(file.id);
-                        if (!cleanup.ok) throw await driveUploadError(cleanup, 'Could not clean up upload');
-                        await cleanup.body?.cancel();
-                    }
-                }
-            } else if ([308, 404, 410].includes(response.status)) {
-                await response.body?.cancel();
-            } else throw await driveUploadError(response, 'Could not check upload');
-        }
+    alarm(): Promise<void> {
+        return this.serialize(async () => {
+            const session = await this.ctx.storage.get<Session>('session');
+            if (!session) return;
+            if (session.expires > Date.now()) await this.ctx.storage.setAlarm(session.expires);
+            else await this.cleanup(session);
+        });
+    }
+
+    private async save(session: Session, part?: Part): Promise<void> {
+        await this.ctx.storage.transaction(async tx => {
+            await tx.put('session', session);
+            if (part) await tx.put(partKey(session.next - 1), part);
+            await tx.setAlarm(session.expires);
+        });
+    }
+
+    private async clear(): Promise<void> {
         await this.ctx.storage.deleteAll();
         await this.ctx.storage.deleteAlarm();
+    }
+
+    private async cleanup(session: Session): Promise<void> {
+        if (session.closing) {
+            try {
+                const config = resolveConfig(this.env);
+                if (!session.rootId || session.rootId === config.rootId) {
+                    const drive = new DriveClient(config);
+                    if (!session.stage && session.uploadUrl) {
+                        session.stage = await recoverStage(drive, session.uploadUrl, session.size, session.stageName);
+                    }
+                    const stage = session.stage;
+                    if (stage && (!session.publishing || session.publishing.stageId === stage.id)) {
+                        await checkStage(drive, stage, 'trash');
+                    }
+                }
+            } catch (error) {
+                const retry = nextCleanupRetry(error, session.cleanup);
+                if (retry) {
+                    session.expires = Date.now() + retry.delay;
+                    session.cleanup = retry.state;
+                    await this.save(session);
+                    return;
+                }
+                if (!(error instanceof StatusError && error.status === 404)) {
+                    console.warn('Chunk cleanup abandoned', {
+                        stageId: session.stage?.id ?? session.publishing?.stageId,
+                        status: error instanceof StatusError ? error.status : 502,
+                    });
+                }
+            }
+        }
+        await this.clear();
     }
 
     private async handle(request: Request): Promise<Response> {
         const { storage } = this.ctx;
         let session = await storage.get<Session>('session');
         if (session && session.expires <= Date.now()) {
-            await this.clear(session);
-            session = undefined;
+            await this.cleanup(session);
+            session = await storage.get<Session>('session');
         }
+        if (session?.cleanup) return new Response(null, { status: request.method === 'MKCOL' ? 409 : 404 });
         if (request.method === 'MKCOL') {
             if (session) return new Response(null, { status: 405 });
-            const expires = Date.now() + LIFETIME;
-            await storage.transaction(async tx => {
-                await tx.put<Session>('session', {
-                    stageName: '.webdav-upload/' + crypto.randomUUID(), expires,
-                    next: 0, size: 0, tail: new Uint8Array(),
-                });
-                await tx.setAlarm(expires);
+            await this.save({
+                rootId: resolveConfig(this.env).rootId,
+                stageName: '.webdav-upload/' + crypto.randomUUID(), expires: Date.now() + LIFETIME,
+                next: 0, size: 0, tail: new Uint8Array(),
             });
             return new Response(null, { status: 201 });
         }
         if (!session) return new Response(null, { status: 404 });
         if (request.method === 'DELETE') {
-            await this.clear(session);
+            if (session.publishing?.claim) return new Response('Publication in progress', { status: 409 });
+            await this.cleanup(session);
             return new Response(null, { status: 204 });
         }
         if (session.publishing) {
@@ -125,9 +163,9 @@ export class ChunkUpload extends DurableObject<Env> {
             return new Response(message, { status: 409 });
         }
         if (request.method === 'PROPFIND') return this.list(request, session.next);
-        const drive = createDriveClient(resolveConfig(this.env), this.env);
+        const drive = new DriveClient(resolveConfig(this.env));
         if (request.method === 'PUT') return this.put(request, drive, session);
-        if (request.method === 'MOVE') return this.move(request, drive, session);
+        if (request.method === 'MOVE') return this.prepare(request, drive, session);
         return new Response(null, { status: 405 });
     }
 
@@ -204,7 +242,8 @@ export class ChunkUpload extends DurableObject<Env> {
         session.size += bytes.length;
         session.next++;
         delete session.pending;
-        await this.ctx.storage.put({ session, [partKey(index)]: part });
+        session.expires = Date.now() + LIFETIME;
+        await this.save(session, part);
         return new Response(null, { status: 201 });
     }
 
@@ -239,53 +278,45 @@ export class ChunkUpload extends DurableObject<Env> {
         }
     }
 
-    private async move(request: Request, drive: DriveClient, session: Session): Promise<Response> {
+    private async prepare(request: Request, drive: DriveClient, session: Session): Promise<Response> {
         const { size, tail, uploadUrl } = session;
-        if (!uploadUrl || session.pending) throw new StatusError('Incomplete upload', 409);
+        if (session.pending || !session.next) throw new StatusError('Incomplete upload', 409);
         if (parseNonNegativeInt(request.headers.get('OC-Total-Length')) !== size) {
             throw new StatusError('Incorrect OC-Total-Length', 400);
         }
-        const modifiedTime = request.headers.has('X-OC-Mtime') ? parseUnixMtime(request.headers.get('X-OC-Mtime')!) : undefined;
         const checksum = request.headers.has('OC-Checksum') ? parseOcChecksum(request.headers.get('OC-Checksum')!) : undefined;
-        const targetPath = decodeURIComponent(request.headers.get('x-chunk-target')!);
-        const principal = JSON.parse(decodeURIComponent(request.headers.get('x-chunk-principal')!));
-        const parent = await drive.getFolderMetadata(splitPath(targetPath).parent);
-        if (!parent) throw new StatusError('Missing destination parent', 409);
-        const target = await drive.getMetadata(targetPath, { bypassLeafCache: true });
-        if (target && request.headers.get('Overwrite')?.toUpperCase() === 'F') return new Response(null, { status: 412 });
-        if (target?.mimeType === FOLDER_MIME) throw new StatusError('Cannot overwrite a collection', 409);
-        const precondition = await checkWritePreconditions(drive, request, target);
-        if (precondition) return precondition;
-        if (!(await evaluateIfHeader(drive, request, { fpath: targetPath }, principal))) {
-            return new Response(null, { status: 412 });
+        const resuming = session.closing;
+        if (!session.stage) {
+            if (!uploadUrl) throw new StatusError('Missing Drive session', 410);
+            session.closing = true;
+            session.expires = Date.now() + LIFETIME;
+            await this.save(session);
+            const range = size ? `bytes ${size - tail.length}-${size - 1}/${size}` : 'bytes */0';
+            const response = await requestDriveUpload(() => drive.uploadResumableChunk(uploadUrl, tail.length, range, tail));
+            const result = await parseDriveUploadResponse(response, size);
+            if (!result.completed || !isStage(result.file, session.stageName)) {
+                throw new StatusError('Drive did not confirm staged upload', 502);
+            }
+            session.stage = result.file;
+            session.tail = new Uint8Array();
+            delete session.uploadUrl;
+        }
+        // A repeated final PUT returns the original completion receipt even
+        // when the user has since moved or edited the file in Drive.
+        if (resuming && !await checkStage(drive, session.stage, 'verify')) {
+            await this.clear();
+            throw new StatusError('Staged file changed', 409);
         }
 
-        session.closing = true;
-        await this.ctx.storage.put('session', session);
-        const range = size ? `bytes ${size - tail.length}-${size - 1}/${size}` : 'bytes */0';
-        const response = await requestDriveUpload(() => drive.uploadResumableChunk(uploadUrl, tail.length, range, tail));
-        const result = await parseDriveUploadResponse(response, size);
-        if (!result.completed || !result.file.id || result.file.name !== session.stageName) {
-            throw new StatusError('Drive did not confirm staged upload', 502);
-        }
-        const file = { ...result.file, id: result.file.id };
+        const file = session.stage;
         if (checksum && !verifyDriveChecksums([checksum], file, !size)) {
-            await this.clear(session);
+            await this.cleanup(session);
             throw new StatusError('Checksum mismatch', 400);
         }
-        // Persist recovery IDs before the first mutation. After an interrupted
-        // rename a retry must never trash the newly published file.
-        session.publishing = { stageId: file.id, targetId: target?.id };
-        await this.ctx.storage.put('session', session);
-        const { response: published, uncertain } = await publishChunkUpload(drive, {
-            file, stagePath: '/' + session.stageName, targetPath, parentId: parent.id, targetId: target?.id, modifiedTime,
-        });
-        if (published.ok) {
-            await this.clear();
-        } else if (!uncertain) {
-            delete session.publishing;
-            await this.ctx.storage.put('session', session);
-        }
-        return published;
+        const claim = crypto.randomUUID();
+        session.publishing = { stageId: file.id, targetId: request.headers.get('x-chunk-target-id') ?? undefined, claim };
+        session.expires = Date.now() + LIFETIME;
+        await this.save(session);
+        return Response.json({ file, claim, expires: session.expires } satisfies Publication);
     }
 }

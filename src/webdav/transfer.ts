@@ -223,7 +223,7 @@ interface PublishTransferOptions {
     copy: boolean;
     descendants: IndexedCopyItem[] | null;
     budget: BatchBudget;
-    chunk?: { modifiedTime?: string };
+    chunk?: { modifiedTime?: string; expires: number };
 }
 
 interface TransferResult {
@@ -260,8 +260,13 @@ async function publishTransfer(drive: DriveClient, options: PublishTransferOptio
             published = staged;
             if (needsStage) stageId = staged.id;
         }
+        // A stalled publisher must not start or continue modifying Drive after
+        // the upload's cleanup alarm takes ownership of the stage.
+        const signal = chunk ? AbortSignal.timeout(Math.max(0, chunk.expires - Date.now())) : undefined;
+        if (chunk && chunk.expires <= Date.now()) throw new StatusError('Upload session expired', 410);
         if (target) {
-            replaced = await drive.transferWrite(target.id, { trashed: true }, headers);
+            if (chunk) publishAttempted = true;
+            replaced = await drive.transferWrite(target.id, { trashed: true }, headers, false, '', signal);
             targetTrashed = true;
         }
         if (copy) {
@@ -280,7 +285,7 @@ async function publishTransfer(drive: DriveClient, options: PublishTransferOptio
             published = await drive.transferWrite(source.id, {
                 name,
                 ...(chunk?.modifiedTime !== undefined ? { modifiedTime: chunk.modifiedTime } : {}),
-            }, headers, false, parents);
+            }, headers, false, parents, signal);
         }
         completed = true;
         const notification = drive.notifySync({
@@ -367,6 +372,7 @@ export async function publishChunkUpload(drive: DriveClient, options: {
     parentId: string;
     targetId?: string;
     modifiedTime?: string;
+    expires: number;
 }): Promise<TransferResult> {
     return publishTransfer(drive, {
         source: options.file,
@@ -377,6 +383,6 @@ export async function publishChunkUpload(drive: DriveClient, options: {
         copy: false,
         descendants: null,
         budget: { usedBatches: 0, maxBatches: FOLDER_COPY_LIMITS.maxBatches },
-        chunk: { modifiedTime: options.modifiedTime },
+        chunk: { modifiedTime: options.modifiedTime, expires: options.expires },
     });
 }

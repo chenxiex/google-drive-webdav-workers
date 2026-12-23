@@ -1,15 +1,16 @@
 import { type RuntimeConfig } from '../config';
-import { StatusError, TransferError, encodeQueryString, escapeQuery, trimString } from '../http';
+import { StatusError, TransferError, encodeQueryString, escapeQuery, retryAfterHeaders, trimString } from '../http';
 import { SyncIndexClient } from '../sync/client';
 import { type IndexedPathItem, type SyncFile, type SyncMutation } from '../sync/types';
 import { type MemoryCache, isolateCache, scopedCacheKey } from './cache';
-import { getAccessToken } from './oauth';
-import { FOLDER_MIME, PROPERTY_FIELDS, SYNC_FILE_FIELDS, type StorageQuota, UPLOAD_RESULT_FIELDS, fileEtag, isGoogleThumbnailHost, isVisibleDriveItem, parseThumbnailUrl } from './types';
+import { DriveOAuthError, getAccessToken } from './oauth';
+import { FOLDER_MIME, PROPERTY_FIELDS, SYNC_FILE_FIELDS, type StorageQuota, type UploadedDriveFile, UPLOAD_RESULT_FIELDS, fileEtag, isGoogleThumbnailHost, isVisibleDriveItem, parseThumbnailUrl } from './types';
 
 const FOLDER_META_TTL = 300000;
 const FILE_META_TTL = 30000;
 const MAX_THUMBNAIL_REDIRECTS = 2;
 const THUMBNAIL_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const UPLOAD_STAGE_REQUEST_TIMEOUT_MS = 10_000;
 
 function normalizeMetadataPath(path: string): string {
     path = path.startsWith('/') ? path : '/' + path;
@@ -71,6 +72,59 @@ export class DriveClient {
         });
         if (!response.ok) throw new StatusError('Drive property read failed: ' + await response.text(), response.status);
         return response.json();
+    }
+
+    /** Read the upload's actual Drive state, including Trash and parent information. */
+    async getUploadStage(id: string): Promise<UploadedDriveFile> {
+        const response = await this.requestUploadStage(id, 'GET');
+        const file = await response.json<UploadedDriveFile>().catch(() => null);
+        if (!file || typeof file.id !== 'string' || !file.id || (id !== 'root' && file.id !== id)) {
+            throw new StatusError('Drive upload state response unreadable', 502);
+        }
+        return file;
+    }
+
+    async trashUploadStage(id: string): Promise<void> {
+        const response = await this.requestUploadStage(id, 'PATCH');
+        await response.body?.cancel().catch(() => undefined);
+    }
+
+    private async requestUploadStage(id: string, method: 'GET' | 'PATCH'): Promise<Response> {
+        let response: Response;
+        try {
+            const token = await getAccessToken(this.config, {
+                timeoutMs: UPLOAD_STAGE_REQUEST_TIMEOUT_MS,
+                onFetch: () => undefined,
+            });
+            response = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(id)
+                + '?fields=' + encodeURIComponent(UPLOAD_RESULT_FIELDS), {
+                method,
+                headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+                ...(method === 'PATCH' ? { body: JSON.stringify({ trashed: true }) } : {}),
+                signal: AbortSignal.timeout(UPLOAD_STAGE_REQUEST_TIMEOUT_MS),
+            });
+        } catch (error) {
+            if (error instanceof DriveOAuthError) {
+                throw new StatusError('Drive upload cleanup authentication failed', error.status,
+                    retryAfterHeaders(error.retryAfter));
+            }
+            throw new StatusError('Drive upload cleanup connection failed', 502);
+        }
+        if (response.ok) return response;
+        let status = response.status;
+        if (status === 403) {
+            const body = await response.json<{ error?: { errors?: Array<{ reason?: string }> } }>().catch(error => {
+                if (error instanceof SyntaxError) return null;
+                throw new StatusError('Drive upload cleanup response interrupted', 502);
+            });
+            if (body?.error?.errors?.some(({ reason }) => reason === 'rateLimitExceeded' || reason === 'userRateLimitExceeded')) {
+                status = 429;
+            }
+        } else {
+            await response.body?.cancel().catch(() => undefined);
+        }
+        throw new StatusError('Drive upload cleanup request failed', status >= 400 && status <= 599 ? status : 502,
+            retryAfterHeaders(response.headers.get('Retry-After')));
     }
 
     async createFolder(name: string, parentId: string): Promise<Response> {
@@ -167,6 +221,7 @@ export class DriveClient {
         contentRange: string,
         body: Uint8Array | ReadableStream<Uint8Array>,
         streaming = false,
+        signal?: AbortSignal,
     ): Promise<Response> {
         return fetch(uploadUrl, {
             method: 'PUT',
@@ -175,6 +230,7 @@ export class DriveClient {
                 'Content-Range': contentRange,
             },
             body,
+            signal,
             ...(streaming ? { duplex: 'half' } : {}),
         });
     }
@@ -201,10 +257,10 @@ export class DriveClient {
         return this.parseTransferResult(response, 'Drive create');
     }
 
-    async transferWrite(id: string, body: Record<string, unknown>, headers: Record<string, string>, copy = false, parents = ''): Promise<SyncFile> {
+    async transferWrite(id: string, body: Record<string, unknown>, headers: Record<string, string>, copy = false, parents = '', signal?: AbortSignal): Promise<SyncFile> {
         const response = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(id)
             + (copy ? '/copy' : '') + '?fields=' + encodeURIComponent(SYNC_FILE_FIELDS) + parents, {
-            method: copy ? 'POST' : 'PATCH', headers, body: JSON.stringify(body),
+            method: copy ? 'POST' : 'PATCH', headers, body: JSON.stringify(body), signal,
         });
         return this.parseTransferResult(response, 'Drive write for ' + id, copy ? id : undefined, copy ? undefined : id);
     }

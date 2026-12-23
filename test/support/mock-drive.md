@@ -46,6 +46,7 @@ The account had no accessible shared-drive fixture. `MockDrive` models the obser
 
 ### Non-obvious Drive contracts modeled in `MockDrive`
 
+- **Completed upload receipts**: On 2026-12-23, after updating a freshly uploaded three-byte file with different three-byte content via `files.update`, the resumable session's `bytes */3` probe and final PUT replay both returned the original `headRevisionId`. Chunk cleanup compares this receipt with a fresh `files.get` before moving a stage to Trash.
 - **Non-atomic invalid `fields` behavior**: an invalid `fields` mask on metadata `create`, `update`, and `copy` returns `400` **after** applying the mutation, whereas on `uploadType=media` / `multipart` / `resumable` init it returns `400` before mutating.
 - **Decimal string sizes & quotas**: `size` and `storageQuota` integers are serialized as JSON decimal strings (fixture setup still accepts numeric `size`).
 - **Settled Trash & restore side effects**: models `explicitlyTrashed` alongside effective `trashed` across nested folders. Real Drive propagates descendant trash flags asynchronously; the mock publishes settled, versioned change entries for descendants whose Trash flags change. Restoring a folder also clears `explicitlyTrashed` on previously trashed descendants. Trash/restore preserves `modifiedTime`; rename/move updates it. [Live probe](../../docs/probes/2026-12-03/drive-path-index.md)

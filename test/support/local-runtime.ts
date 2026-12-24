@@ -14,7 +14,7 @@ export async function serveMockDrive(drive: MockDrive, request: Request): Promis
 }
 
 /** Bundle once and allow the restart test to reopen the same SQLite directory. */
-export async function buildLocalRuntime(outboundService: (request: Request) => Promise<Response>) {
+export async function buildLocalRuntime(outboundService: (request: Request) => Promise<Response>, bindings: Record<string, string> = {}) {
     const bundle = await build({ entryPoints: ['src/index.ts'], bundle: true, write: false, format: 'esm', external: ['cloudflare:workers'] });
     const options = convertV4MiniflareOptions({
         cf: false,
@@ -22,11 +22,12 @@ export async function buildLocalRuntime(outboundService: (request: Request) => P
         script: bundle.outputFiles[0].text,
         compatibilityDate: '2026-04-15',
         durableObjects: {
+            AUTH_DO: { className: 'AuthStore', useSQLite: true },
             TUS_UPLOADS: { className: 'TusUpload', useSQLite: true },
             CHUNK_UPLOADS: { className: 'ChunkUpload', useSQLite: true },
             SYNC_INDEX: { className: 'SyncIndex', useSQLite: true },
         },
-        bindings: workerBindings,
+        bindings: { ...workerBindings, ...bindings },
         outboundService,
     });
     return (resourcePersistencePath?: string) => new Miniflare({ ...options, resourcePersistencePath });

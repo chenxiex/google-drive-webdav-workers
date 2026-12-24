@@ -1,6 +1,6 @@
 # oCIS-compatible personal-drive profile (design)
 
-**ownCloud Android 5.0.0 is supported for one personal Space.** [Android acceptance](#owncloud-android-support) was completed on 2026-12-24. Desktop 7.1.1 still awaits end-to-end sync verification on Linux and Windows.
+**ownCloud Android 5.0.0 is supported for one personal Space.** [Android acceptance](#owncloud-android-support) was completed on 2026-12-24. Desktop 7.1.1 still awaits end-to-end sync verification on Linux and Windows. ownCloud Web 12.3.6 passed the [local login and browsing probe](ocis-probe-report.md#owncloud-web-1236). Live acceptance is pending.
 
 - Probe evidence and gaps: [probe report](ocis-probe-report.md)
 - Verified client source contracts & fixtures: [client contracts](ocis-client-contracts.json)
@@ -10,7 +10,7 @@
 
 The Worker exposes one Google Drive root as a personal Space to unmodified ownCloud clients while retaining generic WebDAV and rclone support.
 
-Target clients are ownCloud Android 5.0.0, ownCloud Desktop 7.1.1 (Linux and Windows) and rclone 1.76.0. Cyberduck CLI 9.6.0 and ownCloud CLI 6.0.3 served as additional dynamic probe clients.
+Target clients are ownCloud Android 5.0.0, ownCloud Desktop 7.1.1 (Linux and Windows), ownCloud Web 12.3.6 and rclone 1.76.0. The Web target uses the unmodified upstream frontend with its Files app for one personal Space. Cyberduck CLI 9.6.0 and ownCloud CLI 6.0.3 served as additional dynamic probe clients.
 
 Required capabilities: login/refresh, one personal Space, directory discovery/sync, original download/resume, bounded upload/resume, empty files, mkdir, rename/move, copy, delete, conflict reporting, stable IDs, metadata, and authenticated previews, alongside existing `PROPFIND`/`PROPPATCH` behavior.
 
@@ -23,6 +23,12 @@ Out of scope (disable via capabilities rather than faking): collaboration/shares
 - Keep `CHUNK_UPLOADS` enabled for [sequential large uploads](webdav-behavior.md#owncloud-chunking-ng). The phone created a 105 MiB file. A separate live HTTP test verified a 105 MiB replacement. Chunked replacement assigns a new Drive ID and moves the previous file and its revisions to Trash.
 - After an interrupted upload, retrying from the app's failed list can restart at the first part. If updated text opens in an empty view during sync, return to the folder and reopen the file.
 - Automatic photo and video uploads depend on the device's power policy. The PFVM10 completed both transfers in the background with [full background activity enabled](probes/2026-12-23/android/README.md#automatic-photo-and-video-uploads).
+
+### ownCloud Web target
+
+The first stage probes the unmodified ownCloud Web 12.3.6 release in a real browser, with configuration selecting the Worker backend and OIDC client. Record startup, authentication and personal-Space discovery requests, response contracts, visible failures and any mandatory calls to capabilities outside this profile. Keep the selected release, frontend configuration, probe environment and reproduction command with the [probe evidence](ocis-probe-report.md#owncloud-web-1236).
+
+Support requires subsequent browser acceptance of login, logout, token refresh, browsing, upload/download, folder creation, rename/move/copy/delete, search, authenticated previews and resumable large uploads against a real deployment and Google Drive. Static-resource hosting, direct navigation to `/f/<spaceId>`, OIDC callback pages and browser origin handling are deployment requirements to verify. The existing Web OAuth registration alone does not establish application compatibility. Collaboration, administration and other excluded capabilities retain the boundary above. Resolve any dependency on them found during normal Files operations before declaring Web supported.
 
 ## 2. Architecture and dependencies
 
@@ -37,7 +43,7 @@ All URLs returned to clients use the configured external HTTPS origin and base p
 HTTP Basic (`USERS`) remains enabled for generic DAV/rclone clients. Desktop 7.1.1 requires Bearer/OAuth and enabled Spaces.
 
 Interactive login is delegated to **Cloudflare Access** (Self-hosted Access application; Zero Trust Free tier supports up to 50 users), paired with a thin Worker OAuth/OIDC adapter:
-- **Access boundary & auto-activation**: OIDC/OAuth routes (`/oauth/*`) activate automatically when Cloudflare Access configuration (e.g., `CF_ACCESS_AUD`) is present; when absent, the Worker operates in HTTP Basic (`USERS`) mode only. When enabled, configure Cloudflare Access to protect **only** `/oauth/authorize`. All other routes (`/webdav/*` or custom `WEBDAV_PATH`, `/dav/*`, `/remote.php/*`, `/status.php`, `/.well-known/*`, `/oauth/token`, `/oauth/userinfo`, `/oauth/jwks`, `/ocs/*`, `/graph/*`, `/api/v0/settings/permissions-list`) must bypass Access so HTTP Basic Auth (`USERS`) and Bearer Token API traffic work without redirect interference.
+- **Access boundary & auto-activation**: OIDC/OAuth routes (`/oauth/*`) activate automatically when Cloudflare Access configuration (e.g., `CF_ACCESS_AUD`) is present; when absent, the Worker operates in HTTP Basic (`USERS`) mode only. When enabled, configure Cloudflare Access to protect **only** `/oauth/authorize`. All other routes (`/webdav/*` or custom `WEBDAV_PATH`, `/dav/*`, `/remote.php/*`, `/status.php`, `/.well-known/*`, `/oauth/token`, `/oauth/userinfo`, `/oauth/jwks`, `/ocs/*`, `/graph/*`, `/api/v0/settings/*`) must bypass Access so HTTP Basic Auth (`USERS`) and Bearer Token API traffic work without redirect interference.
 - **Authorization endpoint (`/oauth/authorize`)**: Cloudflare Access authenticates the browser session (Email OTP, IdP, Passkey, MFA) and forwards the `Cf-Access-Jwt-Assertion` header. The Worker verifies that assertion against the Cloudflare Access team JWKS and configured `CF_ACCESS_AUD`, extracts the authenticated identity (`email`/`sub`), validates the `client_id` and `redirect_uri` against the [configured client registry](webdav-behavior.md#oauth-client-registry), records a short-lived single-use authorization code bound to PKCE `S256` in the Auth DO, and redirects back with `code` and original `state`.
 - **Token & OIDC endpoints**: `/oauth/token` verifies PKCE `S256` and consumes the authorization code, issuing DO-backed opaque random `access_token` and `refresh_token` alongside a minimal signed OIDC `id_token` (`iss`, `aud`, `sub`, `preferred_username`, `email`, `iat`/`exp`, `nonce`). Desktop requires `access_token`, `refresh_token`, and `token_type=Bearer`. Accept `client_secret_basic` and `client_secret_post` for the Desktop preset.
 
@@ -57,8 +63,9 @@ Required endpoints (base-path routing must be integration-tested; canonical resp
 | `GET /ocs/{v1,v2}.php/cloud/capabilities` | OCS envelope with `data.capabilities` and `data.version`; honor `OCS-APIREQUEST` and XML/JSON selection. |
 | authenticated `OPTIONS /remote.php/webdav` (with or without trailing `/`) | Discovery response advertising supported DAV/TUS capabilities (reference returns `204`). |
 | `GET /graph/v1.0/me` | Current authenticated user with a stable, provider-scoped ID. `$expand=memberOf` includes an empty group list for this personal Space profile. |
+| System roles | [Settings roles and assignments and Graph beta role definitions](webdav-behavior.md#ocis-bootstrap-discovery-ocs-and-personal-space) support one personal Space. |
 | `POST /api/v0/settings/permissions-list` | Accept the current Graph user ID as `account_uuid` and return `201` with an empty `permissions` array for the personal Space profile. |
-| `GET /graph/v1.0/me/drives` | Graph `value` array containing the personal Space. |
+| `GET /graph/{v1.0,v1beta1}/me/drives` | Both versions share the [same personal Space fields and filters](ocis-probe-report.md#graph-drive-discovery-across-versions). |
 
 OCS representation details:
 - OCS v1 uses envelope `meta.statuscode=100` and `Ocs-Api-Version: 1`; v2 uses `meta.statuscode=200`.
@@ -93,7 +100,7 @@ TUS capabilities under `files.tus_support`:
 - **Default `10485760` (10 MiB = 40 × 256 KiB)** matches rclone/Cyberduck full chunks and aligns CLI/Desktop clients that follow the capability. Keep a separate accepted ingress ceiling (`>= 10 MiB`, below Worker ingress limits) because clients may send 10,000,000-byte, smaller chunks, or local overrides (see [controlled experiment](ocis-probe-report.md#controlled-chunk-announcement-experiment)). `POST`-with-data and `PATCH` share this ceiling.
 - `Tus-Max-Size` is the whole-file limit, not the per-request chunk limit.
 - Under `core`, set `webdav-root: "webdav"` (matching oCIS 8.2.3); under `checksums`, advertise `supportedTypes: ["sha1", "md5", "sha256"]` and `preferredUploadType: "sha1"` (lowercase matching oCIS 8.2.3; Desktop normalizes case).
-- Graph drive entry requires `driveType=personal`, stable `id` matching `root.id`, `name`, **both top-level `eTag` and `root.eTag`** set to the changing root ETag (Desktop `Space::setDrive()` checks `root.eTag` while `ETagWatcher::slotSpaceChanged()` reads top-level `drive.eTag`), and `root.webDavUrl` with literal `$` and **no trailing slash**. Under `15A`, compute `quota` integers from Drive `about.storageQuota` using `BigInt`; omit `quota` when Drive reports no finite limit or incomplete fields (never fabricate `0` or fake totals), and omit `special`, `owner` (unless populated truthfully for the authenticated subject), `webUrl`, or `description` when inapplicable. Restrict all access within `ROOT_ID`.
+- Graph drive entry requires `driveType=personal`, stable `id` matching `root.id`, `name`, **both top-level `eTag` and `root.eTag`** set to the changing root ETag (Desktop `Space::setDrive()` checks `root.eTag` while `ETagWatcher::slotSpaceChanged()` reads top-level `drive.eTag`), and `root.webDavUrl` with literal `$` and **no trailing slash**. Under `15A`, compute `quota` integers from Drive `about.storageQuota` using `BigInt`; omit `quota` when Drive reports no finite limit or incomplete fields (never fabricate `0` or fake totals), and omit `special`, `owner` (unless populated truthfully for the authenticated subject), or `description` when inapplicable. Restrict all access within `ROOT_ID`.
 
 ## 5. DAV resource and synchronization contract
 
@@ -139,7 +146,7 @@ Map upstream failures accurately (`401`, `403`, `404`, `409`, `412`, `413`, `429
 ### Unified route layout and migration boundary
 
 Unified single-handler routing (`9.3`):
-- Default generic WebDAV `WEBDAV_PATH` changes from `/dav/` to **`/webdav/`** (still configurable via `WEBDAV_PATH`). Reject `WEBDAV_PATH` values equal to `/` or overlapping reserved oCIS prefixes (`/dav/spaces/`, `/remote.php/`, `/ocs/`, `/graph/`, `/api/v0/settings/permissions-list`, `/oauth/`, `/status.php`, `/.well-known/`) with a `500` configuration error so generic DAV routes never shadow oCIS endpoints.
+- Default generic WebDAV `WEBDAV_PATH` changes from `/dav/` to **`/webdav/`** (still configurable via `WEBDAV_PATH`). Reject `WEBDAV_PATH` values equal to `/` or overlapping reserved oCIS prefixes (`/dav/spaces/`, `/remote.php/`, `/ocs/`, `/graph/`, `/api/v0/settings/{permissions,roles,assignments}-list`, `/oauth/`, `/status.php`, `/.well-known/`) with a `500` configuration error so generic DAV routes never shadow oCIS endpoints.
 - Always expose oCIS WebDAV and discovery endpoints at origin root (`/dav/spaces/<spaceId>/...`, `/remote.php/webdav/...`, `/remote.php/dav/files/<username>/...`, `/status.php`, `/ocs/*`, `/graph/*`, `/.well-known/*`) backed by the same Drive/WebDAV handler. OIDC `/oauth/*` routes activate automatically only when Cloudflare Access configuration is present (otherwise HTTP Basic `USERS` only).
 - Decode each path segment once; treat literal `$` and `%24` in Space IDs identically while blocking traversal or mount escapes.
 - Remove `ensureDir` globally (`9.2B`): `MKCOL`, `PUT`, and TUS creation return RFC 4918 `409 Conflict` whenever the parent collection is missing or not a folder, matching `MOVE`/`COPY`.

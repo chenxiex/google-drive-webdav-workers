@@ -15,6 +15,7 @@ export interface GraphDriveInput {
     name: string;
     eTag: string;
     webDavUrl: string;
+    webUrl: string;
     lastModifiedDateTime?: string;
     quota?: GraphQuota;
 }
@@ -50,6 +51,8 @@ export function serializeGraphDrivesJson(drive: GraphDriveInput): string {
     const entry: Record<string, unknown> = {
         id: drive.id,
         driveType: 'personal',
+        driveAlias: 'personal/files',
+        webUrl: drive.webUrl,
         name: drive.name,
         eTag: drive.eTag,
         ...(drive.lastModifiedDateTime ? { lastModifiedDateTime: drive.lastModifiedDateTime } : {}),
@@ -77,6 +80,11 @@ function graphResponse(body: string | null): Response {
     });
 }
 
+export function handleGraphRoleDefinitions(request: Request): Response {
+    // The role definitions endpoint returns a bare array.
+    return graphResponse(request.method === 'HEAD' ? null : '[]');
+}
+
 export function handleGraphMe(request: Request, principal: AuthPrincipal): Response {
     if (request.method === 'HEAD') return graphResponse(null);
     const expandGroups = new URL(request.url).searchParams.getAll('$expand')
@@ -91,8 +99,32 @@ export function handleGraphMe(request: Request, principal: AuthPrincipal): Respo
     }));
 }
 
+// oCIS matches the field and value case-sensitively, but not the operator.
+// The personal Space profile supports a single equality comparison.
+function matchesDrive(filter: string | null, spaceId: string): boolean {
+    if (!filter) return true;
+    const expression = filter.trim().replace(/^\((.*)\)$/, '$1').trim();
+    const match = /^([a-z_]\w*)\s+(eq|ne|gt|ge|lt|le)\s+(.+)$/i.exec(expression);
+    if (!match) throw new StatusError('Invalid drive filter', 400);
+    const [, field, operator, operand] = match;
+    const literal = operand.replace(/^\((.*)\)$/, '$1').trim();
+    const parsed = /^('(?:[^']|'')*'|[\w/]+)(?:\s+(and|or)\s+.+)?$/i.exec(literal);
+    if (!parsed) throw new StatusError('Invalid drive filter value', 400);
+    const [, token, conjunction] = parsed;
+    if (conjunction || operator.toLowerCase() !== 'eq') throw new StatusError('Unsupported drive filter', 501);
+    const value = token.startsWith("'") ? token.slice(1, -1).replaceAll("''", "'") : token;
+    if (field === 'driveType') return value === 'personal';
+    if (field === 'id') return value === spaceId;
+    // Other equality fields are ignored by the reference server.
+    return true;
+}
+
 export async function handleGraphMeDrives(request: Request, origin: string, drive: DriveClient): Promise<Response> {
     const { config } = drive;
+    const spaceId = personalSpaceId(config.rootId);
+    if (!matchesDrive(new URL(request.url).searchParams.get('$filter'), spaceId)) {
+        return graphResponse(request.method === 'HEAD' ? null : '{"value":[]}');
+    }
     const [rootMeta, rawQuota] = await Promise.all([
         drive.getPropertyMetadata(config.rootId),
         drive.getQuota().catch(() => undefined),
@@ -101,7 +133,6 @@ export async function handleGraphMeDrives(request: Request, origin: string, driv
         throw new StatusError('Configured ROOT_ID is not a folder', 500);
     }
 
-    const spaceId = personalSpaceId(config.rootId);
     const rootEtag = drive.sync
         ? (await drive.sync.poll()).rootEtag
         : computeSpaceRootEtag(rootMeta, config.rootId);
@@ -110,6 +141,7 @@ export async function handleGraphMeDrives(request: Request, origin: string, driv
         : serializeGraphDrivesJson({
             id: spaceId,
             name: PERSONAL_SPACE_NAME,
+            webUrl: `${origin}/f/${spaceId}`,
             eTag: rootEtag,
             webDavUrl: `${origin}/dav/spaces/${spaceId}`,
             ...(typeof rootMeta.modifiedTime === 'string' && rootMeta.modifiedTime

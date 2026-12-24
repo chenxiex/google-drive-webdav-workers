@@ -37,6 +37,8 @@ describe('WebDAV mount configuration', () => {
         '/graph/v1.0/me/drives',
         '/api/v0/settings/',
         '/api/v0/settings/permissions-list',
+        '/api/v0/settings/roles-list',
+        '/api/v0/settings/assignments-list',
         '/oauth/',
         '/oauth',
         '/oauth/authorize',

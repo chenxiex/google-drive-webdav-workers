@@ -106,6 +106,7 @@ describe('Graph quota and space helpers', () => {
             name: 'Personal',
             eTag: '"root-1"',
             webDavUrl: 'https://example.com/dav/spaces/personal$root',
+            webUrl: 'https://example.com/f/personal$root',
             quota: {
                 total: 9223372036854775807n,
                 used: 9007199254740993n,

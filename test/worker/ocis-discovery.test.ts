@@ -1,6 +1,7 @@
 import { DOMParser } from '@xmldom/xmldom';
 import { env } from 'cloudflare:test';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
+import graphReference from '../../docs/probes/2026-12-24/graph/observations.json';
 import pkg from '../../package.json';
 import { AUTH, FOLDER, ORIGIN, installDriveMock } from '../support/client';
 import { MockDrive } from '../support/mock-drive';
@@ -252,21 +253,32 @@ describe('Settings permissions for the personal Space', () => {
     const path = '/api/v0/settings/permissions-list';
     const json = { 'Content-Type': 'application/json; charset=utf-8' };
 
-    it.each(['basic', 'bearer'])('accepts the %s Graph ID without Drive credentials', async auth => {
+    it.each([
+        ['basic', 'permissions'],
+        ['bearer', 'permissions'],
+        ['bearer', 'assignments'],
+    ])('accepts the %s Graph ID for %s without Drive credentials', async (auth, list) => {
         const bindings = oidcBindings({ CLIENT_ID: '', CLIENT_SECRET: '', REFRESH_TOKEN: '' });
         const headers = auth === 'basic' ? AUTH : { Authorization: `Bearer ${await issueBearerToken(bindings)}` };
         const profile = await callWorker(bindings, '/graph/v1.0/me', { headers });
         const { id } = await profile.json<{ id: string }>();
-        const result = await callWorker(bindings, path, {
+        const result = await callWorker(bindings, `/api/v0/settings/${list}-list`, {
             method: 'POST', headers: { ...headers, ...json }, body: JSON.stringify({ account_uuid: id }),
         });
         expect(result.status).toBe(201);
         expect(result.headers.get('Content-Type')).toContain('application/json');
         expect(result.headers.get('Cache-Control')).toBe('no-store');
-        expect(await result.json()).toEqual({ permissions: [] });
+        expect(await result.json()).toEqual({ [list]: [] });
     });
 
-    it('authenticates before parsing and only allows POST', async () => {
+    it('lists the available system roles for Web', async () => {
+        const result = await callWorker(env, '/api/v0/settings/roles-list', { method: 'POST', headers: AUTH, body: '{}' });
+        expect(result.status).toBe(201);
+        expect(await result.json()).toEqual({ bundles: [] });
+    });
+
+    it.each(['permissions', 'roles', 'assignments'])('authenticates before parsing and only allows POST for %s', async list => {
+        const path = `/api/v0/settings/${list}-list`;
         const bindings = oidcBindings();
         const challenge = await callWorker(bindings, path, { method: 'POST' });
         expect(challenge.status).toBe(401);
@@ -289,7 +301,10 @@ describe('Settings permissions for the personal Space', () => {
 });
 
 describe('Graph discovery', () => {
-    it.each(['/graph/v1.0/me', '/graph/v1.0/me/drives'])('requires authentication and read-only access for %s', async path => {
+    it.each([
+        '/graph/v1.0/me', '/graph/v1.0/me/drives', '/graph/v1beta1/me/drives',
+        '/graph/v1beta1/roleManagement/permissions/roleDefinitions',
+    ])('requires authentication and read-only access for %s', async path => {
         const bindings = oidcBindings();
         const challenge = await callWorker(bindings, path);
         expect(challenge.status).toBe(401);
@@ -325,14 +340,34 @@ describe('Graph discovery', () => {
         expect(await expanded.json()).toEqual({ ...user, memberOf: [] });
     });
 
+    it('returns a bare list of Graph permission roles', async () => {
+        const result = await callWorker(env, '/graph/v1beta1/roleManagement/permissions/roleDefinitions', { headers: AUTH });
+        expect(await result.json()).toEqual([]);
+    });
+
+    // Both versions returned the same results. Replay the filter corpus once,
+    // projecting the reference account onto the Worker's single personal Space.
+    const filters = graphReference.observations.flatMap(({ filter, status, driveTypes }) =>
+        filter ? [[filter.replace('<spaceId>', 'personal$root'), status, driveTypes?.filter(type => type === 'personal')] as const] : []);
+    it.each(filters)('matches the oCIS drive filter %s', async (filter, status, expected) => {
+        installDriveMock(new MockDrive());
+        const query = new URLSearchParams({ $filter: filter });
+        const result = await callWorker(env, `/graph/v1.0/me/drives?${query}`, { headers: AUTH });
+        expect(result.status).toBe(status);
+        if (expected) {
+            const body = await result.json<{ value: { driveType: string }[] }>();
+            expect(body.value.map(drive => drive.driveType)).toEqual(expected);
+        }
+    });
+
     it('returns one personal Space for Basic and Bearer principals against shared ROOT_ID', async () => {
         const drive = new MockDrive();
         installDriveMock(drive);
         const bindings = oidcBindings();
         const token = await issueBearerToken(bindings);
 
-        for (const authHeader of [AUTH.Authorization, `Bearer ${token}`]) {
-            const res = await callWorker(bindings, '/graph/v1.0/me/drives', { headers: { Authorization: authHeader } });
+        for (const [version, authHeader] of [['v1.0', AUTH.Authorization], ['v1beta1', `Bearer ${token}`]]) {
+            const res = await callWorker(bindings, `/graph/${version}/me/drives`, { headers: { Authorization: authHeader } });
             expect(res.status).toBe(200);
             expect(res.headers.get('Content-Type')).toBe('application/json; charset=utf-8');
             const body = await res.json<{ value: Array<Record<string, any>> }>();
@@ -341,6 +376,8 @@ describe('Graph discovery', () => {
             expect(space.id).toBe('personal$root');
             expect(space.driveType).toBe('personal');
             expect(space.name).toBe('Personal');
+            expect(space.driveAlias).toBe('personal/files');
+            expect(space.webUrl).toBe(`${ORIGIN}/f/${space.id}`);
             expect(space.eTag).toMatch(/^".+"$/);
             expect(space.root.id).toBe(space.id);
             expect(space.root.eTag).toBe(space.eTag);

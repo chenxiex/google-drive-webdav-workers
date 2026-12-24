@@ -26,6 +26,19 @@ Use a controlled clock or a simulated event when that covers the behavior. Tag a
   - Enabled explicitly with `LIVE_RCLONE=1`. Requires `LIVE_WEBDAV_URL` in the environment and `RCLONE_BIN` pointing to exactly rclone `v1.76.0`.
   - Uses `vendor=infinitescale` under the configured generic `WEBDAV_PATH`, with the shared live sandbox credentials and optional `X-Dev-Gate` header. Validates downloaded TUS bytes, Drive SHA-1 and mtime. The live HTTP suite provides streaming `PUT` acceptance.
 
+### Local ownCloud Web
+
+Use Node.js, OpenSSL, tar and the project dependencies. Download the original [Web release](https://github.com/owncloud/web/releases/tag/v12.3.6) into an empty ignored directory. On Linux, add `--with-deps` to the Playwright install command if Chromium system libraries are missing.
+
+```bash
+pnpm exec playwright install chromium --only-shell
+mkdir -p dist/owncloud-web-12.3.6
+curl -fsSL https://github.com/owncloud/web/releases/download/v12.3.6/web.tar.gz | tar -xz -C dist/owncloud-web-12.3.6
+OWNCLOUD_WEB_DIST=dist/owncloud-web-12.3.6 pnpm test:e2e test/e2e/owncloud-web.e2e.test.ts --reporter=verbose
+```
+
+The [browser probe](../../docs/ocis-probe-report.md#owncloud-web-1236) runs on loopback with ephemeral keys, Miniflare and MockDrive. It needs no staging credentials. Keep callback URLs, headers and request bodies out of logs. The test skips when `OWNCLOUD_WEB_DIST` is unset.
+
 ### Live ownCloud Android
 
 Use a dedicated, unlocked Android device with USB debugging authorized and ownCloud 5.0.0 (`com.owncloud.android`) installed. Set `ANDROID_SERIAL` when more than one device is connected. The app must be able to reach the staging origin directly. It cannot add the fixture's `X-Dev-Gate` header.

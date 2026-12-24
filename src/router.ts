@@ -10,15 +10,15 @@ import {
     handleWebFinger,
     introspectBearerToken,
 } from './auth/oidc';
-import { PERMISSIONS_LIST_PATH, type RuntimeConfig, resolveConfig, resolvePublicOrigin } from './config';
+import { SETTINGS_LISTS, type RuntimeConfig, resolveConfig, resolvePublicOrigin } from './config';
 import { CHUNK_PREFIX, handleChunkRequest } from './chunking/handler';
 import { createDriveClient } from './drive/client';
 import { StatusError, errorStatus } from './http';
-import { handleGraphMe, handleGraphMeDrives } from './ocis/graph';
+import { handleGraphMe, handleGraphMeDrives, handleGraphRoleDefinitions } from './ocis/graph';
 import { handleOcsCapabilities, handleOcsUser } from './ocis/ocs';
 import { type AuthPrincipal, handleOcisDavOptions, handleStatusPhp } from './ocis/profile';
 import { handleSearchReport } from './ocis/search';
-import { handlePermissionsList } from './ocis/settings';
+import { handleSettingsList } from './ocis/settings';
 import { handleTusCreate, handleTusUpload } from './tus/handler';
 import { handleDelete, handleGet, handleHead, handleLock, handleMkcol, handleOptions } from './webdav/handler';
 import { evaluateIfHeader } from './webdav/if-header';
@@ -178,18 +178,22 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
                 ? handleOcsUser(request, version, auth)
                 : handleOcsCapabilities(request, version, Boolean(env.SYNC_INDEX), Boolean(env.CHUNK_UPLOADS));
         }
-        if (pathname === PERMISSIONS_LIST_PATH) {
+        const settingsList = SETTINGS_LISTS.get(pathname);
+        if (settingsList) {
             const auth = await authenticateRequest(request, env, config, { preferBearer: true });
             if (auth instanceof Response) return auth;
-            return await handlePermissionsList(request, auth);
+            return await handleSettingsList(request, auth, settingsList);
         }
-        if (pathname === '/graph/v1.0/me' || pathname === '/graph/v1.0/me/drives') {
+        const roleDefinitions = pathname === '/graph/v1beta1/roleManagement/permissions/roleDefinitions';
+        const drives = pathname === '/graph/v1.0/me/drives' || pathname === '/graph/v1beta1/me/drives';
+        if (roleDefinitions || drives || pathname === '/graph/v1.0/me') {
             const auth = await authenticateRequest(request, env, config, { preferBearer: true });
             if (auth instanceof Response) return auth;
             if (method !== 'GET' && method !== 'HEAD') {
                 return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
             }
             const origin = resolvePublicOrigin(request, config, 'HTTPS is required for Graph endpoints');
+            if (roleDefinitions) return handleGraphRoleDefinitions(request);
             if (pathname === '/graph/v1.0/me') return handleGraphMe(request, auth);
             const missingDrive = assertDriveConfigured(config);
             if (missingDrive) return missingDrive;

@@ -2,14 +2,19 @@ import { type OAuthClients, resolveOAuthClients } from './auth/clients';
 import { StatusError } from './http';
 
 export const DEFAULT_WEBDAV_PATH = '/webdav/';
-export const PERMISSIONS_LIST_PATH = '/api/v0/settings/permissions-list';
+export type SettingsList = 'permissions' | 'bundles' | 'assignments';
+export const SETTINGS_LISTS: ReadonlyMap<string, SettingsList> = new Map([
+    ['/api/v0/settings/permissions-list', 'permissions'],
+    ['/api/v0/settings/roles-list', 'bundles'],
+    ['/api/v0/settings/assignments-list', 'assignments'],
+]);
 
 export const RESERVED_OCIS_PREFIXES = [
     '/dav/spaces/',
     '/remote.php/',
     '/ocs/',
     '/graph/',
-    PERMISSIONS_LIST_PATH,
+    ...SETTINGS_LISTS.keys(),
     '/oauth/',
     '/status.php',
     '/.well-known/',

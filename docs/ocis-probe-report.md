@@ -2,6 +2,31 @@
 
 The initial probes on 2026-11-16 and 2026-11-17 used a local **oCIS 8.2.3** server, pinned client releases and upstream client source. Subsequent tests covered the deployed Worker and Google Drive. [ownCloud Android 5.0.0](#owncloud-android-500-on-android-12-2026-12-18) passed personal Space acceptance on 2026-12-24.
 
+## ownCloud Web 12.3.6
+
+**2026-12-24 · Local browser probe passed.** Chromium 141.0.7390.37 opened the personal Space, clicked `ProbeFolder` and displayed its child `probe.txt`. The [probe](../test/e2e/owncloud-web.e2e.test.ts) used the unmodified [12.3.6 release archive](https://github.com/owncloud/web/releases/tag/v12.3.6) and its OIDC callback page. A loopback HTTPS server served the assets and forwarded API requests to the bundled Worker in Miniflare. The test supplied a signed Access assertion on the authorization route, a test Access JWKS and MockDrive. The Worker handled the authorization code, PKCE exchange, Bearer authentication, Graph and DAV requests.
+
+The test serves `/config.json` with the loopback origin for both `server` and `openIdConnect.authority`, the bundled ownCloud theme, `options: {}`, apps `files`, `preview` and `pdf-viewer`, client ID `web`, response type `code` and scopes `openid profile email offline_access`. Omitting `options` triggered “Missing or invalid config”. The runner pins the browser locale to `en-US` because the host default `en-US@posix` caused a Collator error after DAV returned the directory.
+
+| Browser request | Final result and observed dependency |
+| --- | --- |
+| GET `/.well-known/openid-configuration`, GET `/oauth/authorize`, POST `/oauth/token` | Discovery returned 200 twice, authorization redirected to the bundled callback with 302 and token exchange returned 200. |
+| GET `/ocs/v2.php/cloud/capabilities` and `/graph/v1.0/me` | Both returned 200. Web used the Graph ID for its settings queries. |
+| POST `/api/v0/settings/{roles,assignments,permissions}-list` | All returned 201. Initially roles and assignments returned 404. Web caught the roles error but failed sign-in on the missing assignments response and displayed “Access denied”. |
+| GET `/graph/v1beta1/roleManagement/permissions/roleDefinitions` | 200 with a bare array. A 404 stopped Space discovery and a collection wrapper failed at `reduce`. |
+| GET `/graph/v1beta1/me/drives` | Two 200 responses for `$filter=driveType eq personal` and `driveType eq project`. A 404 caused `RUNTIME-BOOTSTRAP-040`. Web constructs a URL from the top-level `webUrl` and uses `driveAlias` for navigation. Only the personal query returned a Space. |
+| PROPFIND `/dav/spaces/personal%24root` and `/dav/spaces/personal%24root/ProbeFolder` | Both returned 207. The nested file appeared after clicking the folder. |
+
+[Reproduction instructions](../test/e2e/AGENTS.md#local-owncloud-web). The archive stays outside version control. This probe covers initial login and browsing only. Production asset routing, live Cloudflare Access and Drive, session renewal, previews and file operations remain [acceptance work](ocis-compatibility.md#owncloud-web-target).
+
+## Graph drive discovery across versions
+
+**2026-12-24 · Official oCIS 8.2.3 Linux amd64.** A fresh local admin account returned the same personal drive field names, HTTP statuses and sorted drive types for `/graph/v1.0/me/drives` and `/graph/v1beta1/me/drives`. The [49 observations per version](probes/2026-12-24/graph/observations.json) include the unfiltered collection and 48 distinct filters. Both versions included `driveAlias: "personal/admin"`, `webUrl: "https://localhost:9200/f/<spaceId>"` and `root.webDavUrl`. Settings POSTs for roles, assignments and permissions returned 201 with `bundles`, `assignments` and `permissions` respectively. Graph beta role definitions returned 200 with a bare array.
+
+To repeat, use the [local server setup](#reference-reproduction-outline) with the [pinned binary](probes/2026-11-17/http/README.md#reproduce). For each path, GET the unfiltered collection with Basic authentication and find the personal drive ID. Substitute it for `<spaceId>` in each non-null filter, URL-encode the expression as the value of `$filter` and GET the collection again. Compare the status and sorted `value[].driveType` for successful responses. A null `driveTypes` denotes an error. The fixture combines matching results from both versions.
+
+The [Worker tests](../test/worker/ocis-discovery.test.ts) replay the filters once against the shared handler, retaining only personal drives from the reference results. The reference also exposed a virtual drive, an admin owner and a user-specific alias. The Worker maps all authenticated users to one shared root, omits the owner and uses the stable alias `personal/files`. It retains the extra top-level ETag for Desktop. The [Web probe](#owncloud-web-1236) passed with the unified response. Direct navigation to `/f/<spaceId>` remains a Web hosting check. The [Android regression](#android-regression-after-graph-unification) also passed against staging.
+
 ## Target versions and source references
 
 - **ownCloud Desktop 7.1.1**, commit `9525d7331115d04ab0dd7646db3d0c084c7a1599` ([source](https://github.com/owncloud/client/tree/9525d7331115d04ab0dd7646db3d0c084c7a1599))
@@ -130,6 +155,16 @@ Tested the installed `com.owncloud.android` release (version code 50000000, buil
 **Reopening updated text.** On two runs the first tap after a same-length overwrite left the device on file details or an empty list titled with the filename. A separate manual run with an ASCII filename reproduced the empty view. Both depth-zero and directory DAV responses still reported `text/plain`, and a direct GET returned the new bytes. Returning to the parent and opening the file again displayed the new text. The device test allows one such reopen and requires the replacement body. The [reference comparison](probes/2026-12-22/android/README.md) reproduced both views on official oCIS, including the empty view after a size change.
 
 **Incoming Android shares, retested 2026-12-22.** Selecting a staging subfolder in the Android share picker previously crashed `ReceiveExternalFilesActivity`. The [reference comparison](probes/2026-12-22/android/README.md#incoming-android-shares) isolated the missing `files_sharing.search_min_length` field. After deploying the fix, staging returned the integer `3` in JSON and the corresponding element in XML on both OCS versions. The [device regression test](../test/e2e/owncloud-android.e2e.test.ts) sent text via `ACTION_SEND`, selected the personal Space and a new subfolder, and verified the uploaded contents through WebDAV. Sharing with users and public links remained disabled.
+
+### Android regression after Graph unification
+
+On 2026-12-24 the installed ownCloud app on the PFVM10 (Android 12) signed in to a fresh staging deployment through Cloudflare Access. The authorization redirect returned 302 and token exchange returned 200. Before the separate HTTP probe began, the Worker recorded successful Graph v1.0 `/me` and `/me/drives` requests. The app opened the personal file list.
+
+- The live WebDAV fixture created an isolated folder in Google Drive and uploaded `GraphCheck.txt` (201). After pull-to-refresh, the phone opened the new folder and its text preview matched the uploaded content.
+- The phone created `AndroidCheck` in that folder (MKCOL 201). An independent Depth 0 PROPFIND against the new directory returned 207.
+- Separate Basic-authenticated GETs to both Graph drive collections returned 200. Each returned the expected alias, the same-origin `/f/<spaceId>` URL and matching drive and root IDs. The beta request came from the fixture. Android used v1.0.
+
+The operator drove the app through Mobile MCP. This focused regression did not repeat the large upload or background camera suites. The fixture moved the sandbox to Trash, the phone returned to the login screen after removal of the temporary account, and the staging Worker was deleted.
 
 ### Android background transfers and token refresh (2026-12-23)
 

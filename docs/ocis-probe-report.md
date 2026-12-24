@@ -133,7 +133,9 @@ Tested the installed `com.owncloud.android` release (version code 50000000, buil
 
 The PFVM10's default background policy froze ownCloud during automatic uploads. One photo reached Drive but appeared as failed on the phone. Two videos completed after bringing ownCloud to the foreground. With full background activity enabled, a JPEG and MP4 uploaded in the background, matched their original SHA-256 values and appeared as successful on the phone.
 
-The phone renewed an expired access token and retried the Graph request without another browser login. A 48 MiB upload interrupted after its first part entered the failed list. One tap after reconnecting restarted the upload at part 0. The downloaded SHA-256 matched the original. The Space picker also requested the unsupported management endpoint `/api/v0/settings/permissions-list` and still allowed a personal Space destination. See the [device checks and request sequence](probes/2026-12-23/android/README.md).
+The phone renewed an expired access token and retried the Graph request without another browser login. A 48 MiB upload interrupted after its first part entered the failed list. One tap after reconnecting restarted the upload at part 0. The downloaded SHA-256 matched the original. The Space picker still allowed a personal Space destination when `/api/v0/settings/permissions-list` returned `404` during this run. See the [device checks and request sequence](probes/2026-12-23/android/README.md).
+
+**Settings permissions, 2026-12-24.** The Worker now [returns an empty permission list](webdav-behavior.md#ocis-bootstrap-discovery-ocs-and-personal-space) for the authenticated user's Graph ID. A staging HTTP probe confirmed `201` with Basic authentication, `404` for a different ID, `400` for a missing ID, `401` without credentials and `405` for GET. Staging logs also confirmed `201` for the Android 5.0.0 Space picker's POST after OIDC sign-in. The `ACTION_SEND` text test selected a personal Space subfolder, uploaded the file and verified its contents over WebDAV.
 
 ### Creation time by mount (2026-12-22)
 

@@ -11,6 +11,7 @@ describe('WebDAV mount configuration', () => {
         ['/custom', '/custom/'],
         ['/files/dav/', '/files/dav/'],
         ['/dav/other/', '/dav/other/'],
+        ['/api/dav/', '/api/dav/'],
         ['/dav-legacy/', '/dav-legacy/'],
         ['/status.php-alt/', '/status.php-alt/'],
     ])('normalizes %s to %s', (path, basePath) => {
@@ -34,6 +35,8 @@ describe('WebDAV mount configuration', () => {
         '/graph/',
         '/graph',
         '/graph/v1.0/me/drives',
+        '/api/v0/settings/',
+        '/api/v0/settings/permissions-list',
         '/oauth/',
         '/oauth',
         '/oauth/authorize',

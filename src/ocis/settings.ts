@@ -1,0 +1,26 @@
+import { readBoundedBody } from '../tus/protocol';
+import { type AuthPrincipal } from './profile';
+
+const MAX_REQUEST_BYTES = 8 * 1024;
+
+export async function handlePermissionsList(request: Request, principal: AuthPrincipal): Promise<Response> {
+    const headers = { 'Cache-Control': 'no-store' };
+    if (request.method !== 'POST') {
+        return new Response(null, { status: 405, headers: { ...headers, Allow: 'POST' } });
+    }
+
+    const bytes = await readBoundedBody(request.body, { maxBytes: MAX_REQUEST_BYTES, declaredLength: null });
+    let body: { account_uuid?: unknown } | null;
+    try {
+        body = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes));
+    } catch {
+        return new Response(null, { status: 400, headers });
+    }
+    if (typeof body?.account_uuid !== 'string' || !body.account_uuid) {
+        return new Response(null, { status: 400, headers });
+    }
+    // Match the opaque ID returned by /graph/v1.0/me. DAV file permissions
+    // are independent of the system roles queried by the Space picker.
+    if (body.account_uuid !== principal.owner) return new Response(null, { status: 404, headers });
+    return Response.json({ permissions: [] }, { status: 201, headers });
+}

@@ -10,7 +10,7 @@ import {
     handleWebFinger,
     introspectBearerToken,
 } from './auth/oidc';
-import { type RuntimeConfig, resolveConfig, resolvePublicOrigin } from './config';
+import { PERMISSIONS_LIST_PATH, type RuntimeConfig, resolveConfig, resolvePublicOrigin } from './config';
 import { CHUNK_PREFIX, handleChunkRequest } from './chunking/handler';
 import { createDriveClient } from './drive/client';
 import { StatusError, errorStatus } from './http';
@@ -18,6 +18,7 @@ import { handleGraphMe, handleGraphMeDrives } from './ocis/graph';
 import { handleOcsCapabilities, handleOcsUser } from './ocis/ocs';
 import { type AuthPrincipal, handleOcisDavOptions, handleStatusPhp } from './ocis/profile';
 import { handleSearchReport } from './ocis/search';
+import { handlePermissionsList } from './ocis/settings';
 import { handleTusCreate, handleTusUpload } from './tus/handler';
 import { handleDelete, handleGet, handleHead, handleLock, handleMkcol, handleOptions } from './webdav/handler';
 import { evaluateIfHeader } from './webdav/if-header';
@@ -176,6 +177,11 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             return pathname.endsWith('/user')
                 ? handleOcsUser(request, version, auth)
                 : handleOcsCapabilities(request, version, Boolean(env.SYNC_INDEX), Boolean(env.CHUNK_UPLOADS));
+        }
+        if (pathname === PERMISSIONS_LIST_PATH) {
+            const auth = await authenticateRequest(request, env, config, { preferBearer: true });
+            if (auth instanceof Response) return auth;
+            return await handlePermissionsList(request, auth);
         }
         if (pathname === '/graph/v1.0/me' || pathname === '/graph/v1.0/me/drives') {
             const auth = await authenticateRequest(request, env, config, { preferBearer: true });

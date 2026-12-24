@@ -248,6 +248,46 @@ describe('remote.php discovery and auth probes', () => {
     });
 });
 
+describe('Settings permissions for the personal Space', () => {
+    const path = '/api/v0/settings/permissions-list';
+    const json = { 'Content-Type': 'application/json; charset=utf-8' };
+
+    it.each(['basic', 'bearer'])('accepts the %s Graph ID without Drive credentials', async auth => {
+        const bindings = oidcBindings({ CLIENT_ID: '', CLIENT_SECRET: '', REFRESH_TOKEN: '' });
+        const headers = auth === 'basic' ? AUTH : { Authorization: `Bearer ${await issueBearerToken(bindings)}` };
+        const profile = await callWorker(bindings, '/graph/v1.0/me', { headers });
+        const { id } = await profile.json<{ id: string }>();
+        const result = await callWorker(bindings, path, {
+            method: 'POST', headers: { ...headers, ...json }, body: JSON.stringify({ account_uuid: id }),
+        });
+        expect(result.status).toBe(201);
+        expect(result.headers.get('Content-Type')).toContain('application/json');
+        expect(result.headers.get('Cache-Control')).toBe('no-store');
+        expect(await result.json()).toEqual({ permissions: [] });
+    });
+
+    it('authenticates before parsing and only allows POST', async () => {
+        const bindings = oidcBindings();
+        const challenge = await callWorker(bindings, path, { method: 'POST' });
+        expect(challenge.status).toBe(401);
+        expect(challenge.headers.get('WWW-Authenticate')).toContain('Bearer ');
+        const get = await callWorker(bindings, path, { headers: AUTH });
+        expect(get.status).toBe(405);
+        expect(get.headers.get('Allow')).toBe('POST');
+    });
+
+    it.each([
+        ['malformed JSON', '{', 400],
+        ['missing ID', '{}', 400],
+        ['non-string ID', '{"account_uuid":42}', 400],
+        ['another identity', '{"account_uuid":"oidc:test"}', 404],
+        ['oversized request', ' '.repeat(8193), 413],
+    ] as const)('rejects %s', async (_case, body, status) => {
+        const res = await callWorker(env, path, { method: 'POST', headers: { ...AUTH, ...json }, body });
+        expect(res.status).toBe(status);
+    });
+});
+
 describe('Graph discovery', () => {
     it.each(['/graph/v1.0/me', '/graph/v1.0/me/drives'])('requires authentication and read-only access for %s', async path => {
         const bindings = oidcBindings();

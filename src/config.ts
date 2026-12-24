@@ -2,12 +2,14 @@ import { type OAuthClients, resolveOAuthClients } from './auth/clients';
 import { StatusError } from './http';
 
 export const DEFAULT_WEBDAV_PATH = '/webdav/';
+export const PERMISSIONS_LIST_PATH = '/api/v0/settings/permissions-list';
 
 export const RESERVED_OCIS_PREFIXES = [
     '/dav/spaces/',
     '/remote.php/',
     '/ocs/',
     '/graph/',
+    PERMISSIONS_LIST_PATH,
     '/oauth/',
     '/status.php',
     '/.well-known/',

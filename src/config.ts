@@ -20,6 +20,14 @@ export const RESERVED_OCIS_PREFIXES = [
     '/.well-known/',
 ] as const;
 
+// These public paths match the static exclusions in Wrangler's run_worker_first.
+export const WEB_STATIC_PATHS = ['/assets/', '/fonts/', '/icons/', '/img/', '/js/', '/themes/', '/manifest.json'] as const;
+export const WEB_PAGES = ['/index.html', '/oidc-callback.html', '/oidc-silent-redirect.html'] as const;
+const RESERVED_WITH_WEB = [
+    ...RESERVED_OCIS_PREFIXES, ...WEB_STATIC_PATHS, ...WEB_PAGES,
+    '/config.json', '/f/', '/robots.txt', '/favicon.ico',
+];
+
 export interface OidcConfig {
     accessAud: string;
     accessTeamDomain: string;
@@ -90,7 +98,7 @@ function resolveOidcConfig(env?: Partial<Env>): OidcConfig | undefined {
     };
 }
 
-function resolveMountPath(rawPath?: string): { path: string; basePath: string } {
+function resolveMountPath(rawPath: string | undefined, webEnabled: boolean): { path: string; basePath: string } {
     if (rawPath === undefined || rawPath === '') {
         return { path: DEFAULT_WEBDAV_PATH, basePath: DEFAULT_WEBDAV_PATH };
     }
@@ -111,7 +119,7 @@ function resolveMountPath(rawPath?: string): { path: string; basePath: string } 
     if (new URL(basePath, 'https://example.com').pathname !== basePath) {
         throw new StatusError('Server not configured: WEBDAV_PATH must be a canonical URL path', 500);
     }
-    for (const reserved of RESERVED_OCIS_PREFIXES) {
+    for (const reserved of webEnabled ? RESERVED_WITH_WEB : RESERVED_OCIS_PREFIXES) {
         const reservedPrefix = reserved.endsWith('/') ? reserved : reserved + '/';
         if (basePath.startsWith(reservedPrefix) || reservedPrefix.startsWith(basePath)) {
             throw new StatusError(`Server not configured: WEBDAV_PATH "${rawPath}" conflicts with reserved prefix "${reserved}"`, 500);
@@ -149,7 +157,7 @@ export function resolvePublicOrigin(
 }
 
 export function resolveConfig(env?: Partial<Env>): RuntimeConfig {
-    const { path, basePath } = resolveMountPath(env?.WEBDAV_PATH);
+    const { path, basePath } = resolveMountPath(env?.WEBDAV_PATH, !!env?.ASSETS);
     const rawPublicOrigin = env?.PUBLIC_ORIGIN?.trim() || '';
     const publicOrigin = rawPublicOrigin ? normalizeOrigin(rawPublicOrigin, 'PUBLIC_ORIGIN', false) : undefined;
     const oidc = resolveOidcConfig(env);

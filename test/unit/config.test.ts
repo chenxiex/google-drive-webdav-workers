@@ -8,6 +8,7 @@ describe('WebDAV mount configuration', () => {
         ['/webdav/', '/webdav/'],
         ['/webdav', '/webdav/'],
         ['/custom/', '/custom/'],
+        ['/js/', '/js/'],
         ['/custom', '/custom/'],
         ['/files/dav/', '/files/dav/'],
         ['/dav/other/', '/dav/other/'],
@@ -16,6 +17,16 @@ describe('WebDAV mount configuration', () => {
         ['/status.php-alt/', '/status.php-alt/'],
     ])('normalizes %s to %s', (path, basePath) => {
         expect(resolveConfig({ WEBDAV_PATH: path })).toMatchObject({ path: path || '/webdav/', basePath });
+    });
+
+    it.each([
+        '/assets', '/fonts/', '/icons/nested', '/img', '/js/chunks/', '/themes/owncloud/',
+        '/manifest.json', '/index.html', '/oidc-callback.html', '/oidc-silent-redirect.html',
+        '/config.json', '/f', '/robots.txt', '/favicon.ico',
+    ])('reserves %s when Web is enabled', WEBDAV_PATH => {
+        expect(() => resolveConfig({ WEBDAV_PATH, ASSETS: {} as Fetcher })).toThrowError(
+            expect.objectContaining({ status: 500, message: expect.stringContaining('conflicts with reserved prefix') }),
+        );
     });
 
     it.each([

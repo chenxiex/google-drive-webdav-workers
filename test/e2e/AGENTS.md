@@ -28,16 +28,15 @@ Use a controlled clock or a simulated event when that covers the behavior. Tag a
 
 ### Local ownCloud Web
 
-Use Node.js, OpenSSL, tar and the project dependencies. Download the original [Web release](https://github.com/owncloud/web/releases/tag/v12.3.6) into an empty ignored directory. On Linux, add `--with-deps` to the Playwright install command if Chromium system libraries are missing.
+Use Node.js, OpenSSL, tar and the project dependencies. Prepare the [pinned release](../../docs/owncloud-web.md#enable-web) once per checkout. On Linux, add `--with-deps` to the Playwright install command if Chromium system libraries are missing.
 
 ```bash
 pnpm exec playwright install chromium --only-shell
-mkdir -p dist/owncloud-web-12.3.6
-curl -fsSL https://github.com/owncloud/web/releases/download/v12.3.6/web.tar.gz | tar -xz -C dist/owncloud-web-12.3.6
-OWNCLOUD_WEB_DIST=dist/owncloud-web-12.3.6 pnpm test:e2e test/e2e/owncloud-web.e2e.test.ts --reporter=verbose
+pnpm run web:prepare
+OWNCLOUD_WEB_DIST=dist/web pnpm test:e2e test/e2e/owncloud-web.e2e.test.ts --reporter=verbose
 ```
 
-The [browser probe](../../docs/ocis-probe-report.md#owncloud-web-1236) runs on loopback with ephemeral keys, Miniflare and MockDrive. It needs no staging credentials. Keep callback URLs, headers and request bodies out of logs. The test skips when `OWNCLOUD_WEB_DIST` is unset.
+The [browser probe](../../docs/ocis-probe-report.md#owncloud-web-1236) starts at the personal Space link, opens a folder and logs out. It runs on loopback with ephemeral keys, Miniflare Static Assets and MockDrive. It needs no staging credentials. Keep callback URLs, headers and request bodies out of logs. The test skips when `OWNCLOUD_WEB_DIST` is unset.
 
 ### Live ownCloud Android
 
@@ -73,7 +72,7 @@ LIVE_OWNCLOUD_ANDROID=1 LIVE_WEBDAV_URL=https://<staging-host> LIVE_ANDROID_CAME
 
 ### 1. Local Config & Security Boundaries
 
-- Copy `wrangler.staging.example.jsonc` to `wrangler.staging.jsonc` (gitignored) and set your staging custom domain. Never commit `wrangler.staging.jsonc`, `.env`, personal hostnames, or secrets, and never print secret values in terminal output or logs.
+- Copy `wrangler.staging.example.jsonc` to `wrangler.staging.jsonc` (gitignored) and set your staging custom domain. For [Web staging](../../docs/owncloud-web.md#enable-web), copy the optional `build` and `assets` settings from `wrangler.jsonc` into that local file. Never commit `wrangler.staging.jsonc`, `.env`, personal hostnames, or secrets, and never print secret values in terminal output or logs.
 - Keep `"workers_dev": false` and `"preview_urls": false` in `wrangler.staging.jsonc` so all staging traffic is forced through your custom domain and its Cloudflare Edge WAF gate (e.g. requiring the `X-Dev-Gate` header from `.env`).
 - **Google Drive sandbox isolation**:
   - Use either a dedicated test Google account or set `ROOT_ID` in `.env` to a dedicated sandbox subfolder's **Google Drive Folder ID** (from the folder URL `https://drive.google.com/drive/folders/<ID>`, *not* the folder display name).
@@ -105,7 +104,7 @@ LIVE_RCLONE=1 LIVE_WEBDAV_URL=https://<staging-host> RCLONE_BIN=/path/to/rclone 
 pnpm exec wrangler delete -c wrangler.staging.jsonc --force
 ```
 
-`scripts/sync-staging-secrets.mjs` uploads only non-empty keys from the runtime allowlist (`CLIENT_ID`, `CLIENT_SECRET`, `REFRESH_TOKEN`, `USERS`, `ROOT_ID`, `WEBDAV_PATH`, `NAME`, `CF_ACCESS_AUD`, `CF_ACCESS_TEAM_DOMAIN`, `OIDC_SIGNING_KEY`, `OIDC_SIGNING_KID`, `OIDC_CLIENTS`, `PUBLIC_ORIGIN`).
+[The secret sync script](../../scripts/sync-staging-secrets.mjs) uploads only nonempty allowlisted bindings. Run `node scripts/sync-staging-secrets.mjs --help` to list eligible keys or use `--dry-run` to see which keys would be uploaded.
 
 ---
 

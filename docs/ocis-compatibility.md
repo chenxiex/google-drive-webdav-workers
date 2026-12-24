@@ -1,6 +1,6 @@
 # oCIS-compatible personal-drive profile (design)
 
-**ownCloud Android 5.0.0 is supported for one personal Space.** [Android acceptance](#owncloud-android-support) was completed on 2026-12-24. Desktop 7.1.1 still awaits end-to-end sync verification on Linux and Windows. ownCloud Web 12.3.6 passed the [local login and browsing probe](ocis-probe-report.md#owncloud-web-1236). Live acceptance is pending.
+**ownCloud Android 5.0.0 is supported for one personal Space.** [Android acceptance](#owncloud-android-support) was completed on 2026-12-24. Desktop 7.1.1 still awaits end-to-end sync verification on Linux and Windows. ownCloud Web 12.3.6 passed [staging login, browsing and logout](ocis-probe-report.md#static-assets-on-staging). Full acceptance is pending.
 
 - Probe evidence and gaps: [probe report](ocis-probe-report.md)
 - Verified client source contracts & fixtures: [client contracts](ocis-client-contracts.json)
@@ -26,9 +26,9 @@ Out of scope (disable via capabilities rather than faking): collaboration/shares
 
 ### ownCloud Web target
 
-The first stage probes the unmodified ownCloud Web 12.3.6 release in a real browser, with configuration selecting the Worker backend and OIDC client. Record startup, authentication and personal-Space discovery requests, response contracts, visible failures and any mandatory calls to capabilities outside this profile. Keep the selected release, frontend configuration, probe environment and reproduction command with the [probe evidence](ocis-probe-report.md#owncloud-web-1236).
+The [optional same-origin frontend](owncloud-web.md) serves the unmodified Web 12.3.6 release. The [browser probes](ocis-probe-report.md#owncloud-web-1236) cover asset routing, OIDC login, the personal Space root link, navigation and Web logout.
 
-Support requires subsequent browser acceptance of login, logout, token refresh, browsing, upload/download, folder creation, rename/move/copy/delete, search, authenticated previews and resumable large uploads against a real deployment and Google Drive. Static-resource hosting, direct navigation to `/f/<spaceId>`, OIDC callback pages and browser origin handling are deployment requirements to verify. The existing Web OAuth registration alone does not establish application compatibility. Collaboration, administration and other excluded capabilities retain the boundary above. Resolve any dependency on them found during normal Files operations before declaring Web supported.
+Support still requires browser acceptance of token refresh, upload/download, folder creation, rename/move/copy/delete, search, authenticated previews and resumable large uploads against a real deployment and Google Drive. Confirm that excluded capabilities can be hidden or skipped during normal Files operations.
 
 ## 2. Architecture and dependencies
 
@@ -146,7 +146,7 @@ Map upstream failures accurately (`401`, `403`, `404`, `409`, `412`, `413`, `429
 ### Unified route layout and migration boundary
 
 Unified single-handler routing (`9.3`):
-- Default generic WebDAV `WEBDAV_PATH` changes from `/dav/` to **`/webdav/`** (still configurable via `WEBDAV_PATH`). Reject `WEBDAV_PATH` values equal to `/` or overlapping reserved oCIS prefixes (`/dav/spaces/`, `/remote.php/`, `/ocs/`, `/graph/`, `/api/v0/settings/{permissions,roles,assignments}-list`, `/oauth/`, `/status.php`, `/.well-known/`) with a `500` configuration error so generic DAV routes never shadow oCIS endpoints.
+- Default generic WebDAV `WEBDAV_PATH` changes from `/dav/` to **`/webdav/`** (still configurable via `WEBDAV_PATH`). Reject `WEBDAV_PATH` values equal to `/` or overlapping reserved oCIS prefixes (`/dav/spaces/`, `/remote.php/`, `/ocs/`, `/graph/`, `/api/v0/settings/{permissions,roles,assignments}-list`, `/oauth/`, `/status.php`, `/.well-known/`) with a `500` configuration error so generic DAV routes never shadow oCIS endpoints. When Web is enabled the same check covers [Web routes and public asset paths](owncloud-web.md#routing-and-troubleshooting).
 - Always expose oCIS WebDAV and discovery endpoints at origin root (`/dav/spaces/<spaceId>/...`, `/remote.php/webdav/...`, `/remote.php/dav/files/<username>/...`, `/status.php`, `/ocs/*`, `/graph/*`, `/.well-known/*`) backed by the same Drive/WebDAV handler. OIDC `/oauth/*` routes activate automatically only when Cloudflare Access configuration is present (otherwise HTTP Basic `USERS` only).
 - Decode each path segment once; treat literal `$` and `%24` in Space IDs identically while blocking traversal or mount escapes.
 - Remove `ensureDir` globally (`9.2B`): `MKCOL`, `PUT`, and TUS creation return RFC 4918 `409 Conflict` whenever the parent collection is missing or not a folder, matching `MOVE`/`COPY`.

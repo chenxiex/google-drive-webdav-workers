@@ -136,6 +136,9 @@ export async function handleGet(drive: DriveClient, request: Request, mount: Dav
                 : await drive.getFileContent(metadata.id, effectiveRange, abuse);
             if (response.status < 400 || response.status === 416) {
                 const result = new Response(response.body, response);
+                // A downloaded HTML or SVG document must not execute in the Web client's origin.
+                result.headers.set('Content-Security-Policy', "sandbox; default-src 'none'");
+                result.headers.set('X-Content-Type-Options', 'nosniff');
                 result.headers.set('Accept-Ranges', 'bytes');
                 setFileValidators(result.headers, etag, lastModified);
                 return result;

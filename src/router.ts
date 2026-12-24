@@ -19,6 +19,7 @@ import { handleOcsCapabilities, handleOcsUser } from './ocis/ocs';
 import { type AuthPrincipal, handleOcisDavOptions, handleStatusPhp } from './ocis/profile';
 import { handleSearchReport } from './ocis/search';
 import { handleSettingsList } from './ocis/settings';
+import { serveWeb } from './ocis/web';
 import { handleTusCreate, handleTusUpload } from './tus/handler';
 import { handleDelete, handleGet, handleHead, handleLock, handleMkcol, handleOptions } from './webdav/handler';
 import { evaluateIfHeader } from './webdav/if-header';
@@ -217,6 +218,9 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
         }
         const davPrefix = classifyDavPrefix(pathname, config);
         if (!davPrefix) {
+            if (env.ASSETS && (method === 'GET' || method === 'HEAD')) {
+                return await serveWeb(request, env.ASSETS, config);
+            }
             return new Response('404 Not Found', { status: 404 });
         }
         if ('redirect' in davPrefix) {

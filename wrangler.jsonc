@@ -7,6 +7,22 @@
 	"send_metrics": false,
 	"keep_names": false,
 	"minify": true,
+	// Optional ownCloud Web. Uncomment build and assets together to enable it.
+	/*
+	"build": {
+		"command": "pnpm run web:prepare",
+		"watch_dir": "scripts"
+	},
+	"assets": {
+		"directory": "./dist/web",
+		"binding": "ASSETS",
+		"run_worker_first": [
+			"/*", "!/assets/*", "!/fonts/*", "!/icons/*", "!/img/*",
+			"!/js/*", "!/themes/*", "!/manifest.json"
+		],
+		"html_handling": "none"
+	},
+	*/
 	"durable_objects": {
 		"bindings": [
 			{ "name": "TUS_UPLOADS", "class_name": "TusUpload" },

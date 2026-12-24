@@ -6,6 +6,7 @@ A Cloudflare Workers script that transforms Google Drive into a WebDAV server.
 
 - **WebDAV Support**: Mount your Google Drive in Windows Explorer, macOS Finder, Infuse, rclone, and other DAV clients.
 - **ownCloud Android 5.0.0** is supported for one personal Space. [Verified on Android 12](docs/ocis-compatibility.md#owncloud-android-support) with OIDC sign-in, file operations, previews, large uploads and automatic photo and video uploads.
+- **[Optional ownCloud Web](docs/owncloud-web.md)** serves the original Files app on the Worker’s HTTPS origin. Sign-in, browsing and logout have passed staging tests.
 - **High Performance**: Uses Cloudflare Workers with bounded isolate-local caching.
 - **Resumable Uploads**: Supports streaming `PUT`, TUS, and [sequential ownCloud Chunking NG](docs/webdav-behavior.md#owncloud-chunking-ng) uploads to Google Drive.
 - **Multi-Status Support**: Implements WebDAV operations (`PROPFIND`, `PROPPATCH`, `MKCOL`, `MOVE`, `COPY`, `DELETE`, etc.).
@@ -31,7 +32,8 @@ See [WebDAV behavior details](docs/webdav-behavior.md) for protocol semantics an
 
 2. **Deploy to Cloudflare**:
 
-   - Install dependencies with `pnpm install --frozen-lockfile` and deploy with `pnpm exec wrangler deploy`. Choose your Worker name in `wrangler.jsonc` first.
+   - Choose your Worker name in `wrangler.jsonc`. To include [ownCloud Web](docs/owncloud-web.md#enable-web), uncomment the combined `build` and `assets` block. Wrangler prepares the frontend automatically.
+   - For [GitHub-connected Workers Builds](docs/owncloud-web.md#deploy-from-github), leave the build command empty and keep the default deploy command. For a local deployment, run `pnpm install --frozen-lockfile` and `pnpm run deploy`.
    - Keep the Durable Object bindings and migrations in `wrangler.jsonc`. When upgrading a custom configuration, add `CHUNK_UPLOADS` and migration `v4-chunks` to enable Chunking NG. A chunked overwrite moves the old file to Trash and gives the replacement a new Drive ID. Ordinary PUT and TUS continue to update the original file in place.
    - Set `CLIENT_ID`, `CLIENT_SECRET`, `REFRESH_TOKEN`, and `USERS` (or optional Cloudflare Access + OIDC secrets below) before using the Worker. Store sensitive values as Cloudflare encrypted secrets rather than committing them to source.
 
@@ -85,7 +87,7 @@ Cloudflare Access is a Zero Trust edge policy rather than a Worker binding, so i
    pnpm exec wrangler secret put CF_ACCESS_AUD
    pnpm exec wrangler secret put CF_ACCESS_TEAM_DOMAIN
    pnpm exec wrangler secret put OIDC_SIGNING_KEY   # or: ... < oidc-private.pem
-   pnpm exec wrangler deploy
+   pnpm run deploy
    ```
 
    Alternatively, populate `.env` from [.env.example](.env.example) and run `node scripts/sync-staging-secrets.mjs --config wrangler.jsonc`. Setting these secrets auto-activates OAuth/OIDC support. Once OIDC is configured, `USERS` becomes optional: keep it for HTTP Basic WebDAV clients (such as `rclone` or Finder), or omit it to allow OAuth/Bearer access only.

@@ -117,6 +117,8 @@ describe('original file downloads', () => {
 		const response = await request('/webdav/image.png' + query);
 		expect(response.status).toBe(200);
 		expect(response.headers.get('Content-Type')).toBe('image/png');
+		expect(response.headers.get('Content-Security-Policy')).toContain('sandbox');
+		expect(response.headers.get('X-Content-Type-Options')).toBe('nosniff');
 		expect(response.headers.get('Content-Length')).toBe(String(content.length));
 		expect(head.headers.get('Content-Length')).toBe(response.headers.get('Content-Length'));
 		expect(head.headers.get('ETag')).toBe(expectedEtag);

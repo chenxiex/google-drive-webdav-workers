@@ -15,6 +15,7 @@
 	// either delete it so Custom Domains can manage it, or replace with:
 	// { "pattern": "dav-staging.example.com/*", "zone_name": "example.com" }
 	"routes": [{ "pattern": "dav-staging.example.com", "custom_domain": true }],
+	// For Web staging, copy the build and assets settings from wrangler.jsonc here.
 	"durable_objects": {
 		"bindings": [
 			{ "name": "TUS_UPLOADS", "class_name": "TusUpload" },

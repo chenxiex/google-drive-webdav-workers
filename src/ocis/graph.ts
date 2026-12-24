@@ -1,7 +1,7 @@
 import { type DriveClient } from '../drive/client';
 import { FOLDER_MIME, type StorageQuota, fileEtag } from '../drive/types';
 import { StatusError } from '../http';
-import { type AuthPrincipal, PERSONAL_SPACE_NAME, personalSpaceId } from './profile';
+import { type AuthPrincipal, PERSONAL_DRIVE_ALIAS, PERSONAL_SPACE_NAME, personalSpaceId } from './profile';
 
 export interface GraphQuota {
     total: bigint;
@@ -51,7 +51,7 @@ export function serializeGraphDrivesJson(drive: GraphDriveInput): string {
     const entry: Record<string, unknown> = {
         id: drive.id,
         driveType: 'personal',
-        driveAlias: 'personal/files',
+        driveAlias: PERSONAL_DRIVE_ALIAS,
         webUrl: drive.webUrl,
         name: drive.name,
         eTag: drive.eTag,
@@ -92,6 +92,7 @@ export function handleGraphMe(request: Request, principal: AuthPrincipal): Respo
     return graphResponse(JSON.stringify({
         // The DAV login may be an email address. Graph IDs must survive email changes.
         id: principal.owner,
+        onPremisesSamAccountName: principal.id,
         displayName: principal.displayName,
         userType: 'Member',
         mail: principal.email,

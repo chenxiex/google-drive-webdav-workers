@@ -6,6 +6,7 @@ declare namespace Cloudflare {
 		mainModule: typeof import("./src/index");
 	}
 	interface Env {
+		ASSETS?: Fetcher;
 		TUS_UPLOADS: DurableObjectNamespace<import("./src/tus/upload-do").TusUpload>;
 		CHUNK_UPLOADS?: DurableObjectNamespace<import("./src/chunking/upload-do").ChunkUpload>;
 		AUTH_DO?: DurableObjectNamespace<import("./src/auth/auth-do").AuthStore>;

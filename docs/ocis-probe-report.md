@@ -4,9 +4,9 @@ The initial probes on 2026-11-16 and 2026-11-17 used a local **oCIS 8.2.3** serv
 
 ## ownCloud Web 12.3.6
 
-**2026-12-24 · Local browser probe passed.** Chromium 141.0.7390.37 opened the personal Space, clicked `ProbeFolder` and displayed its child `probe.txt`. The [probe](../test/e2e/owncloud-web.e2e.test.ts) used the unmodified [12.3.6 release archive](https://github.com/owncloud/web/releases/tag/v12.3.6) and its OIDC callback page. A loopback HTTPS server served the assets and forwarded API requests to the bundled Worker in Miniflare. The test supplied a signed Access assertion on the authorization route, a test Access JWKS and MockDrive. The Worker handled the authorization code, PKCE exchange, Bearer authentication, Graph and DAV requests.
+**2026-12-24 · Local browser probe passed.** Chromium 141.0.7390.37 opened the personal Space, clicked `ProbeFolder` and displayed its child `probe.txt`. The [probe](../test/e2e/owncloud-web.e2e.test.ts) used the unmodified [12.3.6 release archive](https://github.com/owncloud/web/releases/tag/v12.3.6) and its OIDC callback page. The loopback HTTPS server now forwards the entire browser session to Miniflare, including the Worker’s Static Assets binding. The probe starts at the personal Space link and ends at the logout page. The test supplied a signed Access assertion on the authorization route, a test Access JWKS and MockDrive. The Worker handled the authorization code, PKCE exchange, Bearer authentication, Graph and DAV requests.
 
-The test serves `/config.json` with the loopback origin for both `server` and `openIdConnect.authority`, the bundled ownCloud theme, `options: {}`, apps `files`, `preview` and `pdf-viewer`, client ID `web`, response type `code` and scopes `openid profile email offline_access`. Omitting `options` triggered “Missing or invalid config”. The runner pins the browser locale to `en-US` because the host default `en-US@posix` caused a Collator error after DAV returned the directory.
+The Worker serves `/config.json` with the loopback origin for both `server` and `openIdConnect.authority`, the bundled ownCloud theme, `options: {}`, apps `files`, `preview` and `pdf-viewer`, client ID `web`, response type `code` and scopes `openid profile email offline_access`. Omitting `options` triggered “Missing or invalid config”. The runner pins the browser locale to `en-US` because the host default `en-US@posix` caused a Collator error after DAV returned the directory.
 
 | Browser request | Final result and observed dependency |
 | --- | --- |
@@ -17,7 +17,19 @@ The test serves `/config.json` with the loopback origin for both `server` and `o
 | GET `/graph/v1beta1/me/drives` | Two 200 responses for `$filter=driveType eq personal` and `driveType eq project`. A 404 caused `RUNTIME-BOOTSTRAP-040`. Web constructs a URL from the top-level `webUrl` and uses `driveAlias` for navigation. Only the personal query returned a Space. |
 | PROPFIND `/dav/spaces/personal%24root` and `/dav/spaces/personal%24root/ProbeFolder` | Both returned 207. The nested file appeared after clicking the folder. |
 
-[Reproduction instructions](../test/e2e/AGENTS.md#local-owncloud-web). The archive stays outside version control. This probe covers initial login and browsing only. Production asset routing, live Cloudflare Access and Drive, session renewal, previews and file operations remain [acceptance work](ocis-compatibility.md#owncloud-web-target).
+[Local reproduction instructions](../test/e2e/AGENTS.md#local-owncloud-web). The text fixture has no thumbnail. Its optional preview request can return 404 and Web uses a file icon.
+
+### Static Assets on staging
+
+**2026-12-24 · Chrome on PFVM10, Android 12.** The [same-origin deployment](owncloud-web.md) served `/`, `/index.html`, both OIDC callback pages and the runtime configuration with 200 and `no-store`. The entry module returned JavaScript. Unauthenticated DAV and Graph calls returned 401 and an unknown route returned 404.
+
+The browser signed in through Cloudflare Access and opened the personal Space. A separate WebDAV fixture created an isolated directory and uploaded `WebAssetsCheck.txt` (201). Chrome opened that directory in Web and listed the 24-byte file. The Graph root link returned 302 to `/index.html#/files/spaces/personal/files`. Opening the link with the dollar sign encoded as `%24` returned the browser to the root.
+
+The initial account menu offered “Log in” despite a working session. A local oCIS 8.2.3 `GET /graph/v1.0/me` returned `onPremisesSamAccountName` equal to the admin login. Returning the authenticated DAV login in that field restored the account menu. After redeployment, Chrome displayed the logout action and confirmed successful Web logout. This did not test Access session expiry or token renewal. The test directory was moved to Trash and staging was deleted. [Remaining acceptance scope](ocis-compatibility.md#owncloud-web-target).
+
+### Selective static routing
+
+A second staging deployment used [selective routing](owncloud-web.md#routing-and-troubleshooting). Before OIDC secrets were installed, a GET for one file in each of the six public directories and for `/manifest.json` returned 200 while the Web entry points, callbacks and configuration returned 503. After secret sync the HTML routes returned 200 with `no-store` and `no-referrer`. A conditional manifest request returned 304. An unauthenticated DAV PROPFIND and Graph profile GET returned 401. A missing script, unknown path and unknown Space link returned 404. The deployment was removed after verification. The local Chromium sign-in, folder and logout probe also passed with the new routing rules.
 
 ## Graph drive discovery across versions
 
@@ -25,7 +37,7 @@ The test serves `/config.json` with the loopback origin for both `server` and `o
 
 To repeat, use the [local server setup](#reference-reproduction-outline) with the [pinned binary](probes/2026-11-17/http/README.md#reproduce). For each path, GET the unfiltered collection with Basic authentication and find the personal drive ID. Substitute it for `<spaceId>` in each non-null filter, URL-encode the expression as the value of `$filter` and GET the collection again. Compare the status and sorted `value[].driveType` for successful responses. A null `driveTypes` denotes an error. The fixture combines matching results from both versions.
 
-The [Worker tests](../test/worker/ocis-discovery.test.ts) replay the filters once against the shared handler, retaining only personal drives from the reference results. The reference also exposed a virtual drive, an admin owner and a user-specific alias. The Worker maps all authenticated users to one shared root, omits the owner and uses the stable alias `personal/files`. It retains the extra top-level ETag for Desktop. The [Web probe](#owncloud-web-1236) passed with the unified response. Direct navigation to `/f/<spaceId>` remains a Web hosting check. The [Android regression](#android-regression-after-graph-unification) also passed against staging.
+The [Worker tests](../test/worker/ocis-discovery.test.ts) replay the filters once against the shared handler, retaining only personal drives from the reference results. The reference also exposed a virtual drive, an admin owner and a user-specific alias. The Worker maps all authenticated users to one shared root, omits the owner and uses the stable alias `personal/files`. It retains the extra top-level ETag for Desktop. The [Web probe](#owncloud-web-1236) passed with the unified response. The [staging check](#static-assets-on-staging) verified direct navigation to the personal root. The [Android regression](#android-regression-after-graph-unification) also passed against staging.
 
 ## Target versions and source references
 

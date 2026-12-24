@@ -1,20 +1,16 @@
 import { execFileSync } from 'node:child_process';
 import { sign } from 'node:crypto';
 import { createServer } from 'node:https';
-import { readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { buffer } from 'node:stream/consumers';
-import { join, extname } from 'node:path';
+import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { expect, it } from 'vitest';
 import { buildLocalRuntime, serveMockDrive } from '../support/local-runtime';
 import { FOLDER, MockDrive } from '../support/mock-drive';
 import { generateRsaPair } from '../support/rsa';
 
-const types: Record<string, string> = {
-    '.html': 'text/html', '.mjs': 'text/javascript', '.js': 'text/javascript', '.css': 'text/css',
-    '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2',
-};
 const team = 'https://web-test.cloudflareaccess.com';
 const assets = process.env.OWNCLOUD_WEB_DIST;
 
@@ -39,7 +35,7 @@ it.skipIf(!assets)('opens a personal folder in ownCloud Web', async () => {
         CF_ACCESS_TEAM_DOMAIN: team, CF_ACCESS_AUD: claims.aud,
         OIDC_SIGNING_KEY: worker.pkcs8Pem, OIDC_SIGNING_KID: 'worker',
         OIDC_CLIENTS: '["owncloud-web"]',
-    });
+    }, assets);
     const pem = execFileSync('openssl', [
         'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=127.0.0.1', '-keyout', '-', '-out', '-',
     ], { stdio: ['ignore', 'pipe', 'ignore'] });
@@ -61,19 +57,6 @@ it.skipIf(!assets)('opens a personal folder in ownCloud Web', async () => {
                     res.writeHead(400).end();
                     return;
                 }
-                if (path === '/config.json') {
-                    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
-                        options: {}, server: origin, theme: origin + '/themes/owncloud/theme.json',
-                        openIdConnect: { authority: origin, client_id: 'web', response_type: 'code', scope: 'openid profile email offline_access' },
-                        apps: ['files', 'preview', 'pdf-viewer'],
-                    }));
-                    return;
-                }
-                const file = join(assets, path === '/' ? 'index.html' : path);
-                if (statSync(file, { throwIfNoEntry: false })?.isFile()) {
-                    res.writeHead(200, { 'Content-Type': types[extname(file)] ?? 'application/octet-stream' }).end(readFileSync(file));
-                    return;
-                }
                 const headers = new Headers();
                 for (const [key, value] of Object.entries(req.headers)) {
                     if (value) headers.set(key, Array.isArray(value) ? value.join(', ') : value);
@@ -85,8 +68,10 @@ it.skipIf(!assets)('opens a personal folder in ownCloud Web', async () => {
                 });
                 // Only record API paths, never callback queries, request bodies or credentials.
                 const event = `${req.method} ${path} ${response.status}`;
-                console.log(event);
-                if (response.status >= 400) failures.push(event);
+                if (/^\/(?:graph|oauth|dav|api|ocs|\.well-known)\//.test(path)) console.log(event);
+                // Drive has no thumbnail for this text fixture. Web falls back to a file icon.
+                const missingPreview = path.endsWith('/probe.txt') && url.searchParams.get('preview') === '1' && response.status === 404;
+                if (response.status >= 400 && !missingPreview) failures.push(event);
                 res.writeHead(response.status, Object.fromEntries(response.headers)).end(Buffer.from(await response.arrayBuffer()));
             })().catch(() => {
                 failures.push('Loopback server error');
@@ -97,12 +82,15 @@ it.skipIf(!assets)('opens a personal folder in ownCloud Web', async () => {
         await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
         page.on('pageerror', error => failures.push(error.name));
         try {
-            await page.goto(origin);
+            await page.goto(origin + '/f/personal$root');
             await page.getByText('ProbeFolder', { exact: true }).first().click({ timeout: 15000 });
             await page.getByText('probe.txt', { exact: true }).first().waitFor({ state: 'visible', timeout: 10000 });
+            await page.locator('#_userMenuButton').click();
+            await page.locator('#oc-topbar-account-logout').click({ timeout: 10000 });
+            await page.waitForURL(url => url.hash.startsWith('#/logout'), { timeout: 10000 });
         } catch {
             // Playwright navigation diagnostics can contain the entire OIDC callback URL.
-            throw new Error(`Web folder navigation failed. Errors: ${failures.join(', ') || 'none recorded'}`);
+            throw new Error(`Web sign-in, browsing or logout failed. Errors: ${failures.join(', ') || 'none recorded'}`);
         }
         expect(failures).toEqual([]);
     } finally {

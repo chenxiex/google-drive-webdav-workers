@@ -29,6 +29,7 @@ export const VERSION_PROFILE = {
     productversion: '8.2.3',
 } as const;
 
+export const PERSONAL_DRIVE_ALIAS = 'personal/files';
 export const PERSONAL_SPACE_NAME = 'Personal';
 
 export function personalSpaceId(rootId: string): string {

@@ -321,7 +321,7 @@ describe('Graph discovery', () => {
         expect(response.status).toBe(200);
         expect(response.headers.get('Content-Type')).toBe('application/json; charset=utf-8');
         expect(response.headers.get('Cache-Control')).toBe('no-store');
-        expect(await response.json()).toEqual({ id: 'basic:test', displayName: 'test', userType: 'Member' });
+        expect(await response.json()).toEqual({ id: 'basic:test', onPremisesSamAccountName: 'test', displayName: 'test', userType: 'Member' });
 
         const head = await callWorker(bindings, path, { method: 'HEAD', headers: AUTH });
         expect(head.status).toBe(200);
@@ -332,7 +332,7 @@ describe('Graph discovery', () => {
     it('returns a stable Bearer identity and expands group membership for Android Space refresh', async () => {
         const bindings = oidcBindings();
         const headers = { Authorization: `Bearer ${await issueBearerToken(bindings)}` };
-        const user = { id: 'oidc:cf-sub-alice', displayName: 'Alice Example', userType: 'Member', mail: 'alice@example.com' };
+        const user = { id: 'oidc:cf-sub-alice', onPremisesSamAccountName: 'alice@example.com', displayName: 'Alice Example', userType: 'Member', mail: 'alice@example.com' };
         const profile = await callWorker(bindings, '/graph/v1.0/me', { headers });
         expect(await profile.json()).toEqual(user);
         const expanded = await callWorker(bindings, '/graph/v1.0/me?%24expand=memberOf', { headers });

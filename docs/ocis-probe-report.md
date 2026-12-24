@@ -1,6 +1,6 @@
 # oCIS compatibility probe report
 
-Probe runs: 2026-11-16 and 2026-11-17 against an unmodified local **oCIS 8.2.3** server, pinned client releases, and upstream client source. This report documents observed protocol behavior and remaining gaps; the Worker oCIS compatibility layer itself is not yet implemented.
+The initial probes on 2026-11-16 and 2026-11-17 used a local **oCIS 8.2.3** server, pinned client releases and upstream client source. Subsequent tests covered the deployed Worker and Google Drive. [ownCloud Android 5.0.0](#owncloud-android-500-on-android-12-2026-12-18) passed personal Space acceptance on 2026-12-24.
 
 ## Target versions and source references
 
@@ -107,6 +107,8 @@ To resolve remaining `OC-02` protocol ambiguities without a headless GUI environ
 - The [Worker tests](../test/worker/tus.test.ts) cover lost intermediate and final Drive responses, a disconnected final response body, a lost client acknowledgement, offset conflicts, and rate limits after a partial Drive acknowledgement. They check the recovered offsets and Drive request ranges, resume with different chunk sizes, and compare the DAV download SHA-256 with the source bytes.
 
 ## ownCloud Android 5.0.0 on Android 12 (2026-12-18)
+
+**Supported for one personal Space.** Device testing began on 2026-12-18 and concluded on 2026-12-24. See the [support scope and known limitations](ocis-compatibility.md#owncloud-android-support).
 
 Tested the installed `com.owncloud.android` release (version code 50000000, build `cfaaa3151`) on a PFVM10 via ADB. The staging custom domain served the Worker with SQLite Durable Objects and a dedicated Google Drive folder. The browser handled Cloudflare Access. Evidence below combines the device UI, sanitized Worker request summaries and independent reads via the generic WebDAV mount.
 

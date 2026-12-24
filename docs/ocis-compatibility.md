@@ -1,6 +1,6 @@
 # oCIS-compatible personal-drive profile (design)
 
-Status: **proposed design specification** (not yet implemented in `src/`). The SQLite Durable Object TUS foundation and Drive v2 media ETag download handling are merged in `dev`; the oCIS discovery, OAuth/OIDC, Spaces, sync, and preview layers below remain open tasks.
+**ownCloud Android 5.0.0 is supported for one personal Space.** [Android acceptance](#owncloud-android-support) was completed on 2026-12-24. Desktop 7.1.1 still awaits end-to-end sync verification on Linux and Windows.
 
 - Probe evidence and gaps: [probe report](ocis-probe-report.md)
 - Verified client source contracts & fixtures: [client contracts](ocis-client-contracts.json)
@@ -8,13 +8,21 @@ Status: **proposed design specification** (not yet implemented in `src/`). The S
 
 ## 1. Goal and boundary
 
-Expose one Google Drive root through unmodified desktop clients with bounded requests through Cloudflare Workers, while retaining generic WebDAV and rclone support. This defines a minimal **oCIS-compatible profile** rather than deploying the full oCIS stack.
+The Worker exposes one Google Drive root as a personal Space to unmodified ownCloud clients while retaining generic WebDAV and rclone support.
 
-Target clients are ownCloud Desktop 7.1.1 (Linux and Windows) and rclone 1.76.0. Cyberduck CLI 9.6.0 and ownCloud CLI 6.0.3 served as additional dynamic probe clients.
+Target clients are ownCloud Android 5.0.0, ownCloud Desktop 7.1.1 (Linux and Windows) and rclone 1.76.0. Cyberduck CLI 9.6.0 and ownCloud CLI 6.0.3 served as additional dynamic probe clients.
 
 Required capabilities: login/refresh, one personal Space, directory discovery/sync, original download/resume, bounded upload/resume, empty files, mkdir, rename/move, copy, delete, conflict reporting, stable IDs, metadata, and authenticated previews, alongside existing `PROPFIND`/`PROPPATCH` behavior.
 
 Out of scope (disable via capabilities rather than faking): collaboration/shares/public links, teams/project Spaces, Space management, cloud recycle-bin UI, revision UI, favorites, notifications, SSE, online editors, federation, dynamic OAuth registration, distributed WebDAV locks, and parallel TUS concatenation. If a target client requires any disabled capability during normal file operations, resolve that gate before release. See the [implemented oCIS file search profile](webdav-behavior.md#ocis-file-search).
+
+### ownCloud Android support
+
+**Supported and verified on Android 12 (PFVM10).** Sign in with the Worker's HTTPS origin using Cloudflare Access and OIDC. Keep the `owncloud-android` preset if you override `OIDC_CLIENTS`. The [device tests](ocis-probe-report.md#owncloud-android-500-on-android-12-2026-12-18) covered sign-in and token refresh, browsing, downloads, file operations, previews, incoming Android shares and uploads to the personal Space. Project Spaces and sharing with other users are outside this profile.
+
+- Keep `CHUNK_UPLOADS` enabled for [sequential large uploads](webdav-behavior.md#owncloud-chunking-ng). The phone created a 105 MiB file. A separate live HTTP test verified a 105 MiB replacement. Chunked replacement assigns a new Drive ID and moves the previous file and its revisions to Trash.
+- After an interrupted upload, retrying from the app's failed list can restart at the first part. If updated text opens in an empty view during sync, return to the folder and reopen the file.
+- Automatic photo and video uploads depend on the device's power policy. The PFVM10 completed both transfers in the background with [full background activity enabled](probes/2026-12-23/android/README.md#automatic-photo-and-video-uploads).
 
 ## 2. Architecture and dependencies
 

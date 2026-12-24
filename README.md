@@ -5,6 +5,7 @@ A Cloudflare Workers script that transforms Google Drive into a WebDAV server.
 ## Features
 
 - **WebDAV Support**: Mount your Google Drive in Windows Explorer, macOS Finder, Infuse, rclone, and other DAV clients.
+- **ownCloud Android 5.0.0** is supported for one personal Space. [Verified on Android 12](docs/ocis-compatibility.md#owncloud-android-support) with OIDC sign-in, file operations, previews, large uploads and automatic photo and video uploads.
 - **High Performance**: Uses Cloudflare Workers with bounded isolate-local caching.
 - **Resumable Uploads**: Supports streaming `PUT`, TUS, and [sequential ownCloud Chunking NG](docs/webdav-behavior.md#owncloud-chunking-ng) uploads to Google Drive.
 - **Multi-Status Support**: Implements WebDAV operations (`PROPFIND`, `PROPPATCH`, `MKCOL`, `MOVE`, `COPY`, `DELETE`, etc.).

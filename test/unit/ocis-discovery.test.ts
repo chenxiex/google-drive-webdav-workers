@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest';
 import { StatusError } from '../../src/http';
 import { buildGraphQuota, computeSpaceRootEtag, serializeGraphDrivesJson } from '../../src/ocis/graph';
 import { negotiateOcsFormat, serializeOcsXml } from '../../src/ocis/ocs';
-import { personalSpaceId } from '../../src/ocis/profile';
 
 function makeRequest(url: string, accept?: string): Request {
     return new Request(url, accept ? { headers: { Accept: accept } } : undefined);
@@ -102,11 +101,11 @@ describe('Graph quota and space helpers', () => {
 
     it('serializes int64 quota fields verbatim without IEEE-754 rounding', () => {
         const raw = serializeGraphDrivesJson({
-            id: 'personal$root',
+            id: 'gdrive$root',
             name: 'Personal',
             eTag: '"root-1"',
-            webDavUrl: 'https://example.com/dav/spaces/personal$root',
-            webUrl: 'https://example.com/f/personal$root',
+            webDavUrl: 'https://example.com/dav/spaces/gdrive$root',
+            webUrl: 'https://example.com/f/gdrive$root',
             quota: {
                 total: 9223372036854775807n,
                 used: 9007199254740993n,
@@ -122,9 +121,7 @@ describe('Graph quota and space helpers', () => {
         expect(parsed.value[0].quota.state).toBe('normal');
     });
 
-    it('formats space IDs and computes space root ETags with fallbacks', () => {
-        expect(personalSpaceId('root')).toBe('personal$root');
-        expect(personalSpaceId('folder/with$special')).toBe('personal$folder%2Fwith%24special');
+    it('computes space root ETags with fallbacks', () => {
         expect(computeSpaceRootEtag({ id: 'f1', headRevisionId: 'rev-2', version: '3' }, 'f1')).toBe('"f1-rev-2"');
         expect(computeSpaceRootEtag({ id: 'f1', version: '3' }, 'f1')).toBe('"f1-3"');
         expect(computeSpaceRootEtag({ id: 'root', modifiedTime: '2024-01-01T00:00:00.000Z' }, 'root'))

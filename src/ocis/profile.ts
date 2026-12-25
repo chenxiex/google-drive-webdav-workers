@@ -1,4 +1,3 @@
-import { decodeSegment } from '../http';
 import { TUS_CHECKSUM_ALGORITHMS, TUS_EXTENSIONS, TUS_VERSION } from '../tus/protocol';
 
 export interface AuthPrincipal {
@@ -32,26 +31,6 @@ export const VERSION_PROFILE = {
 
 export const PERSONAL_DRIVE_ALIAS = 'personal/files';
 export const PERSONAL_SPACE_NAME = 'Personal';
-
-export function personalSpaceId(rootId: string): string {
-    return `personal$${encodeURIComponent(rootId)}`;
-}
-
-export function parseResourceId(rawId: string, rootId: string): { id: string; driveId: string } | null {
-    const id = decodeSegment(rawId);
-    const space = `personal$${rootId}`;
-    if (id === space) return { id, driveId: rootId };
-    const driveId = id.startsWith(space + '!') ? id.slice(space.length + 1) : id;
-    return /^[A-Za-z0-9_-]+$/.test(driveId) ? { id, driveId } : null;
-}
-
-export function encodeResourceId(id: string): string {
-    return encodeURIComponent(id).replace(/%24/g, '$').replace(/!/g, '%21');
-}
-
-export function privateLinkPath(spaceId: string, driveId?: string): string {
-    return '/f/' + spaceId + (driveId ? '%21' + encodeURIComponent(driveId) : '');
-}
 
 export function isDavPath(segments: string[], folder: boolean): boolean {
     if (segments[0] === 'tus_uploads' && (folder || segments.length > 1)) return false;

@@ -1,7 +1,8 @@
 import { type DriveClient } from '../drive/client';
 import { FOLDER_MIME, type StorageQuota, fileEtag } from '../drive/types';
-import { StatusError } from '../http';
-import { type AuthPrincipal, PERSONAL_DRIVE_ALIAS, PERSONAL_SPACE_NAME, personalSpaceId, privateLinkPath } from './profile';
+import { decodeSegment, StatusError } from '../http';
+import { type AuthPrincipal, PERSONAL_DRIVE_ALIAS, PERSONAL_SPACE_NAME } from './profile';
+import { encodeResourceId, spaceId, privateLinkPath } from './ids';
 
 export interface GraphQuota {
     total: bigint;
@@ -47,7 +48,7 @@ export function computeSpaceRootEtag(
     return fileEtag(rootMeta) ?? `"${rootMeta.id || fallbackId}-${rootMeta.modifiedTime || '0'}"`;
 }
 
-export function serializeGraphDrivesJson(drive: GraphDriveInput): string {
+function serializeGraphDriveJson(drive: GraphDriveInput): string {
     const entry: Record<string, unknown> = {
         id: drive.id,
         driveType: 'personal',
@@ -64,11 +65,15 @@ export function serializeGraphDrivesJson(drive: GraphDriveInput): string {
     };
     const baseJson = JSON.stringify(entry);
     if (!drive.quota) {
-        return `{"value":[${baseJson}]}`;
+        return baseJson;
     }
     // Emit integer strings verbatim so int64 quotas above MAX_SAFE_INTEGER never lose precision.
     const quotaJson = `{"remaining":${drive.quota.remaining.toString()},"state":${JSON.stringify(drive.quota.state)},"total":${drive.quota.total.toString()},"used":${drive.quota.used.toString()}}`;
-    return `{"value":[${baseJson.slice(0, -1)},"quota":${quotaJson}}]}`;
+    return `${baseJson.slice(0, -1)},"quota":${quotaJson}}`;
+}
+
+export function serializeGraphDrivesJson(drive: GraphDriveInput): string {
+    return '{"value":[' + serializeGraphDriveJson(drive) + ']}';
 }
 
 function graphResponse(body: string | null): Response {
@@ -120,36 +125,40 @@ function matchesDrive(filter: string | null, spaceId: string): boolean {
     return true;
 }
 
-export async function handleGraphMeDrives(request: Request, origin: string, drive: DriveClient): Promise<Response> {
+export async function handleGraphMeDrives(request: Request, origin: string, drive: DriveClient, rawSpaceId?: string): Promise<Response> {
     const { config } = drive;
-    const spaceId = personalSpaceId(config.rootId);
-    if (!matchesDrive(new URL(request.url).searchParams.get('$filter'), spaceId)) {
+    const requestedId = rawSpaceId === undefined ? undefined : decodeSegment(rawSpaceId);
+    const snapshot = drive.sync ? await drive.sync.poll().catch(error => {
+        if (error instanceof StatusError && error.status === 422) {
+            throw new StatusError('Configured ROOT_ID is not a folder', 500);
+        }
+        throw error;
+    }) : undefined;
+    // Without an index this single metadata read also resolves Drive's root alias.
+    const rootMeta = snapshot ? undefined : await drive.getPropertyMetadata(config.rootId);
+    if (rootMeta && rootMeta.mimeType !== FOLDER_MIME) throw new StatusError('Configured ROOT_ID is not a folder', 500);
+    const rootId = snapshot ? snapshot.rootId : rootMeta!.id;
+    const currentSpaceId = spaceId(rootId);
+    if (requestedId !== undefined && requestedId !== currentSpaceId) return new Response(null, { status: 404 });
+    if (requestedId === undefined && !matchesDrive(new URL(request.url).searchParams.get('$filter'), currentSpaceId)) {
         return graphResponse(request.method === 'HEAD' ? null : '{"value":[]}');
     }
-    const [rootMeta, rawQuota] = await Promise.all([
-        drive.getPropertyMetadata(config.rootId),
+    const [metadata, rawQuota] = await Promise.all([
+        rootMeta ?? drive.getPropertyMetadata(rootId),
         drive.getQuota().catch(() => undefined),
     ]);
-    if (rootMeta?.mimeType !== FOLDER_MIME) {
-        throw new StatusError('Configured ROOT_ID is not a folder', 500);
-    }
-
-    const rootEtag = drive.sync
-        ? (await drive.sync.poll()).rootEtag
-        : computeSpaceRootEtag(rootMeta, config.rootId);
-    const body = request.method === 'HEAD'
-        ? null
-        : serializeGraphDrivesJson({
-            id: spaceId,
-            name: PERSONAL_SPACE_NAME,
-            webUrl: origin + privateLinkPath(spaceId),
-            eTag: rootEtag,
-            webDavUrl: `${origin}/dav/spaces/${spaceId}`,
-            ...(typeof rootMeta.modifiedTime === 'string' && rootMeta.modifiedTime
-                ? { lastModifiedDateTime: rootMeta.modifiedTime }
-                : {}),
-            quota: buildGraphQuota(rawQuota),
-        });
-
-    return graphResponse(body);
+    if (metadata?.mimeType !== FOLDER_MIME) throw new StatusError('Configured ROOT_ID is not a folder', 500);
+    const input: GraphDriveInput = {
+        id: currentSpaceId,
+        name: PERSONAL_SPACE_NAME,
+        webUrl: origin + privateLinkPath(currentSpaceId),
+        eTag: snapshot?.rootEtag ?? computeSpaceRootEtag(metadata, rootId),
+        webDavUrl: `${origin}/dav/spaces/${encodeResourceId(currentSpaceId)}`,
+        ...(typeof metadata.modifiedTime === 'string' && metadata.modifiedTime
+            ? { lastModifiedDateTime: metadata.modifiedTime }
+            : {}),
+        quota: buildGraphQuota(rawQuota),
+    };
+    return graphResponse(request.method === 'HEAD' ? null
+        : requestedId === undefined ? serializeGraphDrivesJson(input) : serializeGraphDriveJson(input));
 }

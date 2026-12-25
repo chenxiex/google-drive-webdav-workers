@@ -13,6 +13,7 @@ import {
 import { SETTINGS_LISTS, type RuntimeConfig, resolveConfig, resolvePublicOrigin } from './config';
 import { CHUNK_PREFIX, handleChunkRequest } from './chunking/handler';
 import { createDriveClient } from './drive/client';
+import { isRootAddress } from './drive/types';
 import { StatusError, errorStatus } from './http';
 import { handleGraphMe, handleGraphMeDrives, handleGraphRoleDefinitions } from './ocis/graph';
 import { handleMeta } from './ocis/meta';
@@ -24,7 +25,7 @@ import { serveWeb, webOriginFor } from './ocis/web';
 import { handleTusCreate, handleTusUpload } from './tus/handler';
 import { handleDelete, handleGet, handleHead, handleLock, handleMkcol, handleOptions } from './webdav/handler';
 import { evaluateIfHeader } from './webdav/if-header';
-import { SPACE_PREFIX, classifyDavPrefix, resolveDavMount, spaceDavPrefix } from './webdav/mount';
+import { SPACE_PREFIX, classifyDavPrefix, mountConfig, resolveDavMount, spaceDavPrefix } from './webdav/mount';
 import { handlePropfind, handleProppatch } from './webdav/properties';
 import { handleCopy, handleMove } from './webdav/transfer';
 import { handlePut } from './webdav/upload';
@@ -193,7 +194,8 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
         }
         const roleDefinitions = pathname === '/graph/v1beta1/roleManagement/permissions/roleDefinitions';
         const drives = pathname === '/graph/v1.0/me/drives' || pathname === '/graph/v1beta1/me/drives';
-        if (roleDefinitions || drives || pathname === '/graph/v1.0/me') {
+        const driveDetail = /^\/graph\/(?:v1\.0|v1beta1)\/drives\/([^/]+)$/.exec(pathname);
+        if (roleDefinitions || drives || driveDetail || pathname === '/graph/v1.0/me') {
             const auth = await authenticateRequest(request, env, config, { preferBearer: true });
             if (auth instanceof Response) return auth;
             if (method !== 'GET' && method !== 'HEAD') {
@@ -204,7 +206,7 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             if (pathname === '/graph/v1.0/me') return handleGraphMe(request, auth);
             const missingDrive = assertDriveConfigured(config);
             if (missingDrive) return missingDrive;
-            return await handleGraphMeDrives(request, origin, createDriveClient(config, env));
+            return await handleGraphMeDrives(request, origin, createDriveClient(config, env), driveDetail?.[1]);
         }
         const meta = /^\/dav\/meta(?:\/([^/]+))?\/?$/.exec(pathname);
         if (meta) {
@@ -246,20 +248,16 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
         const auth = await authenticateRequest(request, env, config, { preferBearer: davPrefix.preferBearer });
         if (auth instanceof Response) return auth;
 
-        const mount = resolveDavMount(pathname, config, auth);
-        if (!mount) {
-            return new Response('404 Not Found', { status: 404 });
-        }
-
-        if (method === 'OPTIONS' && mount.kind === 'remote-webdav' && mount.fpath === '/') {
+        const missingDrive = assertDriveConfigured(config);
+        const drive = createDriveClient(config, env);
+        const mount = resolveDavMount(pathname, davPrefix.kind === 'space' && !missingDrive ? await mountConfig(drive) : config, auth);
+        if (!mount) return new Response('404 Not Found', { status: 404 });
+        if (method === 'OPTIONS' && mount.kind === 'remote-webdav' && isRootAddress(mount)) {
             return handleOcisDavOptions(Boolean(env.SYNC_INDEX));
         }
-
-        const missingDrive = assertDriveConfigured(config);
         if (missingDrive) return missingDrive;
 
         const owner = auth.owner;
-        const drive = createDriveClient(config, env);
 
         const evaluatesDavIf = method === 'PROPFIND'
             || method === 'PROPPATCH'

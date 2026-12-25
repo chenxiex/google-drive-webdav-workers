@@ -348,7 +348,7 @@ describe('Graph discovery', () => {
     // Both versions returned the same results. Replay the filter corpus once,
     // projecting the reference account onto the Worker's single personal Space.
     const filters = graphReference.observations.flatMap(({ filter, status, driveTypes }) =>
-        filter ? [[filter.replace('<spaceId>', 'personal$root'), status, driveTypes?.filter(type => type === 'personal')] as const] : []);
+        filter ? [[filter.replace('<spaceId>', 'gdrive$root'), status, driveTypes?.filter(type => type === 'personal')] as const] : []);
     it.each(filters)('matches the oCIS drive filter %s', async (filter, status, expected) => {
         installDriveMock(new MockDrive());
         const query = new URLSearchParams({ $filter: filter });
@@ -373,7 +373,7 @@ describe('Graph discovery', () => {
             const body = await res.json<{ value: Array<Record<string, any>> }>();
             expect(body.value).toHaveLength(1);
             const [space] = body.value;
-            expect(space.id).toBe('personal$root');
+            expect(space.id).toBe('gdrive$root');
             expect(space.driveType).toBe('personal');
             expect(space.name).toBe('Personal');
             expect(space.driveAlias).toBe('personal/files');
@@ -381,7 +381,7 @@ describe('Graph discovery', () => {
             expect(space.eTag).toMatch(/^".+"$/);
             expect(space.root.id).toBe(space.id);
             expect(space.root.eTag).toBe(space.eTag);
-            expect(space.root.webDavUrl).toBe(`${ORIGIN}/dav/spaces/personal$root`);
+            expect(space.root.webDavUrl).toBe(`${ORIGIN}/dav/spaces/gdrive$root`);
             expect(space.owner).toBeUndefined();
             expect(space.special).toBeUndefined();
             expect(space.quota).toEqual({
@@ -397,6 +397,80 @@ describe('Graph discovery', () => {
         expect(await headRes.text()).toBe('');
     });
 
+    it.each(['v1.0', 'v1beta1'])('returns one drive object and HEAD metadata on %s', async version => {
+        installDriveMock(new MockDrive());
+        const collection = await callWorker(env, `/graph/${version}/me/drives`, { headers: AUTH });
+        const { value: [expected] } = await collection.json<{ value: Record<string, unknown>[] }>();
+        const path = `/graph/${version}/drives/gdrive%24root`;
+        const detail = await callWorker(env, path, { headers: AUTH });
+        expect(detail.status).toBe(200);
+        expect(detail.headers.get('Cache-Control')).toBe('no-store');
+        expect(await detail.json()).toEqual(expected);
+        const head = await callWorker(env, path, { method: 'HEAD', headers: AUTH });
+        expect(head.status).toBe(200);
+        expect(head.headers.get('Content-Type')).toBe('application/json; charset=utf-8');
+        expect(await head.text()).toBe('');
+    });
+
+    it('rejects foreign drive identities and filters without additional Drive reads on a warm snapshot', async () => {
+        const drive = new MockDrive();
+        installDriveMock(drive);
+        expect((await callWorker(env, '/graph/v1.0/me/drives', { headers: AUTH })).status).toBe(200);
+        const outbound = vi.spyOn(drive, 'handle');
+        for (const id of ['gdrive$outside', 'gdrive$root!file', 'personal$root', 'root']) {
+            expect((await callWorker(env, '/graph/v1beta1/drives/' + encodeURIComponent(id), { headers: AUTH })).status).toBe(404);
+        }
+        const filtered = await callWorker(env, '/graph/v1.0/me/drives?%24filter=driveType%20eq%20project', { headers: AUTH });
+        expect(await filtered.json()).toEqual({ value: [] });
+        expect(outbound).not.toHaveBeenCalled();
+    });
+
+    it('reuses one non-indexed root read and preserves exact quota numbers in a single drive', async () => {
+        const drive = new MockDrive();
+        const handle = drive.handle.bind(drive);
+        const outbound = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+            if (url.pathname === '/drive/v3/about') {
+                return Response.json({ storageQuota: { limit: '9223372036854775807', usage: '9007199254740993' } });
+            }
+            return handle(input, init);
+        });
+        setFetchMock(outbound);
+        const response = await callWorker({ ...env, SYNC_INDEX: undefined }, '/graph/v1.0/drives/gdrive%24root', { headers: AUTH });
+        expect(response.status).toBe(200);
+        const body = await response.text();
+        expect(body).toContain('"id":"gdrive$root"');
+        expect(body).toContain('"total":9223372036854775807');
+        expect(body).toContain('"used":9007199254740993');
+        expect(body).toContain('"remaining":9214364837600034814');
+        const rootReads = outbound.mock.calls.filter(([input]) => String(input).includes('/drive/v3/files/root?'));
+        expect(rootReads).toHaveLength(1);
+    });
+
+    it('publishes the actual root identity when ROOT_ID uses the Drive root alias', async () => {
+        const drive = new MockDrive();
+        const handle = drive.handle.bind(drive);
+        vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+            if (url.pathname === '/drive/v3/files/canonical-root') {
+                url.pathname = '/drive/v3/files/root';
+                const response = await handle(url, init);
+                return Response.json({ ...await response.json<Record<string, unknown>>(), id: 'canonical-root' });
+            }
+            const response = await handle(input, init);
+            if (url.pathname !== '/drive/v3/files/root' || !response.ok) return response;
+            return Response.json({ ...await response.json<Record<string, unknown>>(), id: 'canonical-root' });
+        });
+        installDriveMock(drive);
+        const response = await callWorker(env, '/graph/v1.0/me/drives', { headers: AUTH });
+        expect(response.status).toBe(200);
+        const { value: [space] } = await response.json<{ value: { id: string; webUrl: string; root: { id: string; webDavUrl: string } }[] }>();
+        expect(space.id).toBe('gdrive$canonical-root');
+        expect(space.root.id).toBe(space.id);
+        expect(space.webUrl).toBe(ORIGIN + '/f/gdrive$canonical-root');
+        expect(space.root.webDavUrl).toBe(ORIGIN + '/dav/spaces/gdrive$canonical-root');
+    });
+
     it('uses PUBLIC_ORIGIN over untrusted Host/http headers and rejects plain http without PUBLIC_ORIGIN', async () => {
         const drive = new MockDrive();
         installDriveMock(drive);
@@ -409,7 +483,7 @@ describe('Graph discovery', () => {
         });
         expect(res.status).toBe(200);
         const body = await res.json<{ value: Array<{ root: { webDavUrl: string } }> }>();
-        expect(body.value[0].root.webDavUrl).toBe('https://files.example.org/dav/spaces/personal$root');
+        expect(body.value[0].root.webDavUrl).toBe('https://files.example.org/dav/spaces/gdrive$root');
     });
 
     it('supports custom ROOT_ID folders and rejects non-folder ROOT_ID or missing Drive config', async () => {
@@ -421,10 +495,10 @@ describe('Graph discovery', () => {
         const customRes = await callWorker({ ...env, ROOT_ID: 'space-folder' } as Env, '/graph/v1.0/me/drives', { headers: AUTH });
         expect(customRes.status).toBe(200);
         const customBody = await customRes.json<{ value: Array<Record<string, any>> }>();
-        expect(customBody.value[0].id).toBe('personal$space-folder');
+        expect(customBody.value[0].id).toBe('gdrive$space-folder');
         expect(customBody.value[0].eTag).toMatch(/^"space-folder-[0-9a-f]{8}-1"$/);
         expect(customBody.value[0].root.eTag).toBe(customBody.value[0].eTag);
-        expect(customBody.value[0].root.webDavUrl).toBe(`${ORIGIN}/dav/spaces/personal$space-folder`);
+        expect(customBody.value[0].root.webDavUrl).toBe(`${ORIGIN}/dav/spaces/gdrive$space-folder`);
 
         const nonFolder = await callWorker({ ...env, ROOT_ID: 'not-a-folder' } as Env, '/graph/v1.0/me/drives', { headers: AUTH });
         expect(nonFolder.status).toBe(500);

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { driveSearchQuery } from '../../src/ocis/search-query';
 
-const SPACE = 'personal$root';
+const SPACE = 'gdrive$root';
 
 describe('Drive search filters', () => {
     it.each([

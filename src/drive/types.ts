@@ -7,12 +7,41 @@ export const COPY_METADATA_FIELDS = 'modifiedTime,description,starred,folderColo
 export const SYNC_FILE_FIELDS = `id,name,mimeType,parents,version,trashed,explicitlyTrashed,${COPY_METADATA_FIELDS}`;
 export const UPLOAD_RESULT_FIELDS = `${SYNC_FILE_FIELDS},headRevisionId,md5Checksum,sha1Checksum,sha256Checksum`;
 
+// A missing anchor starts at the mount root. "/" denotes the anchor itself.
+export interface DriveAddress {
+    anchorId?: string;
+    fpath: string;
+}
+
+export function isRootAddress(address: DriveAddress): boolean {
+    return !address.anchorId && address.fpath === '/';
+}
+
+// DAV paths always start with '/', so ID-relative addresses cannot collide with them.
+export function addressKey({ anchorId, fpath }: DriveAddress): string {
+    return anchorId ? '@' + anchorId + fpath : fpath;
+}
+
 export interface UploadedDriveFile extends Omit<SyncFile, 'id'> {
     id?: string;
     headRevisionId?: string | null;
     md5Checksum?: string;
     sha1Checksum?: string;
     sha256Checksum?: string;
+}
+
+export interface DriveResource extends UploadedDriveFile {
+    id: string;
+    name: string;
+    mimeType: string;
+    size?: number | string;
+    thumbnailLink?: string;
+}
+
+export interface DriveTarget {
+    name: string;
+    parentId: string;
+    existing: DriveResource | null;
 }
 
 export function fileEtag(file: {

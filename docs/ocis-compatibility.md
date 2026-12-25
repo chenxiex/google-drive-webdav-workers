@@ -28,7 +28,7 @@ Out of scope (disable via capabilities rather than faking): collaboration/shares
 
 The [optional same-origin frontend](owncloud-web.md) serves the unmodified Web 12.3.6 release. The [browser probes](ocis-probe-report.md#owncloud-web-1236) cover asset routing, OIDC login, root, folder and file links, path recovery after a rename, navigation and Web logout.
 
-[Desktop Playwright tests](ocis-probe-report.md#playwright-files-acceptance) cover local session renewal, uploads, downloads, overwrite, folder creation, rename, authenticated previews, search listings and interrupted uploads. [Copy, cut and paste, deletion and opening search results](ocis-probe-report.md#known-web-file-id-limitations) remain blocked with bare DAV IDs.
+[Desktop Playwright tests](ocis-probe-report.md#playwright-files-acceptance) cover local session renewal, uploads, downloads, overwrite, folder creation, rename, authenticated previews, search listings and interrupted uploads. [Copy, cut and paste, deletion and opening search results](ocis-probe-report.md#composite-resource-ids) passed locally after the change to composite IDs.
 
 Support still requires browser acceptance of token refresh, upload/download, folder creation, rename/move/copy/delete, search, authenticated previews and resumable large uploads against a real deployment and Google Drive. Confirm that excluded capabilities can be hidden or skipped during normal Files operations.
 
@@ -67,6 +67,7 @@ Required endpoints (base-path routing must be integration-tested; canonical resp
 | `GET /graph/v1.0/me` | Current authenticated user with a stable, provider-scoped ID. `$expand=memberOf` includes an empty group list for this personal Space profile. |
 | System roles | [Settings roles and assignments and Graph beta role definitions](webdav-behavior.md#ocis-bootstrap-discovery-ocs-and-personal-space) support one personal Space. |
 | `POST /api/v0/settings/permissions-list` | Accept the current Graph user ID as `account_uuid` and return `201` with an empty `permissions` array for the personal Space profile. |
+| `GET /graph/{v1.0,v1beta1}/drives/<spaceId>` | Single personal drive object, including root and quota when available. |
 | `GET /graph/{v1.0,v1beta1}/me/drives` | Both versions share the [same personal Space fields and filters](ocis-probe-report.md#graph-drive-discovery-across-versions). |
 
 OCS representation details:
@@ -113,7 +114,7 @@ Required property surface:
 - `http://owncloud.org/ns`: `id`, `fileid`, `spaceid`, `file-parent`, `name`, `permissions` (non-empty using Desktop `" WDNVCKRSMmz"` flags, e.g. `RDNVW` / `RDNVCK` / `R`), `checksums`, `size`, `has-preview` (`"1"` or `"0"`)
 - The oCIS mounts omit `DAV:creationdate`. The [generic WebDAV mount](webdav-behavior.md#drive-backed-live-properties) exposes it, and all mounts expose `{urn:google:drive}createdTime` when available.
 - Optional (return `404` when unsupported): `share-types`, `privatelink`, `downloadURL`, `dDC`, root `data-fingerprint`
-- Use `oc:size` on collections rather than `d:getcontentlength` (do not invent recursive totals). Map `oc:id` and `oc:fileid` to stable Drive IDs that survive rename/move, and reflect actual writable permissions.
+- Use `oc:size` on collections rather than `d:getcontentlength` (do not invent recursive totals). Map `oc:id` and `oc:fileid` to [composite resource IDs](webdav-behavior.md#ocis-resource-paths-and-permanent-links) that survive rename/move, and reflect actual writable permissions.
 - Support `Prefer: return=minimal` by omitting `404` propstat entries and returning `Preference-Applied: return=minimal`.
 
 Validators and synchronization:

@@ -17,6 +17,7 @@ export async function downloadFile(page: Page, name: string): Promise<Buffer> {
 }
 
 export async function exerciseWebFiles(page: Page): Promise<void> {
+    const directory = page.url();
     await page.locator('#new-folder-btn').click();
     await page.locator('.oc-modal input').fill('Destination');
     await page.locator('.oc-modal-body-actions-confirm').click();
@@ -42,4 +43,36 @@ export async function exerciseWebFiles(page: Page): Promise<void> {
     await page.locator('.oc-modal input').fill('renamed.txt');
     await page.locator('.oc-modal-body-actions-confirm').click();
     await file(page, 'renamed.txt').waitFor();
+    await action(page, 'renamed.txt', 'Copy');
+    await file(page, 'Destination').click();
+    const [copied] = await Promise.all([
+        page.waitForResponse(response => response.request().method() === 'COPY'),
+        page.getByRole('button', { name: 'Paste here', exact: true }).click(),
+    ]);
+    expect(copied.status()).toBe(201);
+    await file(page, 'renamed.txt').waitFor();
+    expect((await downloadFile(page, 'renamed.txt')).toString()).toBe('replacement bytes');
+    await page.goto(directory);
+    await file(page, 'empty.txt').waitFor();
+    await action(page, 'empty.txt', 'Cut');
+    await file(page, 'Destination').click();
+    const [moved] = await Promise.all([
+        page.waitForResponse(response => response.request().method() === 'MOVE'),
+        page.getByRole('button', { name: 'Paste here', exact: true }).click(),
+    ]);
+    expect(moved.status()).toBe(201);
+    await file(page, 'empty.txt').waitFor();
+    expect((await downloadFile(page, 'empty.txt')).byteLength).toBe(0);
+    const [deleted] = await Promise.all([
+        page.waitForResponse(response => response.request().method() === 'DELETE'),
+        action(page, 'renamed.txt', 'Delete'),
+    ]);
+    expect(deleted.status()).toBe(204);
+    await file(page, 'renamed.txt').waitFor({ state: 'detached' });
+    await page.reload();
+    await file(page, 'empty.txt').waitFor();
+    expect(await file(page, 'renamed.txt').count()).toBe(0);
+    await page.goto(directory);
+    await file(page, 'renamed.txt').waitFor();
+    expect(await file(page, 'empty.txt').count()).toBe(0);
 }

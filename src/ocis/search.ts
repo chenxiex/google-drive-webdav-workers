@@ -4,7 +4,8 @@ import { StatusError, formatDavHref } from '../http';
 import { SPACE_PREFIX } from '../webdav/mount';
 import { davProperties, multiStatus, propertyResponse, propstat, readPropertyBody } from '../webdav/properties';
 import { elements, parseXml } from '../webdav/property-xml';
-import { isDavPath, personalSpaceId } from './profile';
+import { isDavPath } from './profile';
+import { encodeResourceId, spaceId } from './ids';
 import { driveSearchQuery } from './search-query';
 
 const OC_NAMESPACE = 'http://owncloud.org/ns';
@@ -98,20 +99,19 @@ async function searchCandidates(drive: DriveClient, q: string): Promise<SearchCa
 
 export async function handleSearchReport(drive: DriveClient, request: Request, spacePrefix: string, webOrigin?: string): Promise<Response> {
     const { pattern, limit, offset } = await readReport(request);
-    const spaceId = personalSpaceId(drive.config.rootId);
+    if (!drive.sync) throw new StatusError('Drive search requires the SyncIndex binding', 503);
+    const currentSpaceId = spaceId(await drive.canonicalRootId());
     // The iOS SDK matches qualified DAV names such as d:response literally.
     const davPrefix = spacePrefix === SPACE_PREFIX ? 'D' : 'd';
-    const q = driveSearchQuery(pattern, spaceId);
+    const q = driveSearchQuery(pattern, currentSpaceId);
     if (q === null) return multiStatus('', undefined, davPrefix);
-    if (!drive.sync) throw new StatusError('Drive search requires the SyncIndex binding', 503);
-
     const candidates = await searchCandidates(drive, q);
     if (candidates.length === 0) return multiStatus('', undefined, davPrefix);
     const paths = await drive.sync.resolveParentPaths(
         [...new Set(candidates.map(file => file.parents[0]))],
         candidates.filter(file => file.mimeType === FOLDER_MIME).map(file => file.id),
     );
-    const hrefBase = spacePrefix + spaceId;
+    const hrefBase = spacePrefix + encodeResourceId(currentSpaceId);
     const responses: string[] = [];
     let total = 0;
     for (const file of candidates) {
@@ -124,7 +124,7 @@ export async function handleSearchReport(drive: DriveClient, request: Request, s
         if (resultIndex < offset || responses.length >= limit) continue;
         const properties = davProperties(file, {
             mountKind: 'space',
-            spaceId,
+            spaceId: currentSpaceId,
             webOrigin,
             isRoot: false,
             folderEtagOverride: folder ? paths.get(file.id)?.folderEtag : undefined,

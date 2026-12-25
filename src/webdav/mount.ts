@@ -1,6 +1,9 @@
 import { type RuntimeConfig } from '../config';
 import { StatusError, decodeRelativeSegments, decodeSegment } from '../http';
-import { type AuthPrincipal, personalSpaceId } from '../ocis/profile';
+import type { DriveClient } from '../drive/client';
+import type { DriveAddress } from '../drive/types';
+import { encodeResourceId, parseResourceId, spaceId } from '../ocis/ids';
+import type { AuthPrincipal } from '../ocis/profile';
 
 export type DavMountKind = 'generic' | 'space' | 'remote-webdav' | 'remote-files';
 
@@ -8,11 +11,11 @@ export type DavPrefixClassification =
     | { kind: DavMountKind; preferBearer: boolean }
     | { redirect: string };
 
-export interface DavMount {
+export interface DavMount extends DriveAddress {
     kind: DavMountKind;
     hrefBase: string;
     segments: string[];
-    fpath: string;
+    tusBase: string;
     hasTrailingSlash: boolean;
     isTusPath: boolean;
     tusSessionId: string | null;
@@ -30,11 +33,11 @@ export function spaceDavPrefix(pathname: string): string | null {
     return null;
 }
 
-function buildMount(kind: DavMountKind, hrefBase: string, rawTail: string): DavMount {
+function buildMount(kind: DavMountKind, hrefBase: string, rawTail: string, anchorId?: string, tusBase = hrefBase): DavMount {
     const { segments, hasTrailingSlash, fpath } = decodeRelativeSegments(rawTail);
-    const isTusPath = segments[0] === 'tus_uploads' && (segments.length >= 2 || hasTrailingSlash);
+    const isTusPath = !anchorId && segments[0] === 'tus_uploads' && (segments.length >= 2 || hasTrailingSlash);
     const tusSessionId = isTusPath && segments.length === 2 && !hasTrailingSlash ? segments[1] : null;
-    return { kind, hrefBase, segments, fpath, hasTrailingSlash, isTusPath, tusSessionId };
+    return { kind, hrefBase, tusBase, anchorId, segments, fpath, hasTrailingSlash, isTusPath, tusSessionId };
 }
 
 export function classifyDavPrefix(
@@ -64,6 +67,11 @@ export function matchesDavUser(user: string, principal: AuthPrincipal): boolean 
         || (principal.owner.startsWith('oidc:') && user === principal.owner.slice(5));
 }
 
+export async function mountConfig(drive: DriveClient) {
+    const { basePath, publicOrigin } = drive.config;
+    return { basePath, publicOrigin, rootId: await drive.canonicalRootId() };
+}
+
 export function resolveDavMount(
     pathname: string,
     config: Pick<RuntimeConfig, 'basePath' | 'rootId'>,
@@ -75,12 +83,12 @@ export function resolveDavMount(
         const slashIndex = rest.indexOf('/');
         const rawSpaceSeg = slashIndex === -1 ? rest : rest.slice(0, slashIndex);
         if (!rawSpaceSeg) return null;
-        const decodedSpaceId = decodeSegment(rawSpaceSeg);
-        if (decodedSpaceId !== `personal$${config.rootId}`) {
-            return null;
-        }
+        const resource = parseResourceId(rawSpaceSeg, config.rootId);
+        if (!resource) return null;
         const rawTail = slashIndex === -1 ? '' : rest.slice(slashIndex + 1);
-        return buildMount('space', `${spacePrefix}${personalSpaceId(config.rootId)}/`, rawTail);
+        const anchorId = resource.driveId === config.rootId ? undefined : resource.driveId;
+        return buildMount('space', spacePrefix + encodeResourceId(resource.id) + '/', rawTail, anchorId,
+            spacePrefix + encodeResourceId(spaceId(config.rootId)) + '/');
     }
 
     if (pathname === REMOTE_WEBDAV || pathname.startsWith(REMOTE_WEBDAV_PREFIX)) {

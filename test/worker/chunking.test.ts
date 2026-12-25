@@ -98,7 +98,7 @@ describe('sequential Chunking NG uploads', () => {
         const completed = await move(path, data.length, name);
         expect(completed.status).toBe(status);
         const stored = fixture.drive.files.find(file => file.name === name && !file.trashed)!;
-        expect(completed.headers.get('OC-FileID')).toBe(stored.id);
+        expect(completed.headers.get('OC-FileID')).toBe('gdrive$root!' + stored.id);
         expect(stored.modifiedTime).toBe('2023-11-14T22:13:20.000Z');
         if (status === 204) {
             expect(stored.id).not.toBe('file-a');

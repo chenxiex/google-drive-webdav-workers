@@ -85,7 +85,7 @@ describe.skipIf(!assets)('ownCloud Web with MockDrive', () => {
                 const event = `${req.method} ${path.replace(/\/tus_uploads\/.+$/, '/tus_uploads/<session>')} ${response.status}`;
                 if (/^\/(?:graph|oauth|dav|api|ocs|\.well-known)\//.test(path)) console.log(event);
                 const oldPath = recoveringOldPath && req.method === 'PROPFIND'
-                    && path === '/dav/spaces/personal%24root/ProbeFolder' && response.status === 404;
+                    && path === '/dav/spaces/gdrive%24root/ProbeFolder' && response.status === 404;
                 const missingThumbnail = response.status === 404 && url.searchParams.get('preview') === '1'
                     && /\.(txt|bin)$/.test(path);
                 if (response.status >= 400 && !oldPath && !missingThumbnail) failures.push(event);
@@ -131,11 +131,11 @@ describe.skipIf(!assets)('ownCloud Web with MockDrive', () => {
             },
             undefined, { timeout: 10000 },
         );
-        await page.goto(origin + '/f/personal$root');
+        await page.goto(origin + '/f/gdrive$root');
         await page.getByText('ProbeFolder', { exact: true }).first().click({ timeout: 15000 });
         await page.getByText('probe.png', { exact: true }).first().waitFor({ state: 'visible', timeout: 10000 });
         await waitForImage();
-        const properties = await runtime.dispatchFetch(origin + '/dav/spaces/personal$root/ProbeFolder', {
+        const properties = await runtime.dispatchFetch(origin + '/dav/spaces/gdrive$root/ProbeFolder', {
             method: 'PROPFIND', headers: { ...auth, Depth: '1', 'Content-Type': 'application/xml' },
             body: '<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><oc:name/><oc:privatelink/></d:prop></d:propfind>',
         });
@@ -147,14 +147,14 @@ describe.skipIf(!assets)('ownCloud Web with MockDrive', () => {
         ] as const));
         const folderLink = new URL(permanentLinks.get('ProbeFolder') ?? '').href;
         const fileLink = new URL(permanentLinks.get('probe.png') ?? '').href;
-        const moved = await runtime.dispatchFetch(origin + '/dav/spaces/personal$root/ProbeFolder', {
-            method: 'MOVE', headers: { ...auth, Destination: origin + '/dav/spaces/personal$root/RenamedFolder' },
+        const moved = await runtime.dispatchFetch(origin + '/dav/spaces/gdrive$root/ProbeFolder', {
+            method: 'MOVE', headers: { ...auth, Destination: origin + '/dav/spaces/gdrive$root/RenamedFolder' },
         });
         expect(moved.status).toBe(201);
         await moved.body?.cancel();
         recoveringOldPath = true;
         const oldPathResponse = page.waitForResponse(response => response.request().method() === 'PROPFIND'
-            && new URL(response.url()).pathname === '/dav/spaces/personal%24root/ProbeFolder' && response.status() === 404);
+            && new URL(response.url()).pathname === '/dav/spaces/gdrive%24root/ProbeFolder' && response.status() === 404);
         await page.reload();
         await oldPathResponse;
         await page.waitForURL(url => url.hash.startsWith('#/files/spaces/personal/files/RenamedFolder?'), { timeout: 10000 });
@@ -175,8 +175,8 @@ describe.skipIf(!assets)('ownCloud Web with MockDrive', () => {
     }));
 
     it.each([
-        ['creation, upload, download, overwrite and rename', 'Files', exerciseWebFiles],
-        ['authenticated previews and search results', 'Search', exerciseWebDiscovery],
+        ['create, upload, overwrite, rename, copy, cut and delete', 'Files', exerciseWebFiles],
+        ['authenticated previews and opening search results', 'Search', exerciseWebDiscovery],
         ['interrupted upload and byte-for-byte download', 'Resume', exerciseWebResume],
     ] as const)('%s', (_label, folder, exercise) => runBrowser(async page => {
         await page.goto(origin + '/index.html#/files/spaces/personal/files/' + folder);

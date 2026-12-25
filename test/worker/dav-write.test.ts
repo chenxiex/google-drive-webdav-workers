@@ -584,7 +584,7 @@ describe('oCIS PUT headers (X-OC-Mtime, OC-Checksum, If-Match, completion metada
 		const file = drive.children('root').find(f => f.name === path.split('/').at(-1))!;
 		expect(file.modifiedTime).toBe('2023-11-14T22:13:20.250Z');
 		expect(res.headers.get('ETag')).toBe(`"${file.id}-${file.headRevisionId}"`);
-		expect(res.headers.get('OC-FileID')).toBe(file.id);
+		expect(res.headers.get('OC-FileID')).toBe('gdrive$root!' + file.id);
 		expect(res.headers.get('OC-Perm')).toBe('RDNVW');
 	});
 
@@ -609,7 +609,7 @@ describe('oCIS PUT headers (X-OC-Mtime, OC-Checksum, If-Match, completion metada
 		expect(file.content).toEqual(body);
 		expect(file.modifiedTime).toBe('2023-11-14T22:13:20.250Z');
 		expect(response.headers.get('ETag')).toBe(`"${file.id}-${file.headRevisionId}"`);
-		expect(response.headers.get('OC-FileID')).toBe(file.id);
+		expect(response.headers.get('OC-FileID')).toBe('gdrive$root!' + file.id);
 		expect(response.headers.get('OC-Perm')).toBe('RDNVW');
 	});
 

@@ -1,4 +1,5 @@
 import { type UploadedDriveFile, fileEtag } from '../drive/types';
+import { resourceId, spaceId } from '../ocis/ids';
 import { StatusError, retryAfterHeaders } from '../http';
 
 export const TUS_VERSION = '1.0.0';
@@ -248,12 +249,12 @@ export function parseTusMetadata(header: string): TusMetadata {
     };
 }
 
-export function applyCompletionHeaders(headers: Headers, file: UploadedDriveFile | null | undefined): void {
+export function applyCompletionHeaders(headers: Headers, rootId: string, file: UploadedDriveFile | null | undefined): void {
     if (!file) return;
     const etag = fileEtag(file);
     if (etag) headers.set('ETag', etag);
     if (typeof file.id === 'string' && file.id) {
-        headers.set('OC-FileID', file.id);
+        headers.set('OC-FileID', resourceId(spaceId(rootId), file.id));
         headers.set('OC-Perm', UPLOAD_FILE_PERM);
     }
 }

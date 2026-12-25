@@ -110,16 +110,16 @@ describe('oCIS Drive search', () => {
         expect(response.headers.get('Content-Range')).toBe('rows 0-2/3');
         const document = new DOMParser().parseFromString(await response.text(), 'application/xml');
         const results = Array.from(document.getElementsByTagNameNS(DAV, 'response'));
-        const prefix = '/dav/spaces/personal$mount-root/One%20%26%20two/%E4%B8%AD%E6%96%87/100%25/';
+        const prefix = '/dav/spaces/gdrive$mount-root/One%20%26%20two/%E4%B8%AD%E6%96%87/100%25/';
         expect(results.map(result => result.getElementsByTagNameNS(DAV, 'href')[0]?.textContent)).toEqual([
             `${prefix}report%20%26%20one.txt`,
             `${prefix}report%20two.txt`,
             `${prefix}report%20folder/`,
         ]);
         expect(results.map(result => result.getElementsByTagNameNS(OC, 'fileid')[0]?.textContent)).toEqual([
-            'result-one', 'result-two', 'result-folder',
+            'gdrive$mount-root!result-one', 'gdrive$mount-root!result-two', 'gdrive$mount-root!result-folder',
         ]);
-        expect(results.every(result => result.getElementsByTagNameNS(OC, 'spaceid')[0]?.textContent === 'personal$mount-root')).toBe(true);
+        expect(results.every(result => result.getElementsByTagNameNS(OC, 'spaceid')[0]?.textContent === 'gdrive$mount-root')).toBe(true);
         expect(document.getElementsByTagNameNS(DAV, 'creationdate')).toHaveLength(0);
         expect(results[0].getElementsByTagNameNS('urn:google:drive', 'createdTime')[0]?.textContent).toBe('2026-11-01T10:00:00Z');
         expect(results[0].getElementsByTagNameNS(DAV, 'getlastmodified')[0]?.textContent).toBe('Tue, 01 Dec 2026 12:00:00 GMT');
@@ -174,7 +174,7 @@ describe('oCIS Drive search', () => {
         const document = new DOMParser().parseFromString(await response.text(), 'application/xml');
         const result = document.getElementsByTagName('d:response')[0];
         const href = result?.getElementsByTagName('d:href')[0]?.textContent;
-        expect(href).toBe('/remote.php/dav/spaces/personal$mount-root/One%20%26%20two/%E4%B8%AD%E6%96%87/100%25/report%20%23.txt');
+        expect(href).toBe('/remote.php/dav/spaces/gdrive$mount-root/One%20%26%20two/%E4%B8%AD%E6%96%87/100%25/report%20%23.txt');
         expect(document.getElementsByTagNameNS(DAV, 'creationdate')).toHaveLength(0);
         expect(result?.getElementsByTagNameNS('urn:google:drive', 'createdTime')[0]?.textContent).toBe('2026-11-01T10:00:00Z');
         expect(result?.getElementsByTagName('d:getcontentlength')[0]?.textContent).toBe(String(content.length));

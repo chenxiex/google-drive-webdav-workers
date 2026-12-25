@@ -1,8 +1,9 @@
 import { type DriveClient } from '../drive/client';
-import { FOLDER_MIME, SYNC_FILE_FIELDS, type UploadedDriveFile, fileEtag, hasUsableThumbnail } from '../drive/types';
+import { addressKey, isRootAddress, FOLDER_MIME, SYNC_FILE_FIELDS, type UploadedDriveFile, fileEtag, hasUsableThumbnail } from '../drive/types';
 import { StatusError, errorStatus, escapeXml, formatDavHref } from '../http';
 import { hasHttpPreconditions } from '../http-preconditions';
-import { PERSONAL_SPACE_NAME, personalSpaceId, privateLinkPath } from '../ocis/profile';
+import { privateLinkPath, resourceId, spaceId } from '../ocis/ids';
+import { PERSONAL_SPACE_NAME } from '../ocis/profile';
 import { UPLOAD_FILE_PERM } from '../tus/protocol';
 import { type DavMount, type DavMountKind } from './mount';
 import { checkWritePreconditions } from './preconditions';
@@ -259,15 +260,16 @@ export function davProperties(
         else result.set(key, property);
     }
     if (typeof file.id === 'string' && file.id) {
-        add('id', file.id, OC_NAMESPACE);
-        add('fileid', file.id, OC_NAMESPACE);
-        if (options.webOrigin) {
-            add('privatelink', options.webOrigin + privateLinkPath(options.spaceId, options.isRoot ? undefined : file.id), OC_NAMESPACE);
-        }
+        const id = resourceId(options.spaceId, file.id);
+        add('id', id, OC_NAMESPACE);
+        add('fileid', id, OC_NAMESPACE);
+        if (options.webOrigin) add('privatelink', options.webOrigin + privateLinkPath(id), OC_NAMESPACE);
     }
     add('spaceid', options.spaceId, OC_NAMESPACE);
-    if (!options.isRoot && Array.isArray(file.parents) && typeof file.parents[0] === 'string' && file.parents[0]) {
-        add('file-parent', file.parents[0], OC_NAMESPACE);
+    if (options.isRoot) {
+        add('file-parent', options.spaceId, OC_NAMESPACE);
+    } else if (Array.isArray(file.parents) && typeof file.parents[0] === 'string' && file.parents[0]) {
+        add('file-parent', resourceId(options.spaceId, file.parents[0]), OC_NAMESPACE);
     }
     const ocName = typeof file.name === 'string' && file.name ? file.name : (options.isRoot ? PERSONAL_SPACE_NAME : '');
     if (ocName !== '') {
@@ -288,12 +290,12 @@ export async function handlePropfind(drive: DriveClient, request: Request, mount
     const depth = parsePropfindDepth(request);
     if (depth instanceof Response) return depth;
     const returnMinimal = prefersReturnMinimal(request);
-    const { fpath } = mount;
-    let metadata = await drive.getMetadata(fpath);
+    const root = isRootAddress(mount);
+    let metadata = await drive.resolveResource(mount);
     if (!metadata) return new Response(null, { status: 404 });
     // The mapping root is otherwise synthetic; properties belong to the
     // actual Drive folder, including a configured ROOT_ID.
-    if (fpath === '/') metadata = await drive.getPropertyMetadata(metadata.id);
+    if (root) metadata = await drive.getPropertyMetadata(metadata.id);
     const files = [{ ...metadata, href: formatDavHref(mount.hrefBase, mount.segments, metadata.mimeType === FOLDER_MIME) }];
     if (metadata.mimeType === FOLDER_MIME) {
         if (drive.sync) {
@@ -310,14 +312,14 @@ export async function handlePropfind(drive: DriveClient, request: Request, mount
     const folderEtags = drive.sync && folderIds.length > 0
         ? await drive.sync.getFolderEtags(folderIds)
         : undefined;
-    const spaceId = personalSpaceId(drive.config.rootId);
-    const quota = metadata.mimeType === FOLDER_MIME && depth === '0' && fpath === '/' ? await drive.getQuota() : undefined;
+    const space = spaceId(await drive.canonicalRootId());
+    const quota = metadata.mimeType === FOLDER_MIME && depth === '0' && root ? await drive.getQuota() : undefined;
     const responses = files.map((file, index) => {
         const properties = davProperties(file, {
             mountKind: mount.kind,
-            spaceId,
+            spaceId: space,
             webOrigin,
-            isRoot: index === 0 && fpath === '/',
+            isRoot: index === 0 && root,
             quota: index === 0 ? quota : undefined,
             folderEtagOverride: folderEtags?.get(file.id),
         });
@@ -341,8 +343,7 @@ export async function handlePropfind(drive: DriveClient, request: Request, mount
 
 export async function handleProppatch(drive: DriveClient, request: Request, mount: DavMount): Promise<Response> {
     const operations = parsePatch(await readPropertyBody(request));
-    const { fpath } = mount;
-    const resolved = await drive.getMetadata(fpath, { bypassLeafCache: hasHttpPreconditions(request) });
+    const resolved = await drive.resolveResource(mount, { bypassLeafCache: hasHttpPreconditions(request) });
     if (!resolved) return new Response(null, { status: 404 });
     // Read the current property document, not the path cache: this is the
     // input to the single PATCH, not a read-after-write verification loop.
@@ -423,7 +424,7 @@ export async function handleProppatch(drive: DriveClient, request: Request, moun
         }).catch(error => console.error('PROPPATCH sync invalidation failed:', error));
         return new Response('Drive property update outcome uncertain; read properties before retrying', { status: 502 });
     } finally {
-        await drive.cache.invalidateFileAndParent(fpath)
+        await drive.cache.invalidateFileAndParent(addressKey(mount))
             .catch(error => console.error('PROPPATCH cache invalidation failed:', error));
     }
 }

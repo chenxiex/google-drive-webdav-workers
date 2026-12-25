@@ -8,7 +8,7 @@ import { invokeWorker, useMockDrive } from '../support/worker';
 const DAV = 'DAV:';
 const OC = 'http://owncloud.org/ns';
 const ROOT_ID = 'mount-root';
-const SPACE_ID = 'personal$mount-root';
+const SPACE_ID = 'gdrive$mount-root';
 const bindings: Env = { ...env, ROOT_ID };
 const propfind = (properties = '<oc:meta-path-for-user/>') =>
     `<d:propfind xmlns:d="${DAV}" xmlns:oc="${OC}"><d:prop>${properties}</d:prop></d:propfind>`;
@@ -42,11 +42,10 @@ async function properties(response: Response, href?: string): Promise<Record<str
 describe('oCIS meta path lookup', () => {
     it('resolves root, folder and file IDs into decoded paths through the published index', async () => {
         for (const [rawId, id, path, depth, href] of [
-            [SPACE_ID, SPACE_ID, '/', '1', '/dav/meta/personal$mount-root/'],
-            [ROOT_ID, ROOT_ID, '/', '0', '/dav/meta/mount-root/'],
-            [SPACE_ID + '%21folder/', SPACE_ID + '!folder', '/文档 & 100%', '0', '/dav/meta/personal$mount-root%21folder/'],
-            ['file', 'file', '/文档 & 100%/测 试 #1.txt', '1', '/dav/meta/file/'],
-            ['personal%24mount-root%21file', SPACE_ID + '!file', '/文档 & 100%/测 试 #1.txt', '1', '/dav/meta/personal$mount-root%21file/'],
+            [SPACE_ID, SPACE_ID, '/', '1', '/dav/meta/gdrive$mount-root/'],
+            [SPACE_ID + '!mount-root', SPACE_ID + '!mount-root', '/', '0', '/dav/meta/gdrive$mount-root%21mount-root/'],
+            [SPACE_ID + '%21folder/', SPACE_ID + '!folder', '/文档 & 100%', '0', '/dav/meta/gdrive$mount-root%21folder/'],
+            ['gdrive%24mount-root%21file', SPACE_ID + '!file', '/文档 & 100%/测 试 #1.txt', '1', '/dav/meta/gdrive$mount-root%21file/'],
         ]) {
             const response = await lookup(rawId, { headers: { ...AUTH, Depth: depth } });
             expect(response.headers.get('Content-Type')).toBe('application/xml; charset=utf-8');
@@ -77,7 +76,7 @@ describe('oCIS meta path lookup', () => {
         });
         expect(issued.status).toBe(201);
         const { accessToken } = await issued.json<{ accessToken: string }>();
-        expect((await properties(await lookup('file', {
+        expect((await properties(await lookup(SPACE_ID + '!file', {
             headers: { Authorization: 'Bearer ' + accessToken },
         }, oidcBindings)))['meta-path-for-user']).toBe('/文档 & 100%/测 试 #1.txt');
     });
@@ -86,7 +85,7 @@ describe('oCIS meta path lookup', () => {
         [{}, 401],
         [{ Authorization: 'Basic invalid' }, 401],
     ] as const)('requires valid authentication with headers %j', async (headers, status) => {
-        expect((await lookup('file', { headers })).status).toBe(status);
+        expect((await lookup(SPACE_ID + '!file', { headers })).status).toBe(status);
     });
 
     it.each([
@@ -95,7 +94,7 @@ describe('oCIS meta path lookup', () => {
         ['PROPFIND', '<d:propfind xmlns:d="DAV:"><d:allprop/></d:propfind>'],
         ['PROPFIND', propfind('<oc:fileid/>')],
     ])('requires a property lookup for %s with body %s', async (method, body) => {
-        expect((await lookup('file', { method, body })).status).toBe(400);
+        expect((await lookup(SPACE_ID + '!file', { method, body })).status).toBe(400);
     });
 
     it('returns the reference empty-ID propstat and leaves version routes unimplemented', async () => {
@@ -108,7 +107,10 @@ describe('oCIS meta path lookup', () => {
     });
 
     it.each([
-        ['personal$other%21file', 404],
+        ['gdrive$other%21file', 404],
+        ['file', 404],
+        ['personal$mount-root!file', 404],
+        ['gdrive$mount-root!root', 404],
         ['file%2foutside', 404],
         ['file%zz', 400],
     ])('rejects invalid resource ID %s with %i', async (id, status) => {
@@ -116,6 +118,6 @@ describe('oCIS meta path lookup', () => {
     });
 
     it('requires the index instead of performing a separate Drive ancestry lookup', async () => {
-        expect((await lookup('file', {}, { ...bindings, SYNC_INDEX: undefined })).status).toBe(503);
+        expect((await lookup(SPACE_ID + '!file', {}, { ...bindings, SYNC_INDEX: undefined })).status).toBe(503);
     });
 });

@@ -86,8 +86,8 @@ function propStatus(doc: Document | Element, ns: string, name: string): string |
 describe('OC-07 unified mount routing matrix', () => {
     it.each([
         { label: 'generic /webdav/', base: '/webdav/', rootProbe: '/webdav/', authMode: 'basic', expectedHrefBase: '/webdav/' },
-        { label: 'space literal $', base: '/dav/spaces/personal$root/', rootProbe: '/dav/spaces/personal$root', authMode: 'basic', expectedHrefBase: '/dav/spaces/personal$root/' },
-        { label: 'space encoded %24', base: '/dav/spaces/personal%24root/', rootProbe: '/dav/spaces/personal%24root', authMode: 'bearer', expectedHrefBase: '/dav/spaces/personal$root/' },
+        { label: 'space literal $', base: '/dav/spaces/gdrive$root/', rootProbe: '/dav/spaces/gdrive$root', authMode: 'basic', expectedHrefBase: '/dav/spaces/gdrive$root/' },
+        { label: 'space encoded %24', base: '/dav/spaces/gdrive%24root/', rootProbe: '/dav/spaces/gdrive%24root', authMode: 'bearer', expectedHrefBase: '/dav/spaces/gdrive$root/' },
         { label: 'remote.php webdav', base: '/remote.php/webdav/', rootProbe: '/remote.php/webdav', authMode: 'basic', expectedHrefBase: '/remote.php/webdav/' },
         { label: 'remote.php files Basic', base: '/remote.php/dav/files/test/', rootProbe: '/remote.php/dav/files/test', authMode: 'basic', expectedHrefBase: '/remote.php/dav/files/test/' },
         { label: 'remote.php files Bearer', base: '/remote.php/dav/files/alice%40example.com/', rootProbe: '/remote.php/dav/files/alice@example.com', authMode: 'bearer', expectedHrefBase: '/remote.php/dav/files/alice%40example.com/' },
@@ -148,18 +148,23 @@ describe('OC-07 unified mount routing matrix', () => {
 });
 
 describe('OC-07 auth gates, mount isolation, and single-pass decoding', () => {
+    beforeEach(async () => {
+        // Resolve the 'root' alias before measuring request-specific Drive calls.
+        expect((await invokeWorker(env, '/webdav/', { method: 'HEAD', headers: AUTH })).status).toBe(200);
+    });
+
     it('enforces Bearer-preferred 401 on oCIS mounts and isolates unknown spaces/users and cross-mount transfers', async () => {
         const bindings = oidcBindings();
         const token = await issueBearerToken(bindings);
 
-        const unauthSpace = await invokeWorker(bindings, '/dav/spaces/personal$root/', { method: 'PROPFIND' });
+        const unauthSpace = await invokeWorker(bindings, '/dav/spaces/gdrive$root/', { method: 'PROPFIND' });
         expect(unauthSpace.status).toBe(401);
         expect(unauthSpace.headers.get('WWW-Authenticate')).toContain('Bearer ');
 
         const spy = vi.spyOn(drive, 'handle');
         for (const badPath of [
-            '/dav/spaces/personal$other/',
-            '/dav/spaces/personal%2524root/',
+            '/dav/spaces/gdrive$other/',
+            '/dav/spaces/gdrive%2524root/',
             '/dav/spaces/',
             '/remote.php/dav/files/other/',
         ]) {
@@ -169,30 +174,30 @@ describe('OC-07 auth gates, mount isolation, and single-pass decoding', () => {
             })).status, badPath).toBe(404);
         }
         for (const [src, dest] of [
-            ['/dav/spaces/personal$root/a.txt', `${ORIGIN}/webdav/cross.txt`],
+            ['/dav/spaces/gdrive$root/a.txt', `${ORIGIN}/webdav/cross.txt`],
             ['/remote.php/webdav/a.txt', `${ORIGIN}/remote.php/dav/files/test/cross.txt`],
-            ['/dav/spaces/personal$root/a.txt', `${ORIGIN}/dav/spaces/personal$other/cross.txt`],
+            ['/dav/spaces/gdrive$root/a.txt', `${ORIGIN}/dav/spaces/gdrive$other/cross.txt`],
         ]) {
             expect((await invokeWorker(env, src, {
                 method: 'MOVE',
                 headers: { ...AUTH, Destination: dest },
             })).status).toBe(403);
         }
-        expect((await invokeWorker(env, '/dav/spaces/personal$root/a.txt', {
+        expect((await invokeWorker(env, '/dav/spaces/gdrive$root/a.txt', {
             method: 'COPY',
-            headers: { ...AUTH, Destination: 'https://evil.example/dav/spaces/personal$root/evil.txt' },
+            headers: { ...AUTH, Destination: 'https://evil.example/dav/spaces/gdrive$root/evil.txt' },
         })).status).toBe(502);
         expect(spy).not.toHaveBeenCalled();
     });
 
     it('decodes segments once (preserving literal % names) and blocks traversal/malformed paths', async () => {
         const spy = vi.spyOn(drive, 'handle');
-        expect((await invokeWorker(env, '/dav/spaces/personal$root/%2e%2e/secret', { headers: AUTH })).status).toBe(404);
+        expect((await invokeWorker(env, '/dav/spaces/gdrive$root/%2e%2e/secret', { headers: AUTH })).status).toBe(404);
         for (const badPath of [
-            '/dav/spaces/personal$root/dir%2ffile.txt',
-            '/dav/spaces/personal$root/dir%5cfile.txt',
-            '/dav/spaces/personal$root/null%00.txt',
-            '/dav/spaces/personal$root/%zz',
+            '/dav/spaces/gdrive$root/dir%2ffile.txt',
+            '/dav/spaces/gdrive$root/dir%5cfile.txt',
+            '/dav/spaces/gdrive$root/null%00.txt',
+            '/dav/spaces/gdrive$root/%zz',
         ]) {
             expect((await invokeWorker(env, badPath, { headers: AUTH })).status, badPath).toBe(400);
         }
@@ -203,7 +208,7 @@ describe('OC-07 auth gates, mount isolation, and single-pass decoding', () => {
             ['a%2520b.txt', 'a%20b.txt'],
             ['100%25%20done.txt', '100% done.txt'],
         ]) {
-            const path = `/dav/spaces/personal$root/${rawSeg}`;
+            const path = `/dav/spaces/gdrive$root/${rawSeg}`;
             expect((await invokeWorker(env, path, {
                 method: 'PUT',
                 headers: { ...AUTH, 'Content-Type': 'text/plain' },
@@ -229,8 +234,8 @@ describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth chec
     it.each([
         { path: '/webdav/', generic: true, userAgent: android },
         { path: '/custom-dav/', generic: true, basePath: '/custom-dav/' },
-        { path: '/dav/spaces/personal$root/', generic: false },
-        { path: '/remote.php/dav/spaces/personal$root/', generic: false, userAgent: android },
+        { path: '/dav/spaces/gdrive$root/', generic: false },
+        { path: '/remote.php/dav/spaces/gdrive$root/', generic: false, userAgent: android },
         { path: '/remote.php/webdav/', generic: false },
         { path: '/remote.php/dav/files/test/', generic: false },
     ])('serves creation times by mount on $path', async ({ path, generic, basePath, userAgent }) => {
@@ -259,7 +264,7 @@ describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth chec
         { mode: 'propname', body: '<D:propname/>', prefer: '' },
         { mode: 'minimal', body: '<D:prop><D:creationdate/><D:getlastmodified/><G:createdTime/></D:prop>', prefer: 'return=minimal' },
     ])('omits unavailable creationdate from oCIS $mode responses', async ({ body, prefer }) => {
-        const response = await invokeWorker(env, '/dav/spaces/personal$root/', {
+        const response = await invokeWorker(env, '/dav/spaces/gdrive$root/', {
             method: 'PROPFIND',
             headers: { ...AUTH, Depth: '0', ...(prefer ? { Prefer: prefer } : {}) },
             body: `<D:propfind xmlns:D="DAV:" xmlns:G="urn:google:drive">${body}</D:propfind>`,
@@ -288,7 +293,7 @@ describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth chec
         installDriveMock(drive);
 
         const customEnv = oidcBindings({ ROOT_ID: 'custom-root', ASSETS: {} as Fetcher });
-        const propXml = await (await invokeWorker(customEnv, '/dav/spaces/personal$custom-root/', {
+        const propXml = await (await invokeWorker(customEnv, '/dav/spaces/gdrive$custom-root/', {
             method: 'PROPFIND',
             headers: { ...AUTH, Depth: '1' },
         })).text();
@@ -297,49 +302,49 @@ describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth chec
         expect(responses).toHaveLength(3);
 
         const byHref = new Map(responses.map(node => [node.getElementsByTagNameNS(DAV, 'href')[0]?.textContent, node]));
-        const rootNode = byHref.get('/dav/spaces/personal$custom-root/')!;
-        expect(rootNode.getElementsByTagNameNS(OC, 'id')[0]?.textContent).toBe('custom-root');
-        expect(rootNode.getElementsByTagNameNS(OC, 'fileid')[0]?.textContent).toBe('custom-root');
-        expect(rootNode.getElementsByTagNameNS(OC, 'spaceid')[0]?.textContent).toBe('personal$custom-root');
-        expect(rootNode.getElementsByTagNameNS(OC, 'file-parent').length).toBe(0); // Never leak outside-parent
-        expect(propValue(rootNode, OC, 'privatelink')).toBe(ORIGIN + '/f/personal$custom-root');
+        const rootNode = byHref.get('/dav/spaces/gdrive$custom-root/')!;
+        expect(rootNode.getElementsByTagNameNS(OC, 'id')[0]?.textContent).toBe('gdrive$custom-root!custom-root');
+        expect(rootNode.getElementsByTagNameNS(OC, 'fileid')[0]?.textContent).toBe('gdrive$custom-root!custom-root');
+        expect(rootNode.getElementsByTagNameNS(OC, 'spaceid')[0]?.textContent).toBe('gdrive$custom-root');
+        expect(propValue(rootNode, OC, 'file-parent')).toBe('gdrive$custom-root');
+        expect(propValue(rootNode, OC, 'privatelink')).toBe(ORIGIN + '/f/gdrive$custom-root%21custom-root');
         expect(rootNode.getElementsByTagNameNS(OC, 'name')[0]?.textContent).toBe('Workspace');
         expect(rootNode.getElementsByTagNameNS(OC, 'permissions')[0]?.textContent).toBe('RDNVCK');
         expect(rootNode.getElementsByTagNameNS(OC, 'size')[0]?.textContent).toBe('0');
         expect(rootNode.getElementsByTagNameNS(OC, 'has-preview')[0]?.textContent).toBe('0');
         expect(rootNode.getElementsByTagNameNS(DAV, 'getcontentlength').length).toBe(0);
 
-        const dirNode = byHref.get('/dav/spaces/personal$custom-root/sub/')!;
-        expect(dirNode.getElementsByTagNameNS(OC, 'file-parent')[0]?.textContent).toBe('custom-root');
+        const dirNode = byHref.get('/dav/spaces/gdrive$custom-root/sub/')!;
+        expect(dirNode.getElementsByTagNameNS(OC, 'file-parent')[0]?.textContent).toBe('gdrive$custom-root!custom-root');
         expect(dirNode.getElementsByTagNameNS(OC, 'permissions')[0]?.textContent).toBe('RDNVCK');
         expect(dirNode.getElementsByTagNameNS(OC, 'size')[0]?.textContent).toBe('0');
         expect(dirNode.getElementsByTagNameNS(OC, 'has-preview')[0]?.textContent).toBe('0');
         expect(dirNode.getElementsByTagNameNS(DAV, 'getcontentlength').length).toBe(0);
 
-        const imgNode = byHref.get('/dav/spaces/personal$custom-root/pic.png')!;
-        expect(propValue(imgNode, OC, 'privatelink')).toBe(ORIGIN + '/f/personal$custom-root%21child-img');
-        expect(imgNode.getElementsByTagNameNS(OC, 'id')[0]?.textContent).toBe('child-img');
-        expect(imgNode.getElementsByTagNameNS(OC, 'file-parent')[0]?.textContent).toBe('custom-root');
+        const imgNode = byHref.get('/dav/spaces/gdrive$custom-root/pic.png')!;
+        expect(propValue(imgNode, OC, 'privatelink')).toBe(ORIGIN + '/f/gdrive$custom-root%21child-img');
+        expect(imgNode.getElementsByTagNameNS(OC, 'id')[0]?.textContent).toBe('gdrive$custom-root!child-img');
+        expect(imgNode.getElementsByTagNameNS(OC, 'file-parent')[0]?.textContent).toBe('gdrive$custom-root!custom-root');
         expect(imgNode.getElementsByTagNameNS(OC, 'permissions')[0]?.textContent).toBe('RDNVW');
         expect(imgNode.getElementsByTagNameNS(OC, 'size')[0]?.textContent).toBe('4');
         expect(imgNode.getElementsByTagNameNS(OC, 'has-preview')[0]?.textContent).toBe('1');
         expect(imgNode.getElementsByTagNameNS(OC, 'checksum')[0]?.textContent).toContain('SHA1:');
 
         // MOVE preserves oc:id and updates oc:file-parent
-        expect((await invokeWorker(customEnv, '/dav/spaces/personal$custom-root/sub/item.txt', {
+        expect((await invokeWorker(customEnv, '/dav/spaces/gdrive$custom-root/sub/item.txt', {
             method: 'MOVE',
-            headers: { ...AUTH, Destination: ORIGIN + '/dav/spaces/personal$custom-root/moved-item.txt' },
+            headers: { ...AUTH, Destination: ORIGIN + '/dav/spaces/gdrive$custom-root/moved-item.txt' },
         })).status).toBe(201);
-        const movedDoc = xml(await (await invokeWorker(customEnv, '/dav/spaces/personal$custom-root/moved-item.txt', {
+        const movedDoc = xml(await (await invokeWorker(customEnv, '/dav/spaces/gdrive$custom-root/moved-item.txt', {
             method: 'PROPFIND',
             headers: { ...AUTH, Depth: '0' },
         })).text());
-        expect(propValue(movedDoc, OC, 'id')).toBe('child-file');
-        expect(propValue(movedDoc, OC, 'file-parent')).toBe('custom-root');
+        expect(propValue(movedDoc, OC, 'id')).toBe('gdrive$custom-root!child-file');
+        expect(propValue(movedDoc, OC, 'file-parent')).toBe('gdrive$custom-root!custom-root');
         expect(propValue(movedDoc, OC, 'has-preview')).toBe('0');
 
         // Live oc:* properties are protected on PROPPATCH (403) while oc:checksums remains a 200 no-op
-        const patchRes = await invokeWorker(customEnv, '/dav/spaces/personal$custom-root/moved-item.txt', {
+        const patchRes = await invokeWorker(customEnv, '/dav/spaces/gdrive$custom-root/moved-item.txt', {
             method: 'PROPPATCH',
             headers: AUTH,
             body: `<D:propertyupdate xmlns:D="DAV:" xmlns:oc="${OC}"><D:set><D:prop><oc:id>fake</oc:id><oc:privatelink>fake</oc:privatelink><oc:permissions>R</oc:permissions><oc:checksums><oc:checksum>SHA1:0000</oc:checksum></oc:checksums></D:prop></D:set></D:propertyupdate>`,
@@ -355,7 +360,7 @@ describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth chec
     it('supports Prefer: return=minimal and enforces Depth 0/1 vs infinity (403) and invalid Depth (400)', async () => {
         const body = `<D:propfind xmlns:D="DAV:" xmlns:oc="${OC}"><D:prop><oc:id/><oc:share-types/><oc:privatelink/><oc:downloadURL/><oc:dDC/><oc:data-fingerprint/></D:prop></D:propfind>`;
 
-        const normal = await invokeWorker(env, '/dav/spaces/personal$root/a.txt', {
+        const normal = await invokeWorker(env, '/dav/spaces/gdrive$root/a.txt', {
             method: 'PROPFIND',
             headers: { ...AUTH, Depth: '0' },
             body,
@@ -367,7 +372,7 @@ describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth chec
         expect(propStatus(normalDoc, OC, 'privatelink')).toBe('HTTP/1.1 404 Not Found');
         expect(propStatus(normalDoc, OC, 'share-types')).toBe('HTTP/1.1 404 Not Found');
 
-        const minimal = await invokeWorker(env, '/dav/spaces/personal$root/a.txt', {
+        const minimal = await invokeWorker(env, '/dav/spaces/gdrive$root/a.txt', {
             method: 'PROPFIND',
             headers: { ...AUTH, Depth: '0', Prefer: 'handling=lenient, return=minimal' },
             body,
@@ -377,9 +382,9 @@ describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth chec
         const minimalText = await minimal.text();
         expect(minimalText).not.toContain('404 Not Found');
         expect(minimalText).not.toContain('share-types');
-        expect(propValue(xml(minimalText), OC, 'id')).toBe('file-a');
+        expect(propValue(xml(minimalText), OC, 'id')).toBe('gdrive$root!file-a');
 
-        const allMissingMinimal = await invokeWorker(env, '/dav/spaces/personal$root/a.txt', {
+        const allMissingMinimal = await invokeWorker(env, '/dav/spaces/gdrive$root/a.txt', {
             method: 'PROPFIND',
             headers: { ...AUTH, Depth: '0', Prefer: 'return="minimal"' },
             body: `<D:propfind xmlns:D="DAV:" xmlns:oc="${OC}"><D:prop><oc:share-types/></D:prop></D:propfind>`,
@@ -391,14 +396,14 @@ describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth chec
         expect(allMissingText).not.toContain('404 Not Found');
 
         const spy = vi.spyOn(drive, 'handle');
-        const infinityRes = await invokeWorker(env, '/dav/spaces/personal$root/', {
+        const infinityRes = await invokeWorker(env, '/dav/spaces/gdrive$root/', {
             method: 'PROPFIND',
             headers: { ...AUTH, Depth: 'infinity' },
         });
         expect(infinityRes.status).toBe(403);
         expect(infinityRes.headers.get('Content-Type')).toBe('application/xml; charset=utf-8');
         expect(await infinityRes.text()).toContain('<D:propfind-finite-depth/>');
-        expect((await invokeWorker(env, '/dav/spaces/personal$root/', {
+        expect((await invokeWorker(env, '/dav/spaces/gdrive$root/', {
             method: 'PROPFIND',
             headers: { ...AUTH, Depth: '2' },
         })).status).toBe(400);
@@ -408,33 +413,33 @@ describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth chec
     it('enforces 7A native doc exclusion and 8B folder COPY (Depth 0 & infinity) on /dav/spaces/', async () => {
         drive.add({ id: 'ws-doc', name: 'Secret Doc', mimeType: 'application/vnd.google-apps.document', parents: ['folder-docs'] });
 
-        const listText = await (await invokeWorker(env, '/dav/spaces/personal$root/docs/', {
+        const listText = await (await invokeWorker(env, '/dav/spaces/gdrive$root/docs/', {
             method: 'PROPFIND',
             headers: { ...AUTH, Depth: '1' },
         })).text();
         expect(listText).not.toContain('Secret Doc');
-        expect((await invokeWorker(env, '/dav/spaces/personal$root/docs/Secret%20Doc', { headers: AUTH })).status).toBe(404);
+        expect((await invokeWorker(env, '/dav/spaces/gdrive$root/docs/Secret%20Doc', { headers: AUTH })).status).toBe(404);
 
-        const shallow = await invokeWorker(env, '/dav/spaces/personal$root/docs/', {
+        const shallow = await invokeWorker(env, '/dav/spaces/gdrive$root/docs/', {
             method: 'COPY',
-            headers: { ...AUTH, Destination: ORIGIN + '/dav/spaces/personal$root/docs-shallow/', Depth: '0' },
+            headers: { ...AUTH, Destination: ORIGIN + '/dav/spaces/gdrive$root/docs-shallow/', Depth: '0' },
         });
         expect(shallow.status).toBe(201);
-        expect((await invokeWorker(env, '/dav/spaces/personal$root/docs-shallow/photo.png', {
+        expect((await invokeWorker(env, '/dav/spaces/gdrive$root/docs-shallow/photo.png', {
             method: 'HEAD',
             headers: AUTH,
         })).status).toBe(404);
 
-        const recursive = await invokeWorker(env, '/dav/spaces/personal$root/docs/', {
+        const recursive = await invokeWorker(env, '/dav/spaces/gdrive$root/docs/', {
             method: 'COPY',
-            headers: { ...AUTH, Destination: ORIGIN + '/dav/spaces/personal$root/docs-full/', Depth: 'infinity' },
+            headers: { ...AUTH, Destination: ORIGIN + '/dav/spaces/gdrive$root/docs-full/', Depth: 'infinity' },
         });
         expect(recursive.status).toBe(201);
-        expect((await invokeWorker(env, '/dav/spaces/personal$root/docs-full/photo.png', {
+        expect((await invokeWorker(env, '/dav/spaces/gdrive$root/docs-full/photo.png', {
             method: 'HEAD',
             headers: AUTH,
         })).status).toBe(200);
-        expect((await invokeWorker(env, '/dav/spaces/personal$root/docs-full/Secret%20Doc', {
+        expect((await invokeWorker(env, '/dav/spaces/gdrive$root/docs-full/Secret%20Doc', {
             method: 'HEAD',
             headers: AUTH,
         })).status).toBe(404);

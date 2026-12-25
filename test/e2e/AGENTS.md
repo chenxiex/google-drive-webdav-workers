@@ -48,7 +48,7 @@ LIVE_OWNCLOUD_WEB=1 LIVE_WEBDAV_URL=https://<staging-host> pnpm test:e2e test/e2
 
 - For a full login and token renewal check, set `LIVE_WEB_STORAGE_STATE` to a private Playwright storage state file with a valid Cloudflare Access application cookie for that staging origin. Keep it outside the repository or in a gitignored `.dev.vars*` file. The test imports only cookies so Web initiates a fresh OIDC exchange.
 - Without saved cookies, Playwright runs the OIDC exchange in an isolated Miniflare instance. It authenticates same-origin file API requests to staging using the fixture's Basic credentials. This mode exercises the file operations and excludes deployed OIDC from the results. The staging Worker uses its normal authentication configuration.
-- [Known file ID limitations](../../docs/ocis-probe-report.md#known-web-file-id-limitations) still require separate verification. Tear down staging immediately after the run.
+- Both suites cover [clipboard actions, deletion and opening search results](../../docs/ocis-probe-report.md#composite-resource-ids). Tear down staging immediately after the run.
 
 ### Live ownCloud Android
 

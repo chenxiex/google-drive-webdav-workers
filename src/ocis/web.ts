@@ -1,6 +1,6 @@
 import { isAllowedRedirectUri } from '../auth/clients';
 import { type RuntimeConfig, WEB_PAGES } from '../config';
-import { parseResourceId, personalSpaceId, privateLinkPath } from './profile';
+import { parseResourceId, privateLinkPath } from './ids';
 
 const WEB_CLIENT_ID = 'web';
 const pages = new Set<string>(WEB_PAGES);
@@ -28,11 +28,11 @@ export async function serveWeb(request: Request, env: Env, config: RuntimeConfig
     }
     if (link) {
         if (!env.SYNC_INDEX) return new Response('Permanent links require SyncIndex.', { status: 503 });
-        const resource = parseResourceId(path.slice(3), config.rootId);
+        const rawId = path.slice(3);
+        const resource = parseResourceId(rawId, config.rootId === 'root' ? undefined : config.rootId);
         if (!resource) return new Response(null, { status: 404 });
         // Resolve the path only after Web has signed in and issued its own PROPFIND.
-        const space = personalSpaceId(config.rootId);
-        const target = privateLinkPath(space, resource.driveId === config.rootId ? undefined : resource.driveId);
+        const target = privateLinkPath(resource.id);
         const query = new URLSearchParams();
         for (const key of ['openWithDefaultApp', 'details']) {
             const value = url.searchParams.get(key);

@@ -80,7 +80,7 @@
   - [x] 实现 [永久链接与路径恢复](docs/ocis-probe-report.md#permanent-links-and-path-recovery)。使用 `SyncIndex` 解析 `/dav/meta/<id>`，原版 Web 已验证目录改名后恢复旧地址、文件和目录永久链接及图片预览刷新。
   - [x] 已通过 [Static Assets 同源部署验证](docs/ocis-probe-report.md#static-assets-on-staging)，覆盖 OIDC 回调、登录、`/f/<spaceId>` 直达、Google Drive 子目录浏览及 Web 退出。
   - [x] [桌面 Playwright 本地验收](docs/ocis-probe-report.md#playwright-files-acceptance)覆盖 Web 会话续期、建目录、普通及空文件上传下载、同名替换、改名、PNG 与 PDF 预览、搜索列表和 TUS 同页断网续传。已隐藏未实现的活动面板。
-  - [ ] [原版 Web 的资源 ID 兼容问题](docs/ocis-probe-report.md#known-web-file-id-limitations)影响复制、剪切粘贴、删除和打开搜索结果。暂时保留现有 ID 格式。
+  - [x] [统一资源 ID 和寻址](docs/ocis-probe-report.md#composite-resource-ids)，支持按 ID 精确选择资源和从目录 ID 解析相对路径。原版 Web 的复制、剪切粘贴、删除、搜索结果打开和单个空间查询已通过本地 Playwright 验收。
   - [ ] 逐项确认前端能隐藏或跳过未实现能力。
   - [ ] 在真实部署和 Google Drive 上验收 Token 刷新、上传下载、建目录、重命名、移动、复制、删除、搜索、认证预览和大文件断点续传，再更新支持矩阵。
 

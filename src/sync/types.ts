@@ -36,6 +36,8 @@ export interface IndexedCopyItem extends IndexedPathItem, CopyMetadata {
 
 export interface PathResolution {
     item: IndexedPathItem | null;
+    // Only a missing last segment can be created in this parent.
+    missingLeafParentId?: string;
     ambiguity?: { parentId: string; name: string; ids: string[]; segmentIndex: number };
 }
 

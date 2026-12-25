@@ -62,8 +62,8 @@ describe.skipIf(!enabled)('ownCloud Web on staging', () => {
     }, 120000);
 
     it.each([
-        ['file management', exerciseWebFiles],
-        ['search and preview', exerciseWebDiscovery],
+        ['create, upload, overwrite, rename, copy, cut and delete', exerciseWebFiles],
+        ['authenticated previews and opening search results', exerciseWebDiscovery],
         ['resumable upload', exerciseWebResume],
     ] as const)('%s', async (label, exercise) => {
         const { origin } = sandbox.config;

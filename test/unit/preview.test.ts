@@ -5,10 +5,10 @@ import { parsePreviewQuery } from '../../src/webdav/preview';
 
 describe('parsePreviewQuery', () => {
     it.each([
-        'https://example.com/dav/spaces/personal$root/photo.png',
-        'https://example.com/dav/spaces/personal$root/photo.png?preview=0',
-        'https://example.com/dav/spaces/personal$root/photo.png?preview=true&x=32&y=32',
-        'https://example.com/dav/spaces/personal$root/photo.png?preview=2',
+        'https://example.com/dav/spaces/gdrive$root/photo.png',
+        'https://example.com/dav/spaces/gdrive$root/photo.png?preview=0',
+        'https://example.com/dav/spaces/gdrive$root/photo.png?preview=true&x=32&y=32',
+        'https://example.com/dav/spaces/gdrive$root/photo.png?preview=2',
     ])('returns null when preview is not 1 (%s)', raw => {
         expect(parsePreviewQuery(new URL(raw))).toBeNull();
     });

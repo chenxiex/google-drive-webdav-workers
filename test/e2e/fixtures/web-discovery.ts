@@ -79,4 +79,14 @@ export async function exerciseWebDiscovery(page: Page, folderName: string): Prom
     await result.waitFor({ state: 'visible' });
     const target = await result.getAttribute('href');
     expect(decodeURIComponent(target ?? '')).toContain('/' + folderName + '/' + pdfName);
+    const [opened] = await Promise.all([
+        page.waitForResponse(response => response.request().method() === 'GET'
+            && new URL(response.url()).pathname.endsWith('/' + pdfName) && !new URL(response.url()).searchParams.has('preview')),
+        result.click(),
+    ]);
+    expect(opened.status()).toBe(200);
+    expect((await opened.body()).equals(pdf)).toBe(true);
+    await viewer.waitFor({ state: 'visible' });
+    await page.goto(directory);
+    await page.getByRole('link', { name: pdfName, exact: true }).waitFor({ state: 'visible' });
 }

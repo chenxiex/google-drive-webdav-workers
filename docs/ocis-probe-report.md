@@ -29,21 +29,23 @@ The Worker serves `/config.json` with the loopback origin for both `server` and 
 | Create, upload and download | Files created a directory and uploaded a text file and an empty file. Browser downloads matched the fixture bytes. Selecting Replace for a same-name upload changed the downloaded bytes. Rename in the current directory succeeded. |
 | Resumable upload | Playwright interrupted the second PATCH of a 24 MiB + 3 byte upload. Web used HEAD to recover the acknowledged offset and completed the same session with one POST overall. The downloaded bytes matched after a reload. The interruption was transient and the tab stayed open during upload. |
 | Previews | From the normal folder listing, the authenticated image request returned 200 and the browser decoded the PNG. The authenticated PDF download matched the source bytes and opened a blob in the native PDF viewer object. Rendering inside the browser's PDF plug-in was not inspected. |
-| Search | Loading the bundled Search app exposed the search field. Web sent REPORT and displayed the matching PDF on the results page. The fixture supplies search candidates at the outbound Drive HTTP boundary. Opening a result fails as described below. |
+| Search | Loading the bundled Search app exposed the search field. Web sent REPORT and displayed the matching PDF on the results page. The fixture supplies search candidates at the outbound Drive HTTP boundary. Selecting the PDF in the search results fetched the original bytes and opened the viewer. |
 | Capability visibility | The file menu omitted sharing, history and favorites. The toolbar omitted notifications. The Activities panel still requested an unsupported Graph endpoint and received 404. Disabling its sidebar extension removed the entry in a second browser run. |
 
-#### Known Web file ID limitations
+#### Composite resource IDs
 
-Use a folder in the personal Space containing a file and a destination subfolder. The following actions were reproduced separately with the original Web release and the current bare Drive IDs. They remain open acceptance items.
+**2026-12-25 · Local regression passed.** Web [derives storageId from oc:fileid](https://github.com/owncloud/web/blob/v12.3.6/packages/web-client/src/helpers/resource/functions.ts#L83) by taking the prefix before `!`. [Paste](https://github.com/owncloud/web/blob/v12.3.6/packages/web-pkg/src/composables/actions/files/useFileActionsPaste.ts#L127) uses it to [find the source Space](https://github.com/owncloud/web/blob/v12.3.6/packages/web-pkg/src/composables/spaces/useGetMatchingSpace.ts#L24). Bare IDs had left this field empty. The unmodified browser now uses the [Worker's composite IDs](webdav-behavior.md#ocis-resource-paths-and-permanent-links) for all four previously failing operations.
 
-| UI action | Observed failure |
-| --- | --- |
-| Copy a file, enter the subfolder, choose Paste here | COPY omitted the Space ID from the source URL and returned 404. |
-| Cut a file and paste in the same subfolder | Web treated the move as cross-Space and offered to copy instead. It sent no MOVE. |
-| Delete a file | DELETE omitted the Space ID and returned 404. |
-| Search for the PDF and open the matching result | PROPFIND omitted the Space ID and returned 404. The bare ID lookup on `/dav/meta` succeeded, but Web retried the same incomplete path. |
+| Files action | Before | With composite IDs |
+| --- | --- | --- |
+| Copy and paste | Missing Space in source URL, 404 | COPY 201, downloaded copy matched the source. |
+| Cut and paste into a child folder | Misidentified as cross-Space, no MOVE | MOVE 201, file present only in the destination. |
+| Delete | Missing Space in source URL, 404 | DELETE 204, file still absent on reload. Web then refreshed the single drive via Graph beta. |
+| Open a search result | PROPFIND retried an incomplete path, 404 | PDF GET 200 with matching bytes and viewer object. |
 
-Web [derives storageId from oc:fileid](https://github.com/owncloud/web/blob/v12.3.6/packages/web-client/src/helpers/resource/functions.ts#L83) by taking the prefix before `!`. A bare ID yields an empty storage ID. [Paste](https://github.com/owncloud/web/blob/v12.3.6/packages/web-pkg/src/composables/actions/files/useFileActionsPaste.ts#L127) uses it to [find the source Space](https://github.com/owncloud/web/blob/v12.3.6/packages/web-pkg/src/composables/spaces/useGetMatchingSpace.ts#L24). A qualified permanent link solves direct navigation only. The Worker continues to return the existing DAV IDs and reject paths missing the Space ID.
+**Reference addressing.** On an isolated oCIS 8.2.3 server, direct file ID GET and HEAD returned 200, PUT returned 204 with unchanged identity and DELETE returned 204. Depth 1 PROPFIND on a directory ID kept the encoded resource ID in its own href (trailing slash) and appended names for children. A direct file href had no trailing slash. MKCOL and PUT under a directory ID returned 201. COPY to a child name created a new ID and MOVE retained the source ID. The [Worker tests](../test/worker/ocis-addressing.test.ts) also select individual same-name siblings, a case the reference storage could not create through MKCOL.
+
+Known storage differences remain. Overwriting COPY retained the destination ID on the reference server. The Worker [stages a new copy](webdav-behavior.md#move--copy-replacement) and returns the new ID. Moving a folder into its descendant returned 409 on the reference and 403 in the Worker. Folder GET returned an empty 200 on the reference and returns 405 in the Worker.
 
 **Live status.** The staging run stopped during sandbox creation because Google rejected the configured Drive refresh token with `invalid_grant`. No Web file operations ran against Google Drive in this round. The temporary deployment was deleted. See the [live Playwright procedure](../test/e2e/AGENTS.md#live-owncloud-web).
 

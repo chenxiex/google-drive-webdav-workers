@@ -5,7 +5,7 @@ import {
     type ParsedIfHeader,
     evaluateParsedIf,
     parseIfHeader,
-    resolveIfResourcePath,
+    resolveIfResource,
 } from '../../src/webdav/if-header';
 
 const principal: AuthPrincipal = { owner: 'basic:test', id: 'test', displayName: 'test' };
@@ -102,7 +102,7 @@ describe('parseIfHeader', () => {
     });
 });
 
-describe('resolveIfResourcePath', () => {
+describe('resolveIfResource', () => {
     it.each<[string, string, string, { basePath: string; rootId: string; publicOrigin?: string }, string | null]>([
         ['relative path-absolute with trailing slash', '/webdav/docs/', 'https://example.com/webdav/', baseConfig, '/docs'],
         ['same-origin absolute URI', 'https://example.com/webdav/a.txt', 'https://example.com/webdav/', baseConfig, '/a.txt'],
@@ -111,11 +111,11 @@ describe('resolveIfResourcePath', () => {
         ['non-HTTP URI scheme', 'urn:uuid:1234', 'https://example.com/webdav/a.txt', baseConfig, null],
         ['path outside mount', '/other/a.txt', 'https://example.com/webdav/a.txt', baseConfig, null],
     ])('resolves %s', (_label, tag, requestUrl, config, expected) => {
-        expect(resolveIfResourcePath(tag, requestUrl, config, principal)).toBe(expected);
+        expect(resolveIfResource(tag, requestUrl, config, principal)?.fpath ?? null).toBe(expected);
     });
 
     it('propagates 400 for malformed encoded path segments', () => {
-        expect(() => resolveIfResourcePath('/webdav/a%2fb.txt', 'https://example.com/webdav/', baseConfig, principal))
+        expect(() => resolveIfResource('/webdav/a%2fb.txt', 'https://example.com/webdav/', baseConfig, principal))
             .toThrowError(new StatusError('Invalid path segment', 400));
     });
 });

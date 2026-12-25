@@ -88,7 +88,7 @@ export function decodeRelativeSegments(rawTail: string): {
 
 export function formatDavHref(hrefBase: string, segments: readonly string[], isFolder: boolean): string {
     const base = hrefBase.endsWith('/') ? hrefBase : hrefBase + '/';
-    if (segments.length === 0) return base;
+    if (segments.length === 0) return isFolder ? base : base.slice(0, -1);
     const encoded = segments.map(encodeURIComponent).join('/');
     return base + encoded + (isFolder ? '/' : '');
 }

@@ -1,12 +1,13 @@
 import { type BatchBudget, type DriveBatchRequest, MAX_BATCH_SIZE, executeBatch } from '../drive/batch';
 import { type DriveClient } from '../drive/client';
-import { COPY_METADATA_FIELDS, FOLDER_MIME, SYNC_FILE_FIELDS, type UploadedDriveFile, isVisibleDriveItem } from '../drive/types';
+import { addressKey, isRootAddress, COPY_METADATA_FIELDS, FOLDER_MIME, SYNC_FILE_FIELDS, type UploadedDriveFile, isVisibleDriveItem } from '../drive/types';
 import { StatusError, TransferError, encodeQueryString, errorStatus, escapeQuery, splitPath } from '../http';
 import { hasHttpPreconditions } from '../http-preconditions';
 import { type CopyMetadata, type IndexedCopyItem, MAX_FOLDER_COPY_ITEMS, type SyncFile } from '../sync/types';
+import { resourceId, spaceId } from '../ocis/ids';
 import { type AuthPrincipal } from '../ocis/profile';
 import { applyCompletionHeaders } from '../tus/protocol';
-import { type DavMount, resolveDestinationMount } from './mount';
+import { type DavMount, mountConfig, resolveDestinationMount } from './mount';
 import { checkWritePreconditions } from './preconditions';
 
 export const FOLDER_COPY_LIMITS = {
@@ -152,11 +153,13 @@ async function handleTransfer(
     copy: boolean,
 ): Promise<Response> {
     const canonical = (path: string) => path.replace(/\/+$/, '') || '/';
-    const fpath = canonical(mount.fpath);
     const destination = request.headers.get('Destination');
     if (!destination) return new Response(null, { status: 403 });
-    const destPath = canonical(resolveDestinationMount(destination, request.url, mount, drive.config, principal).fpath);
-    if (fpath === '/' || destPath === '/') return new Response(null, { status: 403 });
+    const config = mount.kind === 'space' ? await mountConfig(drive) : drive.config;
+    const dest = resolveDestinationMount(destination, request.url, mount, config, principal);
+    if (isRootAddress(mount) || isRootAddress(dest) || dest.isTusPath) return new Response(null, { status: 403 });
+    const fpath = canonical(addressKey(mount));
+    const destPath = canonical(addressKey(dest));
 
     let depth: '0' | 'infinity' = 'infinity';
     if (copy) {
@@ -168,34 +171,27 @@ async function handleTransfer(
     }
 
     const conditional = hasHttpPreconditions(request);
-    const source = await drive.getMetadata(fpath, { bypassLeafCache: conditional });
+    const source = await drive.resolveResource(mount, { bypassLeafCache: conditional });
     if (!source) return new Response(null, { status: 404 });
-    // Reject overlapping trees before touching either resource. This is a
-    // path guard, not a claim of isolation from concurrent Drive changes.
     if (fpath.startsWith(destPath + '/') || destPath.startsWith(fpath + '/')) {
         return new Response('Source and destination paths overlap', { status: 403 });
     }
     const overwrite = (request.headers.get('Overwrite') || 'T').toUpperCase() !== 'F';
-    const target = destPath === fpath ? source : await drive.getMetadata(destPath, { bypassLeafCache: conditional || !overwrite });
-    if (target?.id === source.id) {
+    const slot = fpath === destPath ? null : await drive.resolveTarget(dest, conditional || !overwrite);
+    if (!slot || slot.existing?.id === source.id) {
         if (copy) return new Response(null, { status: 403 });
         return (await checkWritePreconditions(drive, request, source)) ?? new Response(null, { status: 204 });
     }
-    if (target && !overwrite) {
-        return new Response(null, { status: 412 });
+    const { name, parentId, existing: target } = slot;
+    // Different anchors can refer to overlapping trees even when their URL paths are disjoint.
+    if (drive.sync && mount.anchorId !== dest.anchorId) {
+        if ((source.mimeType === FOLDER_MIME && await drive.sync.isWithin(parentId, source.id))
+            || (target?.mimeType === FOLDER_MIME && await drive.sync.isWithin(source.id, target.id))) {
+            return new Response('Source and destination trees overlap', { status: 403 });
+        }
     }
-    const { parent } = splitPath(fpath);
-    const { parent: destParent } = splitPath(destPath);
-    const sourceParentId = source.parents?.[0];
-    // Same-directory operations already have the parent ID. Only resolve
-    // the destination parent when needed; do not add read-after-write probes.
-    const parentMetadata = parent === destParent && sourceParentId
-        ? { id: sourceParentId, mimeType: FOLDER_MIME }
-        : await drive.getFolderMetadata(destParent);
-    if (!parentMetadata) {
-        return new Response('Destination parent is not a collection', { status: 409 });
-    }
-    if (parentMetadata.id === source.id || parentMetadata.id === target?.id) {
+    if (target && !overwrite) return new Response(null, { status: 412 });
+    if (parentId === source.id || parentId === target?.id) {
         return new Response('Source and destination overlap', { status: 403 });
     }
 
@@ -207,7 +203,7 @@ async function handleTransfer(
         ? (await drive.sync?.getCopySubtree(source.id)) ?? await listCopySubtree(drive, source.id, budget)
         : null;
     const { response } = await publishTransfer(drive, {
-        source, target, fpath, destPath, destination, parentId: parentMetadata.id,
+        source, target, fpath, destPath, destination, parentId, name,
         copy, descendants, budget,
     });
     return response;
@@ -218,6 +214,7 @@ interface PublishTransferOptions {
     target?: Pick<SyncFile, 'id' | 'mimeType'> | null;
     fpath: string;
     destPath: string;
+    name: string;
     destination?: string;
     parentId: string;
     copy: boolean;
@@ -233,7 +230,7 @@ interface TransferResult {
 
 async function publishTransfer(drive: DriveClient, options: PublishTransferOptions): Promise<TransferResult> {
     const { source, target, fpath, destPath, destination, parentId, copy, descendants, budget, chunk } = options;
-    const { name } = splitPath(destPath);
+    const { name } = options;
     const sourceParentId = source.parents?.[0] ?? (chunk ? drive.config.rootId : undefined);
     const isFolder = source.mimeType === FOLDER_MIME;
     const needsStage = copy && (Boolean(target) || descendants !== null);
@@ -299,7 +296,9 @@ async function publishTransfer(drive: DriveClient, options: PublishTransferOptio
         }
         const responseHeaders = new Headers();
         if (!copy && !target && destination) responseHeaders.set('Location', destination);
-        if (chunk) applyCompletionHeaders(responseHeaders, { ...source, ...published });
+        const rootId = await drive.canonicalRootId();
+        if (chunk) applyCompletionHeaders(responseHeaders, rootId, { ...source, ...published });
+        else if (published?.id) responseHeaders.set('OC-FileID', resourceId(spaceId(rootId), published.id));
         return { response: new Response(null, { status: target ? 204 : 201, headers: responseHeaders }) };
     } catch (error) {
         let message = error instanceof Error ? error.message : String(error);
@@ -379,6 +378,7 @@ export async function publishChunkUpload(drive: DriveClient, options: {
         target: options.targetId ? { id: options.targetId } : undefined,
         fpath: options.stagePath,
         destPath: options.targetPath,
+        name: splitPath(options.targetPath).name,
         parentId: options.parentId,
         copy: false,
         descendants: null,

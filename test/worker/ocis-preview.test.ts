@@ -109,7 +109,7 @@ function installThumbnailFaultMock(
 describe('OC-08 Android preview proxy', () => {
     it('requires authentication on preview requests across generic and oCIS mounts', async () => {
         const bindings = oidcBindings();
-        const oCISUnauth = await invokeWorker(bindings, '/dav/spaces/personal$root/docs/photo.png?preview=1&x=256&y=256');
+        const oCISUnauth = await invokeWorker(bindings, '/dav/spaces/gdrive$root/docs/photo.png?preview=1&x=256&y=256');
         expect(oCISUnauth.status).toBe(401);
         expect(oCISUnauth.headers.get('WWW-Authenticate')).toContain('Bearer ');
 
@@ -128,7 +128,7 @@ describe('OC-08 Android preview proxy', () => {
 
         const androidPreview = await invokeWorker(
             bindings,
-            `/dav/spaces/personal$root/docs/photo.png?x=256&y=256&c=${encodeURIComponent(fileEtag)}&preview=1`,
+            `/dav/spaces/gdrive$root/docs/photo.png?x=256&y=256&c=${encodeURIComponent(fileEtag)}&preview=1`,
             { headers: { Authorization: `Bearer ${token}`, 'Accept-Encoding': 'identity' } },
         );
         expect(androidPreview.status).toBe(200);
@@ -159,7 +159,7 @@ describe('OC-08 Android preview proxy', () => {
 
         const thumbCallsBefore = spy.mock.calls.filter(([input]) => String(input).includes('/drive-storage/')).length;
         for (const suffix of ['', '?preview=0']) {
-            const orig = await invokeWorker(bindings, `/dav/spaces/personal$root/docs/photo.png${suffix}`, {
+            const orig = await invokeWorker(bindings, `/dav/spaces/gdrive$root/docs/photo.png${suffix}`, {
                 headers: { Authorization: `Bearer ${token}` },
             });
             expect(orig.status).toBe(200);
@@ -173,7 +173,7 @@ describe('OC-08 Android preview proxy', () => {
         const { drive } = fixture;
         const spy = vi.spyOn(drive, 'handle');
 
-        const propRes = await invokeWorker(env, '/dav/spaces/personal$root/', {
+        const propRes = await invokeWorker(env, '/dav/spaces/gdrive$root/', {
             method: 'PROPFIND',
             headers: { ...AUTH, Depth: '1' },
         });
@@ -185,16 +185,16 @@ describe('OC-08 Android preview proxy', () => {
                 node.getElementsByTagNameNS(OC, 'has-preview')[0]?.textContent,
             ]),
         );
-        expect(byHref.get('/dav/spaces/personal$root/docs/')).toBe('0');
-        expect(byHref.get('/dav/spaces/personal$root/opaque.bin')).toBe('0');
-        expect(byHref.get('/dav/spaces/personal$root/insecure.png')).toBe('0');
+        expect(byHref.get('/dav/spaces/gdrive$root/docs/')).toBe('0');
+        expect(byHref.get('/dav/spaces/gdrive$root/opaque.bin')).toBe('0');
+        expect(byHref.get('/dav/spaces/gdrive$root/insecure.png')).toBe('0');
 
         for (const path of [
-            '/dav/spaces/personal$root/opaque.bin?preview=1',
-            '/dav/spaces/personal$root/insecure.png?preview=1',
-            '/dav/spaces/personal$root/docs/?preview=1',
-            '/dav/spaces/personal$root/missing.png?preview=1',
-            '/dav/spaces/personal$root/Native%20Doc?preview=1',
+            '/dav/spaces/gdrive$root/opaque.bin?preview=1',
+            '/dav/spaces/gdrive$root/insecure.png?preview=1',
+            '/dav/spaces/gdrive$root/docs/?preview=1',
+            '/dav/spaces/gdrive$root/missing.png?preview=1',
+            '/dav/spaces/gdrive$root/Native%20Doc?preview=1',
         ]) {
             const res = await invokeWorker(env, path, { headers: AUTH });
             expect(res.status, path).toBe(404);
@@ -236,7 +236,7 @@ describe('OC-08 Android preview proxy', () => {
         expect(listCalls()).toBe(0);
         expect(thumbCalls()).toBe(0);
 
-        const missingInm = await invokeWorker(env, '/dav/spaces/personal$root/opaque.bin?preview=1', {
+        const missingInm = await invokeWorker(env, '/dav/spaces/gdrive$root/opaque.bin?preview=1', {
             headers: { ...AUTH, 'If-None-Match': '*' },
         });
         expect(missingInm.status).toBe(404);
@@ -333,7 +333,7 @@ describe('OC-08 Android preview proxy', () => {
             }
             return new Response(THUMB_BYTES_V1, { status: 200, headers: { 'Content-Type': 'image/png' } });
         });
-        const redirected = await invokeWorker(env, '/dav/spaces/personal$root/docs/photo.png?preview=1', { headers: AUTH });
+        const redirected = await invokeWorker(env, '/dav/spaces/gdrive$root/docs/photo.png?preview=1', { headers: AUTH });
         expect(redirected.status).toBe(200);
         expect(redirected.headers.get('Location')).toBeNull();
         expect(redirCalls).toEqual([
@@ -432,7 +432,7 @@ describe('OC-08 Android preview proxy', () => {
         });
         installThumbnailFaultMock(drive, () => makeResponse());
 
-        const res = await invokeWorker(env, `/dav/spaces/personal$root/${id}.png?preview=1`, { headers: AUTH });
+        const res = await invokeWorker(env, `/dav/spaces/gdrive$root/${id}.png?preview=1`, { headers: AUTH });
         expect(res.status).toBe(expectedStatus);
         expect(res.headers.get('Retry-After')).toBe(expectedRetryAfter);
         expect(new Uint8Array(await res.arrayBuffer())).not.toEqual(ORIG_BYTES);

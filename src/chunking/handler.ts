@@ -1,6 +1,6 @@
 import { type DriveClient } from '../drive/client';
 import { FOLDER_MIME } from '../drive/types';
-import { decodeRelativeSegments, splitPath } from '../http';
+import { decodeRelativeSegments } from '../http';
 import { type AuthPrincipal } from '../ocis/profile';
 import { parseUnixMtime } from '../tus/protocol';
 import { evaluateIfHeader } from '../webdav/if-header';
@@ -50,9 +50,7 @@ export async function handleChunkRequest(
     const targetPath = mount.fpath;
     const rawMtime = request.headers.get('X-OC-Mtime');
     const modifiedTime = rawMtime === null ? undefined : parseUnixMtime(rawMtime);
-    const parent = await drive.getFolderMetadata(splitPath(targetPath).parent);
-    if (!parent) return new Response('Missing destination parent', { status: 409 });
-    const target = await drive.getMetadata(targetPath, { bypassLeafCache: true });
+    const { parentId, existing: target } = await drive.resolveTarget(mount, true);
     if (target && request.headers.get('Overwrite')?.toUpperCase() === 'F') return new Response(null, { status: 412 });
     if (target?.mimeType === FOLDER_MIME) return new Response('Cannot overwrite a collection', { status: 409 });
     const precondition = await checkWritePreconditions(drive, request, target);
@@ -64,7 +62,7 @@ export async function handleChunkRequest(
     if (!ready.ok) return ready;
     const { file, claim, expires } = await ready.json<Publication>();
     const { response, uncertain } = await publishChunkUpload(drive, {
-        file, stagePath: '/' + file.name, targetPath, parentId: parent.id, targetId: target?.id, modifiedTime, expires,
+        file, stagePath: '/' + file.name, targetPath, parentId, targetId: target?.id, modifiedTime, expires,
     });
     // If this acknowledgement is lost, the existing alarm will reconcile the
     // stage against live Drive metadata. Never replay the MOVE automatically.

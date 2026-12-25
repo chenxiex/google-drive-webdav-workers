@@ -125,7 +125,7 @@ describe('durable TUS (5A + 13B + 14A)', () => {
 
         const stored = drive.files.find(file => file.name === name)!;
         expect(finalResponse.headers.get('ETag')).toBe(`"${stored.id}-${stored.headRevisionId}"`);
-        expect(finalResponse.headers.get('OC-FileID')).toBe(stored.id);
+        expect(finalResponse.headers.get('OC-FileID')).toBe('gdrive$root!' + stored.id);
         expect(finalResponse.headers.get('OC-Perm')).toBe('RDNVW');
         await expectDavDownload(name, data);
 
@@ -206,7 +206,7 @@ describe('durable TUS (5A + 13B + 14A)', () => {
         expect(completed.headers.get('Upload-Offset')).toBe(String(data.length));
         const files = drive.children('root').filter(file => file.name === name);
         expect(files).toHaveLength(1);
-        expect(completed.headers.get('OC-FileID')).toBe(files[0].id);
+        expect(completed.headers.get('OC-FileID')).toBe('gdrive$root!' + files[0].id);
         expect(completed.headers.get('ETag')).toBe(`"${files[0].id}-${files[0].headRevisionId}"`);
         expect((await head(url)).status).toBe(404);
         await expectDavDownload(name, data);
@@ -372,7 +372,7 @@ describe('durable TUS (5A + 13B + 14A)', () => {
         expect(Number(created.size)).toBe(0);
         expect(created.modifiedTime).toBe(new Date(mtime * 1000).toISOString());
         expect(response.headers.get('ETag')).toBe(`"${created.id}-${created.headRevisionId}"`);
-        expect(response.headers.get('OC-FileID')).toBe(created.id);
+        expect(response.headers.get('OC-FileID')).toBe('gdrive$root!' + created.id);
         expect(response.headers.get('OC-Perm')).toBe('RDNVW');
         await expectDoCleared(url);
         expect((await head(url)).status).toBe(404);
@@ -584,7 +584,7 @@ describe('OC-06 client chunking, checksums, paths, and preconditions', () => {
         expectBytesEqual(stored.content, payload);
         expect(stored.modifiedTime).toBe('2023-11-14T22:13:20.500Z');
         expect(lastRes.headers.get('ETag')).toBe(`"${stored.id}-${stored.headRevisionId}"`);
-        expect(lastRes.headers.get('OC-FileID')).toBe(stored.id);
+        expect(lastRes.headers.get('OC-FileID')).toBe('gdrive$root!' + stored.id);
         expect(lastRes.headers.get('OC-Perm')).toBe('RDNVW');
         await expectDoCleared(url);
         expect((await head(url)).status).toBe(404);
@@ -604,7 +604,7 @@ describe('OC-06 client chunking, checksums, paths, and preconditions', () => {
         const stored = drive.files.find(f => f.name === name)!;
         expectBytesEqual(stored.content, data);
         expect(response.headers.get('ETag')).toBe(`"${stored.id}-${stored.headRevisionId}"`);
-        expect(response.headers.get('OC-FileID')).toBe(stored.id);
+        expect(response.headers.get('OC-FileID')).toBe('gdrive$root!' + stored.id);
         expect(response.headers.get('OC-Perm')).toBe('RDNVW');
         await expectDoCleared(url);
         expect((await head(url)).status).toBe(404);

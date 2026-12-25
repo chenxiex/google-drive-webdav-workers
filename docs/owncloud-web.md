@@ -1,6 +1,6 @@
 # Optional ownCloud Web frontend
 
-Serve the [original ownCloud Web 12.3.6 release](https://github.com/owncloud/web/releases/tag/v12.3.6) at the Worker’s HTTPS origin. The [staging probe](ocis-probe-report.md#owncloud-web-1236) verified sign-in, personal Space browsing, the root link and Web logout. [Desktop Playwright checks](ocis-probe-report.md#playwright-files-acceptance) cover basic file operations and session renewal locally. **Copy, cut and paste, delete and opening search results have known limitations** with the current DAV IDs. [Live acceptance is pending](ocis-compatibility.md#owncloud-web-target).
+Serve the [original ownCloud Web 12.3.6 release](https://github.com/owncloud/web/releases/tag/v12.3.6) at the Worker’s HTTPS origin. The [staging probe](ocis-probe-report.md#owncloud-web-1236) verified sign-in, personal Space browsing, the root link and Web logout. [Desktop Playwright checks](ocis-probe-report.md#playwright-files-acceptance) cover basic file operations and session renewal locally. [Composite resource IDs](ocis-probe-report.md#composite-resource-ids) also enable copy, cut and paste, deletion and opening search results. [Live acceptance is pending](ocis-compatibility.md#owncloud-web-target).
 
 ## Enable Web
 

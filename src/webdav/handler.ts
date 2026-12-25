@@ -1,7 +1,8 @@
 import { type DriveClient } from '../drive/client';
-import { FOLDER_MIME, type UploadedDriveFile, fileEtag } from '../drive/types';
-import { StatusError, errorStatus, retryAfterHeaders, splitPath } from '../http';
+import { addressKey, isRootAddress, FOLDER_MIME, type UploadedDriveFile, fileEtag } from '../drive/types';
+import { StatusError, errorStatus, retryAfterHeaders } from '../http';
 import { evaluateHttpPreconditions, hasHttpPreconditions, lastModifiedTimestamp } from '../http-preconditions';
+import { resourceId, spaceId } from '../ocis/ids';
 import { type AuthPrincipal } from '../ocis/profile';
 import { TUS_CHECKSUM_ALGORITHMS, TUS_EXTENSIONS, TUS_VERSION } from '../tus/protocol';
 import { evaluateIfHeader } from './if-header';
@@ -47,27 +48,22 @@ export async function handleMkcol(drive: DriveClient, request: Request, mount: D
         }
     }
 
-    const { fpath } = mount;
-
-    const { name, parent } = splitPath(fpath);
-    const parentMetadata = await drive.getFolderMetadata(parent);
-    if (!parentMetadata) return new Response('Parent collection is missing or not a collection', { status: 409 });
-
-    const metadata = await drive.getMetadata(fpath, { bypassLeafCache: hasHttpPreconditions(request) });
+    if (isRootAddress(mount)) return new Response(null, { status: 405 });
+    const { name, parentId, existing: metadata } = await drive.resolveTarget(mount, hasHttpPreconditions(request));
     if (metadata) return new Response('<D:error xmlns:D="DAV:"><D:exception>MethodNotAllowed</D:exception><D:message>The resource you tried to create already exists</D:message></D:error>', { status: 405 });
 
     const precondition = await checkWritePreconditions(drive, request, null);
     if (precondition) return precondition;
 
-    const response = await drive.createFolder(name, parentMetadata.id);
+    const response = await drive.createFolder(name, parentId);
 
     if (response.ok) {
         const created = await response.json<UploadedDriveFile>().catch(() => null);
         await drive.notifySync({
             items: created?.id ? [{ ...created, id: created.id }] : [],
-            ...(!created?.id ? { invalidate: [parentMetadata.id] } : {}),
+            ...(!created?.id ? { invalidate: [parentId] } : {}),
         });
-        await drive.cache.invalidateFileAndParent(fpath);
+        await drive.cache.invalidateFileAndParent(addressKey(mount));
         return new Response(null, { status: 201 });
     }
     return new Response(await response.text(), { status: response.status });
@@ -96,11 +92,10 @@ export async function handleGet(drive: DriveClient, request: Request, mount: Dav
     if (url.searchParams.get('preview') === '1') {
         return await handlePreview(drive, request, mount);
     }
-    const { fpath } = mount;
     const range = request.headers.get('Range');
     const ifRange = request.headers.get('If-Range');
     const bypassLeafCache = !range || ifRange !== null || hasHttpPreconditions(request);
-    let metadata = await drive.getMetadata(fpath, { bypassLeafCache });
+    let metadata = await drive.resolveResource(mount, { bypassLeafCache });
     const abuse = url.searchParams.get('abuse') === 'true';
     let failedRevision: { fileId: string; revisionId: string; error: StatusError } | undefined;
 
@@ -140,6 +135,7 @@ export async function handleGet(drive: DriveClient, request: Request, mount: Dav
                 result.headers.set('Content-Security-Policy', "sandbox; default-src 'none'");
                 result.headers.set('X-Content-Type-Options', 'nosniff');
                 result.headers.set('Accept-Ranges', 'bytes');
+                if (response.ok) result.headers.set('OC-FileID', resourceId(spaceId(await drive.canonicalRootId()), metadata.id));
                 setFileValidators(result.headers, etag, lastModified);
                 return result;
             }
@@ -160,7 +156,7 @@ export async function handleGet(drive: DriveClient, request: Request, mount: Dav
             if (!failedRevision && revisionId
                 && (missingRevision || (response.status === 403 && reason === 'download_restricted_for_revision'))) {
                 failedRevision = { fileId: metadata.id, revisionId, error: failure };
-                metadata = await drive.getMetadata(fpath, { bypassLeafCache: true });
+                metadata = await drive.resolveResource(mount, { bypassLeafCache: true });
                 continue;
             }
             throw failure;
@@ -176,8 +172,7 @@ export async function handleGet(drive: DriveClient, request: Request, mount: Dav
 }
 
 export async function handleHead(drive: DriveClient, request: Request, mount: DavMount): Promise<Response> {
-    const { fpath } = mount;
-    const metadata = await drive.getMetadata(fpath, { bypassLeafCache: true });
+    const metadata = await drive.resolveResource(mount, { bypassLeafCache: true });
     if (metadata) {
         const size = metadata.size ? metadata.size.toString() : '0';
         const mimeType = metadata.mimeType || 'application/octet-stream';
@@ -191,6 +186,7 @@ export async function handleHead(drive: DriveClient, request: Request, mount: Da
         return new Response(null, {
             status: 200,
             headers: {
+                'OC-FileID': resourceId(spaceId(await drive.canonicalRootId()), metadata.id),
                 'Content-Length': size,
                 'Content-Type': mimeType,
                 'Last-Modified': new Date(lastModified ?? Date.now()).toUTCString(),
@@ -203,9 +199,8 @@ export async function handleHead(drive: DriveClient, request: Request, mount: Da
 }
 
 export async function handleDelete(drive: DriveClient, request: Request, mount: DavMount): Promise<Response> {
-    const { fpath } = mount;
-    if (fpath === '/') return new Response(null, { status: 403 });
-    const metadata = await drive.getMetadata(fpath, { bypassLeafCache: hasHttpPreconditions(request) });
+    if (isRootAddress(mount)) return new Response(null, { status: 403 });
+    const metadata = await drive.resolveResource(mount, { bypassLeafCache: hasHttpPreconditions(request) });
     if (metadata) {
         const precondition = await checkWritePreconditions(drive, request, metadata);
         if (precondition) return precondition;
@@ -238,7 +233,7 @@ export async function handleDelete(drive: DriveClient, request: Request, mount: 
             }
             // Evict even after an ambiguous upstream failure. Clear local paths
             // first, and never replace the Drive outcome with a cache error.
-            await drive.cache.invalidateTransferPath(fpath, metadata.mimeType === FOLDER_MIME)
+            await drive.cache.invalidateTransferPath(addressKey(mount), metadata.mimeType === FOLDER_MIME)
                 .catch(error => console.error('DELETE cache invalidation failed:', error));
         }
     }

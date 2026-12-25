@@ -53,7 +53,9 @@ it.each([
     ['no asset binding', '/', { ASSETS: undefined }, 404],
     ['disabled client', '/config.json', { OIDC_CLIENTS: '[]' }, 503],
     ['other issuer', '/', { PUBLIC_ORIGIN: 'https://other.example.org' }, 503],
-    ['other Space', '/f/personal$other', {}, 404],
+    ['other Space', '/f/gdrive$other', { ROOT_ID: 'mount-root' }, 404],
+    ['legacy ID', '/f/personal$root!photo', {}, 404],
+    ['bare ID', '/f/photo', {}, 404],
     ['unknown API', '/graph/v1.0/other', {}, 404],
     ['custom DAV path', '/js-private/file.mjs', { WEBDAV_PATH: '/js-private/' }, 401],
     ['missing static file', '/js/absent.mjs', {}, 404],
@@ -65,9 +67,9 @@ it.each([
 });
 
 it.each([
-    ['personal%24root', 'personal$root'],
-    ['personal$root!photo?openWithDefaultApp=false&unrelated=test', 'personal$root%21photo?openWithDefaultApp=false'],
-    ['photo', 'personal$root%21photo'],
+    ['gdrive%24root', 'gdrive$root'],
+    ['gdrive$root!photo?openWithDefaultApp=false&unrelated=test', 'gdrive$root%21photo?openWithDefaultApp=false'],
+    ['gdrive$canonical!canonical', 'gdrive$canonical%21canonical'],
 ])('routes %s to Web without disclosing the path before sign-in', async (id, target) => {
     const { bindings } = webBindings();
     const response = await invokeWorker(bindings, '/f/' + id);

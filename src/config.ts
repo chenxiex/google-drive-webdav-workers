@@ -11,6 +11,7 @@ export const SETTINGS_LISTS: ReadonlyMap<string, SettingsList> = new Map([
 
 export const RESERVED_OCIS_PREFIXES = [
     '/dav/spaces/',
+    '/dav/meta/',
     '/remote.php/',
     '/ocs/',
     '/graph/',

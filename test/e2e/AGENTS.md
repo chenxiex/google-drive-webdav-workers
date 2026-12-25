@@ -36,7 +36,7 @@ pnpm run web:prepare
 OWNCLOUD_WEB_DIST=dist/web pnpm test:e2e test/e2e/owncloud-web.e2e.test.ts --reporter=verbose
 ```
 
-The [browser probe](../../docs/ocis-probe-report.md#owncloud-web-1236) starts at the personal Space link, opens a folder and logs out. It runs on loopback with ephemeral keys, Miniflare Static Assets and MockDrive. It needs no staging credentials. Keep callback URLs, headers and request bodies out of logs. The test skips when `OWNCLOUD_WEB_DIST` is unset.
+The [browser probe](../../docs/ocis-probe-report.md#owncloud-web-1236) starts at the personal Space link, opens a folder, renames it through DAV, recovers its old URL, follows the saved file and folder links, checks image preview and logs out. It runs on loopback with ephemeral keys, Miniflare Static Assets and MockDrive. It needs no staging credentials. Keep callback URLs, headers and request bodies out of logs. The test skips when `OWNCLOUD_WEB_DIST` is unset.
 
 ### Live ownCloud Android
 

@@ -287,7 +287,7 @@ describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth chec
         });
         installDriveMock(drive);
 
-        const customEnv = { ...env, ROOT_ID: 'custom-root' } as Env;
+        const customEnv = oidcBindings({ ROOT_ID: 'custom-root', ASSETS: {} as Fetcher });
         const propXml = await (await invokeWorker(customEnv, '/dav/spaces/personal$custom-root/', {
             method: 'PROPFIND',
             headers: { ...AUTH, Depth: '1' },
@@ -302,6 +302,7 @@ describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth chec
         expect(rootNode.getElementsByTagNameNS(OC, 'fileid')[0]?.textContent).toBe('custom-root');
         expect(rootNode.getElementsByTagNameNS(OC, 'spaceid')[0]?.textContent).toBe('personal$custom-root');
         expect(rootNode.getElementsByTagNameNS(OC, 'file-parent').length).toBe(0); // Never leak outside-parent
+        expect(propValue(rootNode, OC, 'privatelink')).toBe(ORIGIN + '/f/personal$custom-root');
         expect(rootNode.getElementsByTagNameNS(OC, 'name')[0]?.textContent).toBe('Workspace');
         expect(rootNode.getElementsByTagNameNS(OC, 'permissions')[0]?.textContent).toBe('RDNVCK');
         expect(rootNode.getElementsByTagNameNS(OC, 'size')[0]?.textContent).toBe('0');
@@ -316,6 +317,7 @@ describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth chec
         expect(dirNode.getElementsByTagNameNS(DAV, 'getcontentlength').length).toBe(0);
 
         const imgNode = byHref.get('/dav/spaces/personal$custom-root/pic.png')!;
+        expect(propValue(imgNode, OC, 'privatelink')).toBe(ORIGIN + '/f/personal$custom-root%21child-img');
         expect(imgNode.getElementsByTagNameNS(OC, 'id')[0]?.textContent).toBe('child-img');
         expect(imgNode.getElementsByTagNameNS(OC, 'file-parent')[0]?.textContent).toBe('custom-root');
         expect(imgNode.getElementsByTagNameNS(OC, 'permissions')[0]?.textContent).toBe('RDNVW');
@@ -340,11 +342,12 @@ describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth chec
         const patchRes = await invokeWorker(customEnv, '/dav/spaces/personal$custom-root/moved-item.txt', {
             method: 'PROPPATCH',
             headers: AUTH,
-            body: `<D:propertyupdate xmlns:D="DAV:" xmlns:oc="${OC}"><D:set><D:prop><oc:id>fake</oc:id><oc:permissions>R</oc:permissions><oc:checksums><oc:checksum>SHA1:0000</oc:checksum></oc:checksums></D:prop></D:set></D:propertyupdate>`,
+            body: `<D:propertyupdate xmlns:D="DAV:" xmlns:oc="${OC}"><D:set><D:prop><oc:id>fake</oc:id><oc:privatelink>fake</oc:privatelink><oc:permissions>R</oc:permissions><oc:checksums><oc:checksum>SHA1:0000</oc:checksum></oc:checksums></D:prop></D:set></D:propertyupdate>`,
         });
         expect(patchRes.status).toBe(207);
         const patchDoc = xml(await patchRes.text());
         expect(propStatus(patchDoc, OC, 'id')).toBe('HTTP/1.1 403 Forbidden');
+        expect(propStatus(patchDoc, OC, 'privatelink')).toBe('HTTP/1.1 403 Forbidden');
         expect(propStatus(patchDoc, OC, 'permissions')).toBe('HTTP/1.1 403 Forbidden');
         expect(propStatus(patchDoc, OC, 'checksums')).toBe('HTTP/1.1 424 Failed Dependency');
     });
@@ -361,6 +364,7 @@ describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth chec
         expect(normal.headers.get('Preference-Applied')).toBeNull();
         const normalDoc = xml(await normal.text());
         expect(propStatus(normalDoc, OC, 'id')).toBe('HTTP/1.1 200 OK');
+        expect(propStatus(normalDoc, OC, 'privatelink')).toBe('HTTP/1.1 404 Not Found');
         expect(propStatus(normalDoc, OC, 'share-types')).toBe('HTTP/1.1 404 Not Found');
 
         const minimal = await invokeWorker(env, '/dav/spaces/personal$root/a.txt', {

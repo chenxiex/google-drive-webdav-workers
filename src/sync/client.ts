@@ -122,6 +122,12 @@ export class SyncIndexClient {
         }));
     }
 
+    async resolvePathById(id: string): Promise<{ segments: string[]; folder: boolean } | null> {
+        const snapshot = await this.ready<Snapshot & { resource: { segments: string[]; folder: boolean } | null }>('/path-by-id', { id });
+        if (!snapshot) throw new StatusError('Drive mount is unavailable', 404);
+        return snapshot.resource;
+    }
+
     async getGeneration(folderId: string): Promise<CacheScope | null> {
         if (!this.generations.has(folderId)) await this.ready<Snapshot>('/generations', { ids: [folderId] });
         return this.generations.get(folderId) ?? null;

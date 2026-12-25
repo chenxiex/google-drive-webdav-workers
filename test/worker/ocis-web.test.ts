@@ -1,6 +1,6 @@
 import { env } from 'cloudflare:test';
 import { expect, it, vi } from 'vitest';
-import { ORIGIN } from '../support/client';
+import { AUTH, ORIGIN } from '../support/client';
 import { invokeWorker } from '../support/worker';
 
 function webBindings(overrides: Partial<Env> = {}) {
@@ -59,4 +59,27 @@ it.each([
     const result = await invokeWorker(bindings, path);
     expect(result.status).toBe(status);
     expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([
+    ['personal%24root', 'personal$root'],
+    ['personal$root!photo?openWithDefaultApp=false&unrelated=test', 'personal$root%21photo?openWithDefaultApp=false'],
+    ['photo', 'personal$root%21photo'],
+])('routes %s to Web without disclosing the path before sign-in', async (id, target) => {
+    const { bindings } = webBindings();
+    const response = await invokeWorker(bindings, '/f/' + id);
+    expect(response.status).toBe(302);
+    expect(response.headers.get('Location')).toBe(ORIGIN + '/index.html#/f/' + target);
+});
+
+it.each([
+    ['configured Web', {}, true],
+    ['no assets', { ASSETS: undefined }, false],
+    ['no index', { SYNC_INDEX: undefined }, false],
+    ['no Web client', { OIDC_CLIENTS: '[]' }, false],
+] as const)('advertises permanent links with %s', async (_label, overrides, enabled) => {
+    const { bindings } = webBindings(overrides);
+    const response = await invokeWorker(bindings, '/ocs/v2.php/cloud/capabilities?format=json', { headers: AUTH });
+    const { ocs } = await response.json<{ ocs: { data: { capabilities: { files: { privateLinks: boolean } } } } }>();
+    expect(ocs.data.capabilities.files.privateLinks).toBe(enabled);
 });

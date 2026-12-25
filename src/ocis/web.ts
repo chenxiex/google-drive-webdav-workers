@@ -1,10 +1,21 @@
 import { isAllowedRedirectUri } from '../auth/clients';
-import { resolvePublicOrigin, type RuntimeConfig, WEB_PAGES } from '../config';
-import { PERSONAL_DRIVE_ALIAS, personalSpaceId } from './profile';
+import { type RuntimeConfig, WEB_PAGES } from '../config';
+import { parseResourceId, personalSpaceId, privateLinkPath } from './profile';
 
+const WEB_CLIENT_ID = 'web';
 const pages = new Set<string>(WEB_PAGES);
 
-export async function serveWeb(request: Request, assets: Fetcher, config: RuntimeConfig): Promise<Response> {
+export function webOriginFor(url: URL, config: RuntimeConfig): string | undefined {
+    const client = config.oidc?.clients.get(WEB_CLIENT_ID);
+    if (url.protocol !== 'https:' || (config.publicOrigin && config.publicOrigin !== url.origin)
+        || !client || client.clientSecret || !isAllowedRedirectUri(client, url.origin + '/oidc-callback.html', url.origin)) {
+        return undefined;
+    }
+    return url.origin;
+}
+
+export async function serveWeb(request: Request, env: Env, config: RuntimeConfig, origin?: string): Promise<Response> {
+    if (!env.ASSETS) return new Response(null, { status: 404 });
     const url = new URL(request.url);
     const path = url.pathname === '/' ? '/index.html' : url.pathname;
     const link = path.startsWith('/f/');
@@ -12,18 +23,22 @@ export async function serveWeb(request: Request, assets: Fetcher, config: Runtim
         return new Response(null, { status: 404 });
     }
 
-    const origin = resolvePublicOrigin(request, config);
-    const client = config.oidc?.clients.get('web');
-    if (url.origin !== origin || !client || client.clientSecret
-        || !isAllowedRedirectUri(client, origin + '/oidc-callback.html', origin)) {
+    if (!origin) {
         return new Response('ownCloud Web requires a same-origin public web OIDC client.', { status: 503 });
     }
     if (link) {
-        // Only the single configured Space root has a known Files route.
-        if (path.replace(/%24/i, '$') !== '/f/' + personalSpaceId(config.rootId)) {
-            return new Response(null, { status: 404 });
+        if (!env.SYNC_INDEX) return new Response('Permanent links require SyncIndex.', { status: 503 });
+        const resource = parseResourceId(path.slice(3), config.rootId);
+        if (!resource) return new Response(null, { status: 404 });
+        // Resolve the path only after Web has signed in and issued its own PROPFIND.
+        const space = personalSpaceId(config.rootId);
+        const target = privateLinkPath(space, resource.driveId === config.rootId ? undefined : resource.driveId);
+        const query = new URLSearchParams();
+        for (const key of ['openWithDefaultApp', 'details']) {
+            const value = url.searchParams.get(key);
+            if (value !== null) query.set(key, value);
         }
-        return Response.redirect(origin + '/index.html#/files/spaces/' + PERSONAL_DRIVE_ALIAS, 302);
+        return Response.redirect(origin + '/index.html#' + target + (query.size ? '?' + query : ''), 302);
     }
     if (path === '/config.json') {
         const body = {
@@ -31,7 +46,7 @@ export async function serveWeb(request: Request, assets: Fetcher, config: Runtim
             theme: origin + '/themes/owncloud/theme.json',
             openIdConnect: {
                 authority: origin,
-                client_id: client.clientId,
+                client_id: WEB_CLIENT_ID,
                 response_type: 'code',
                 scope: 'openid profile email offline_access',
             },
@@ -44,7 +59,7 @@ export async function serveWeb(request: Request, assets: Fetcher, config: Runtim
     }
 
     // Keep callback queries, cookies and credentials out of the asset binding.
-    const asset = await assets.fetch(origin + path, { method: request.method });
+    const asset = await env.ASSETS.fetch(origin + path, { method: request.method });
     const response = new Response(asset.body, asset);
     response.headers.set('Cache-Control', 'no-store');
     response.headers.set('Referrer-Policy', 'no-referrer');

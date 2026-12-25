@@ -34,6 +34,7 @@ describe('WebDAV mount configuration', () => {
         '/dav/',
         '/dav',
         '/dav/spaces/',
+        '/dav/meta/',
         '/dav/spaces',
         '/dav/spaces/personal/',
         '/remote.php/',

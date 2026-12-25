@@ -1,7 +1,7 @@
 import { type DriveClient } from '../drive/client';
 import { FOLDER_MIME, type StorageQuota, fileEtag } from '../drive/types';
 import { StatusError } from '../http';
-import { type AuthPrincipal, PERSONAL_DRIVE_ALIAS, PERSONAL_SPACE_NAME, personalSpaceId } from './profile';
+import { type AuthPrincipal, PERSONAL_DRIVE_ALIAS, PERSONAL_SPACE_NAME, personalSpaceId, privateLinkPath } from './profile';
 
 export interface GraphQuota {
     total: bigint;
@@ -142,7 +142,7 @@ export async function handleGraphMeDrives(request: Request, origin: string, driv
         : serializeGraphDrivesJson({
             id: spaceId,
             name: PERSONAL_SPACE_NAME,
-            webUrl: `${origin}/f/${spaceId}`,
+            webUrl: origin + privateLinkPath(spaceId),
             eTag: rootEtag,
             webDavUrl: `${origin}/dav/spaces/${spaceId}`,
             ...(typeof rootMeta.modifiedTime === 'string' && rootMeta.modifiedTime

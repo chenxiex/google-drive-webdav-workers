@@ -4,7 +4,7 @@ The initial probes on 2026-11-16 and 2026-11-17 used a local **oCIS 8.2.3** serv
 
 ## ownCloud Web 12.3.6
 
-**2026-12-24 · Local browser probe passed.** Chromium 141.0.7390.37 opened the personal Space, clicked `ProbeFolder` and displayed its child `probe.txt`. The [probe](../test/e2e/owncloud-web.e2e.test.ts) used the unmodified [12.3.6 release archive](https://github.com/owncloud/web/releases/tag/v12.3.6) and its OIDC callback page. The loopback HTTPS server now forwards the entire browser session to Miniflare, including the Worker’s Static Assets binding. The probe starts at the personal Space link and ends at the logout page. The test supplied a signed Access assertion on the authorization route, a test Access JWKS and MockDrive. The Worker handled the authorization code, PKCE exchange, Bearer authentication, Graph and DAV requests.
+**2026-12-24 · Local browser probe passed.** Chromium 141.0.7390.37 opened the personal Space, clicked `ProbeFolder` and displayed its child `probe.png`. The [probe](../test/e2e/owncloud-web.e2e.test.ts) used the unmodified [12.3.6 release archive](https://github.com/owncloud/web/releases/tag/v12.3.6) and its OIDC callback page. The loopback HTTPS server now forwards the entire browser session to Miniflare, including the Worker’s Static Assets binding. The probe starts at the personal Space link and ends at the logout page. The test supplied a signed Access assertion on the authorization route, a test Access JWKS and MockDrive. The Worker handled the authorization code, PKCE exchange, Bearer authentication, Graph and DAV requests.
 
 The Worker serves `/config.json` with the loopback origin for both `server` and `openIdConnect.authority`, the bundled ownCloud theme, `options: {}`, apps `files`, `preview` and `pdf-viewer`, client ID `web`, response type `code` and scopes `openid profile email offline_access`. Omitting `options` triggered “Missing or invalid config”. The runner pins the browser locale to `en-US` because the host default `en-US@posix` caused a Collator error after DAV returned the directory.
 
@@ -17,19 +17,49 @@ The Worker serves `/config.json` with the loopback origin for both `server` and 
 | GET `/graph/v1beta1/me/drives` | Two 200 responses for `$filter=driveType eq personal` and `driveType eq project`. A 404 caused `RUNTIME-BOOTSTRAP-040`. Web constructs a URL from the top-level `webUrl` and uses `driveAlias` for navigation. Only the personal query returned a Space. |
 | PROPFIND `/dav/spaces/personal%24root` and `/dav/spaces/personal%24root/ProbeFolder` | Both returned 207. The nested file appeared after clicking the folder. |
 
-[Local reproduction instructions](../test/e2e/AGENTS.md#local-owncloud-web). The text fixture has no thumbnail. Its optional preview request can return 404 and Web uses a file icon.
+[Local reproduction instructions](../test/e2e/AGENTS.md#local-owncloud-web). The [permanent link probe](#permanent-links-and-path-recovery) uses a PNG with a thumbnail to exercise Preview.
 
 ### Static Assets on staging
 
 **2026-12-24 · Chrome on PFVM10, Android 12.** The [same-origin deployment](owncloud-web.md) served `/`, `/index.html`, both OIDC callback pages and the runtime configuration with 200 and `no-store`. The entry module returned JavaScript. Unauthenticated DAV and Graph calls returned 401 and an unknown route returned 404.
 
-The browser signed in through Cloudflare Access and opened the personal Space. A separate WebDAV fixture created an isolated directory and uploaded `WebAssetsCheck.txt` (201). Chrome opened that directory in Web and listed the 24-byte file. The Graph root link returned 302 to `/index.html#/files/spaces/personal/files`. Opening the link with the dollar sign encoded as `%24` returned the browser to the root.
+The browser signed in through Cloudflare Access and opened the personal Space. A separate WebDAV fixture created an isolated directory and uploaded `WebAssetsCheck.txt` (201). Chrome opened that directory in Web and listed the 24-byte file. Before the meta endpoint was added, the Graph root link returned 302 to `/index.html#/files/spaces/personal/files`. Opening the link with the dollar sign encoded as `%24` returned the browser to the root.
 
 The initial account menu offered “Log in” despite a working session. A local oCIS 8.2.3 `GET /graph/v1.0/me` returned `onPremisesSamAccountName` equal to the admin login. Returning the authenticated DAV login in that field restored the account menu. After redeployment, Chrome displayed the logout action and confirmed successful Web logout. This did not test Access session expiry or token renewal. The test directory was moved to Trash and staging was deleted. [Remaining acceptance scope](ocis-compatibility.md#owncloud-web-target).
 
 ### Selective static routing
 
 A second staging deployment used [selective routing](owncloud-web.md#routing-and-troubleshooting). Before OIDC secrets were installed, a GET for one file in each of the six public directories and for `/manifest.json` returned 200 while the Web entry points, callbacks and configuration returned 503. After secret sync the HTML routes returned 200 with `no-store` and `no-referrer`. A conditional manifest request returned 304. An unauthenticated DAV PROPFIND and Graph profile GET returned 401. A missing script, unknown path and unknown Space link returned 404. The deployment was removed after verification. The local Chromium sign-in, folder and logout probe also passed with the new routing rules.
+
+### Permanent links and path recovery
+
+**2026-12-24 · Worker and unmodified Web 12.3.6.** The [Chromium test](../test/e2e/owncloud-web.e2e.test.ts) saved the folder and image links returned by DAV before moving `ProbeFolder` to `RenamedFolder`. Reloading the old Files URL triggered a 404, a successful lookup of the bare folder ID and navigation to the new path. The saved file link opened the PNG in Preview and the image loaded again on refresh. The saved directory link opened the renamed directory. Miniflare served all requests, including meta, with MockDrive as storage.
+
+**Cloudflare staging and Google Drive.** The deployed Worker advertised `files.privateLinks`. A Basic-authenticated fixture uploaded `Meta Check & 100% #1.txt` and saved both permanent links before renaming the parent from `Before` to `After`. Both the bare and Space-qualified file IDs resolved to the new path. The folder link redirected to the Web hash router and unauthenticated meta returned 401. Chrome on the PFVM10 opened that saved link and displayed the file under `After`. After Web logout and a DAV DELETE of the file, its ID returned 207 with an empty path. The fixture directory was moved to Trash and staging was deleted.
+
+**Reference server.** On [oCIS 8.2.3](#reference-reproduction-outline), create a directory and a file under the personal drive, then request `oc:fileid` and `oc:privatelink` on their DAV paths. The link uses `/f/<spaceId>%21<resourceId>` for the DAV ID `<spaceId>!<resourceId>`. The Graph root link uses just the Space ID. Send the following authenticated request with either ID.
+
+```http
+PROPFIND /dav/meta/<id> HTTP/1.1
+Depth: 1
+Content-Type: application/xml
+
+<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+    <d:prop><oc:meta-path-for-user/></d:prop>
+</d:propfind>
+```
+
+The [meta handler](https://github.com/owncloud/reva/blob/1f913eb5c1b8/internal/http/services/owncloud/ocdav/meta.go) returned one response in a 207 multistatus with `oc:meta-path-for-user`, `oc:id`, `oc:fileid` and `oc:spaceid`. Both the Graph Space ID and the DAV root ID resolved to `/`. The folder resolved to `/Docs`. The file path was XML text, with the decoded value `/Docs/测 试 & 100% #1.txt`. After a MOVE to `/renamed.txt`, the same ID returned the new path. Depth 0 with URL-encoded delimiters and a trailing slash also worked.
+
+| Reference request | Observed result |
+| --- | --- |
+| Missing authentication | 401 |
+| Authenticated GET, empty PROPFIND body, allprop or only `oc:fileid` | 400 |
+| Bare resource UUID without the Space prefix | 404 |
+| Unknown resource UUID in the current Space, or the same ID after DELETE | 207 with an empty path |
+| PROPFIND on `/dav/meta/` with the requested property | 207 with a 404 propstat |
+
+[Web matches a Space by ID prefix](https://github.com/owncloud/web/blob/v12.3.6/packages/web-pkg/src/composables/resources/useGetResourceContext.ts) before its [Depth 1 meta lookup](https://github.com/owncloud/web/blob/v12.3.6/packages/web-client/src/webdav/getPathForFileId.ts). The Worker uses Space-qualified permanent links and keeps the existing bare Drive IDs in ordinary DAV responses. Both forms go through the same [SyncIndex root membership check](ocis-compatibility.md#root-membership-for-planned-endpoints).
 
 ## Graph drive discovery across versions
 

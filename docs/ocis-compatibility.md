@@ -26,7 +26,7 @@ Out of scope (disable via capabilities rather than faking): collaboration/shares
 
 ### ownCloud Web target
 
-The [optional same-origin frontend](owncloud-web.md) serves the unmodified Web 12.3.6 release. The [browser probes](ocis-probe-report.md#owncloud-web-1236) cover asset routing, OIDC login, the personal Space root link, navigation and Web logout.
+The [optional same-origin frontend](owncloud-web.md) serves the unmodified Web 12.3.6 release. The [browser probes](ocis-probe-report.md#owncloud-web-1236) cover asset routing, OIDC login, root, folder and file links, path recovery after a rename, navigation and Web logout.
 
 Support still requires browser acceptance of token refresh, upload/download, folder creation, rename/move/copy/delete, search, authenticated previews and resumable large uploads against a real deployment and Google Drive. Confirm that excluded capabilities can be hidden or skipped during normal Files operations.
 
@@ -155,13 +155,11 @@ Unified single-handler routing (`9.3`):
 
 ### Root membership for planned endpoints
 
-Path-based WebDAV resolves each segment from `ROOT_ID` through direct-child queries. A listing of a resolved directory can reuse that directory's membership for all children returned by the same query. Drive's `parents` filter matches direct children. [Drive directory queries](https://developers.google.com/workspace/drive/api/guides/search-files#search_descendant_folders_and_files_recursively)
+Use the same [published SyncIndex snapshot](webdav-behavior.md#metadata-cache-and-directory-listings) as path-based WebDAV. The index covers the account, so an ID lookup must establish a parent chain to the mounted root before granting access. A missing or broken chain cannot establish membership.
 
-- **Search listings** use Drive for matching and the existing `SyncIndex` snapshot for root membership and DAV path construction. The Worker sends a batch of distinct parent IDs across Drive pages. See the [implemented oCIS file search profile](webdav-behavior.md#ocis-file-search).
-- **Trash listings** request `parents` along with the other candidate metadata in each `files.list` page. Group candidates by immediate parent ID and walk their folder chains to the resolved Drive ID for `ROOT_ID`, sharing Drive metadata and membership results by folder ID across the request.
-- Fetch uncached ancestors in bounded batches when useful. Drive Batch reduces HTTP round trips and counts each inner call separately toward Drive usage limits. Omit candidates whose chains are outside the root or whose membership cannot be established from the available metadata. Propagate transient Drive failures according to the upstream error mapping. [Drive Batch](https://developers.google.com/workspace/drive/api/guides/performance#batch_requests)
-- **Operations addressed by file ID** fetch current metadata for the target and its ancestor folders before returning revision metadata or content, restoring a revision, restoring a trashed item, or permanently deleting it. Trash operations may encounter trashed ancestors, so check the chain through those folders up to `ROOT_ID`. For trash restore, confirm the destination separately through path-based resolution.
-- Trash and revision membership decisions use Drive metadata obtained in the current request.
+- **Search** already batches distinct parent IDs from Drive results and resolves their paths in the index. See the [file search profile](webdav-behavior.md#ocis-file-search).
+- **[Permanent links](webdav-behavior.md#ocis-resource-paths-and-permanent-links)** resolve the target ID and visible ancestor chain in one index snapshot. Revisions should use the same membership check and use Drive for the requested revision metadata, content or write.
+- **Trash** needs an index lookup that permits trashed items and ancestors while still requiring a chain to `ROOT_ID`. Apply it to listings, restores and permanent deletions. Resolve the restore destination separately through ordinary DAV path resolution.
 
 ## 7. TUS upload and recovery
 

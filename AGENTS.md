@@ -7,6 +7,8 @@
 
 ## General Rules
 
+- Use the published `SyncIndex` snapshot to authorize membership under `ROOT_ID` for reads and writes, including lookups by ID. The [snapshot freshness window](docs/webdav-behavior.md#metadata-cache-and-directory-listings) is accepted for this decision. Check that the item is reachable from the mounted root in the index. Do not repeat the ancestor walk against Drive.
+
 ## Index
 
 - [Worker Source Guide](src/AGENTS.md) — Workers runtime constraints, Durable Object registration, and isolate cache boundaries.

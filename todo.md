@@ -77,6 +77,7 @@
 - [ ] **ownCloud Web 12.3.6 原版前端接入与验收**
   - [x] 2026-12-24 使用原版发布包、Chromium 和本地 Worker 完成 OIDC 登录、个人空间发现与子目录浏览。补齐角色、分配和 Graph beta 查询。见[接入探测报告](docs/ocis-probe-report.md#owncloud-web-1236)。
   - [x] 已对照[原版 oCIS 8.2.3](docs/ocis-probe-report.md#graph-drive-discovery-across-versions) 统一 Graph v1.0 和 v1beta1 的空间字段及过滤逻辑。
+  - [x] 实现 [永久链接与路径恢复](docs/ocis-probe-report.md#permanent-links-and-path-recovery)。使用 `SyncIndex` 解析 `/dav/meta/<id>`，原版 Web 已验证目录改名后恢复旧地址、文件和目录永久链接及图片预览刷新。
   - [x] 已通过 [Static Assets 同源部署验证](docs/ocis-probe-report.md#static-assets-on-staging)，覆盖 OIDC 回调、登录、`/f/<spaceId>` 直达、Google Drive 子目录浏览及 Web 退出。
   - [ ] 逐项确认前端能隐藏或跳过未实现能力。
   - [ ] 在真实部署和 Google Drive 上验收 Token 刷新、上传下载、建目录、重命名、移动、复制、删除、搜索、认证预览和大文件断点续传，再更新支持矩阵。
@@ -137,12 +138,12 @@
 ### 后续协议功能
 
 - [ ] **提供 oCIS 个人空间回收站接口**
-  - 为 `/dav/spaces/trash-bin/<spaceId>/` 提供 `PROPFIND` 列表，以及对单项的 `MOVE` 恢复和 `DELETE` 永久删除。列表用 `files.list` 取得候选的 `parents`，按目录去重校验，支持沿已移入回收站的祖先目录继续向上核验。单项操作通过 Drive 实时确认归属 `ROOT_ID` 后调用 `files.update` 或 `files.delete`。恢复时另行校验 `Destination` 和 `Overwrite`，并更新同步索引和缓存。 [归属校验设计](docs/ocis-compatibility.md#root-membership-for-planned-endpoints) · [oCIS 回收站实现](https://github.com/owncloud/reva/blob/1f913eb5c1b8/internal/http/services/owncloud/ocdav/trashbin.go) · [Drive 回收站 API](https://developers.google.com/workspace/drive/api/guides/delete)
+  - 为 `/dav/spaces/trash-bin/<spaceId>/` 提供 `PROPFIND` 列表，以及对单项的 `MOVE` 恢复和 `DELETE` 永久删除。列表和单项操作都通过 `SyncIndex` 快照确认归属 `ROOT_ID`，允许沿已移入回收站的祖先目录向上核验。恢复时另行校验 `Destination` 和 `Overwrite`，并更新同步索引和缓存。 [归属校验设计](docs/ocis-compatibility.md#root-membership-for-planned-endpoints) · [oCIS 回收站实现](https://github.com/owncloud/reva/blob/1f913eb5c1b8/internal/http/services/owncloud/ocdav/trashbin.go) · [Drive 回收站 API](https://developers.google.com/workspace/drive/api/guides/delete)
   - 使用 Drive 返回的 `trashedTime`。缺少真实删除时间时省略删除时间属性，显式请求时对相应属性返回 `404` propstat，并遵循现有 `Prefer: return=minimal` 行为。2026-12-01 在普通 My Drive 实测，文件放入回收站后，`files.get` 和 `files.list` 均省略 `trashedTime`，`modifiedTime` 与原父目录保持不变。目录移入回收站后也未返回 `trashedTime`，其子文件随后可见为 `trashed: true, explicitlyTrashed: false`。
-  - 第一版只提供单项永久删除，清空回收站另行评估。只有接口明确覆盖整个 Drive 回收站时才可用 `files.emptyTrash`。若按 `ROOT_ID` 清空，分页枚举并在请求内按目录去重核验归属，确认后可复用现有 Drive Batch 提交删除，逐项处理成功和失败。 [Drive 批处理](https://developers.google.com/workspace/drive/api/guides/performance#batch_requests)
+  - 第一版只提供单项永久删除，清空回收站另行评估。只有接口明确覆盖整个 Drive 回收站时才可用 `files.emptyTrash`。若按 `ROOT_ID` 清空，分页枚举并通过 `SyncIndex` 批量核验归属，确认后可复用现有 Drive Batch 提交删除，逐项处理成功和失败。 [Drive 批处理](https://developers.google.com/workspace/drive/api/guides/performance#batch_requests)
 
 - [ ] **提供 oCIS 历史版本列表、下载与同步恢复**
-  - 对 `/dav/meta/<fileId>/v/` 提供 `PROPFIND` 列表，版本项支持 `GET` / `HEAD` 下载与查询，以及 `COPY` 恢复。每次按 ID 操作先从 Drive 实时确认文件归属 `ROOT_ID`，仅使用 Drive 仍保留且当前凭据可访问的版本。指定旧版不可读时返回明确错误。 [归属校验设计](docs/ocis-compatibility.md#root-membership-for-planned-endpoints) · [oCIS 版本接口](https://github.com/owncloud/reva/blob/1f913eb5c1b8/internal/http/services/owncloud/ocdav/versions.go) · [Drive 版本管理](https://developers.google.com/workspace/drive/api/guides/manage-revisions)
+  - 对 `/dav/meta/<fileId>/v/` 提供 `PROPFIND` 列表，版本项支持 `GET` / `HEAD` 下载与查询，以及 `COPY` 恢复。按 ID 操作时先通过 `SyncIndex` 快照确认文件归属 `ROOT_ID`，仅使用 Drive 仍保留且当前凭据可访问的版本。指定旧版不可读时返回明确错误。 [归属校验设计](docs/ocis-compatibility.md#root-membership-for-planned-endpoints) · [oCIS 版本接口](https://github.com/owncloud/reva/blob/1f913eb5c1b8/internal/http/services/owncloud/ocdav/versions.go) · [Drive 版本管理](https://developers.google.com/workspace/drive/api/guides/manage-revisions)
   - 在同一个 Worker 请求内，将指定 revision 的内容流式接入 Drive 可续传上传，写回原文件 ID，Drive 确认提交后返回 `204` 并更新缓存和同步索引。已知旧版本长度时，优先验证通过 `FixedLengthStream` 向可续传会话发送一次完整内容的 `PUT`。如需分块，根据实际出站传输与重试成本选择块大小。根据部署实测的吞吐、请求耗时和子请求预算确定第一版上限，在发起写入前拒绝超出预算的恢复。 [Drive 可续传上传](https://developers.google.com/workspace/drive/api/guides/manage-uploads#upload_the_content) · [Workers 限制](https://developers.cloudflare.com/workers/platform/limits/)
 
 - [x] **用 Google Drive 查询适配 oCIS 文件搜索**

@@ -15,11 +15,12 @@ import { CHUNK_PREFIX, handleChunkRequest } from './chunking/handler';
 import { createDriveClient } from './drive/client';
 import { StatusError, errorStatus } from './http';
 import { handleGraphMe, handleGraphMeDrives, handleGraphRoleDefinitions } from './ocis/graph';
+import { handleMeta } from './ocis/meta';
 import { handleOcsCapabilities, handleOcsUser } from './ocis/ocs';
 import { type AuthPrincipal, handleOcisDavOptions, handleStatusPhp } from './ocis/profile';
 import { handleSearchReport } from './ocis/search';
 import { handleSettingsList } from './ocis/settings';
-import { serveWeb } from './ocis/web';
+import { serveWeb, webOriginFor } from './ocis/web';
 import { handleTusCreate, handleTusUpload } from './tus/handler';
 import { handleDelete, handleGet, handleHead, handleLock, handleMkcol, handleOptions } from './webdav/handler';
 import { evaluateIfHeader } from './webdav/if-header';
@@ -129,7 +130,8 @@ function assertDriveConfigured(config: RuntimeConfig): Response | null {
 }
 
 export async function handleRequest(request: Request, env: Env, _ctx?: ExecutionContext): Promise<Response> {
-    const { pathname } = new URL(request.url);
+    const url = new URL(request.url);
+    const { pathname } = url;
     const method = request.method.toUpperCase();
 
     if (pathname === '/robots.txt') return new Response('User-agent: *\nDisallow: /', { status: 200 });
@@ -138,6 +140,8 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
 
     try {
         const config = resolveConfig(env);
+        const webOrigin = env.ASSETS ? webOriginFor(url, config) : undefined;
+        const linkOrigin = env.SYNC_INDEX ? webOrigin : undefined;
 
         if (pathname === '/.well-known/webfinger') {
             return handleWebFinger(request);
@@ -177,7 +181,9 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             const version = pathname.startsWith('/ocs/v1.php/') ? 1 : 2;
             return pathname.endsWith('/user')
                 ? handleOcsUser(request, version, auth)
-                : handleOcsCapabilities(request, version, Boolean(env.SYNC_INDEX), Boolean(env.CHUNK_UPLOADS));
+                : handleOcsCapabilities(request, version, {
+                    search: !!env.SYNC_INDEX, chunks: !!env.CHUNK_UPLOADS, privateLinks: !!linkOrigin,
+                });
         }
         const settingsList = SETTINGS_LISTS.get(pathname);
         if (settingsList) {
@@ -200,6 +206,14 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             if (missingDrive) return missingDrive;
             return await handleGraphMeDrives(request, origin, createDriveClient(config, env));
         }
+        const meta = /^\/dav\/meta(?:\/([^/]+))?\/?$/.exec(pathname);
+        if (meta) {
+            const auth = await authenticateRequest(request, env, config, { preferBearer: true });
+            if (auth instanceof Response) return auth;
+            const missingDrive = assertDriveConfigured(config);
+            if (missingDrive) return missingDrive;
+            return await handleMeta(createDriveClient(config, env), request, meta[1] ?? '');
+        }
         const reportPath = pathname.endsWith('/') ? pathname : pathname + '/';
         const reportSpacePrefix = method === 'REPORT' ? spaceDavPrefix(reportPath) : null;
         if (reportSpacePrefix === reportPath) {
@@ -207,7 +221,7 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             if (auth instanceof Response) return auth;
             const missingDrive = assertDriveConfigured(config);
             if (missingDrive) return missingDrive;
-            return await handleSearchReport(createDriveClient(config, env), request, reportSpacePrefix);
+            return await handleSearchReport(createDriveClient(config, env), request, reportSpacePrefix, linkOrigin);
         }
         if (pathname.startsWith(CHUNK_PREFIX) && env.CHUNK_UPLOADS) {
             const auth = await authenticateRequest(request, env, config, { preferBearer: true });
@@ -218,8 +232,8 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
         }
         const davPrefix = classifyDavPrefix(pathname, config);
         if (!davPrefix) {
-            if (env.ASSETS && (method === 'GET' || method === 'HEAD')) {
-                return await serveWeb(request, env.ASSETS, config);
+            if (method === 'GET' || method === 'HEAD') {
+                return await serveWeb(request, env, config, webOrigin);
             }
             return new Response('404 Not Found', { status: 404 });
         }
@@ -265,10 +279,10 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             case 'OPTIONS':
                 return handleOptions(mount.isTusPath, Boolean(drive.sync));
             case 'REPORT':
-                if (!mount.isTusPath) return await handleSearchReport(drive, request, reportSpacePrefix ?? SPACE_PREFIX);
+                if (!mount.isTusPath) return await handleSearchReport(drive, request, reportSpacePrefix ?? SPACE_PREFIX, linkOrigin);
                 break;
             case 'PROPFIND':
-                return await handlePropfind(drive, request, mount);
+                return await handlePropfind(drive, request, mount, linkOrigin);
             case 'PROPPATCH':
                 return await handleProppatch(drive, request, mount);
             case 'MKCOL':

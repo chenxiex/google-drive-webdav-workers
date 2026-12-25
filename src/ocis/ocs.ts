@@ -18,8 +18,6 @@ const CAPABILITIES_DATA = {
             preferredUploadType: 'sha1',
         },
         files: {
-            privateLinks: false,
-            bigfilechunking: false,
             undelete: false,
             versioning: false,
             favorites: false,
@@ -33,9 +31,6 @@ const CAPABILITIES_DATA = {
                 max_chunk_size: 10485760,
                 http_method_override: '',
             },
-        },
-        dav: {
-            chunking: '',
         },
         files_sharing: {
             api_enabled: false,
@@ -181,14 +176,18 @@ export function handleOcsUser(request: Request, version: OcsVersion, principal: 
     });
 }
 
-export function handleOcsCapabilities(request: Request, version: OcsVersion, supportsSearch: boolean, supportsChunks: boolean): Response {
+export function handleOcsCapabilities(
+    request: Request,
+    version: OcsVersion,
+    features: { search: boolean; chunks: boolean; privateLinks: boolean },
+): Response {
     const { capabilities } = CAPABILITIES_DATA;
-    const caps = supportsChunks ? {
+    const caps = {
         ...capabilities,
-        files: { ...capabilities.files, bigfilechunking: true },
-        dav: { ...capabilities.dav, chunking: '1.0' },
-    } : capabilities;
-    if (!supportsSearch) return ocsResponse(request, version, { ...CAPABILITIES_DATA, capabilities: caps });
+        files: { ...capabilities.files, bigfilechunking: features.chunks, privateLinks: features.privateLinks },
+        dav: { chunking: features.chunks ? '1.0' : '' },
+    };
+    if (!features.search) return ocsResponse(request, version, { ...CAPABILITIES_DATA, capabilities: caps });
     return ocsResponse(request, version, {
         ...CAPABILITIES_DATA,
         capabilities: {

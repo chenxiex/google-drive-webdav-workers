@@ -2,7 +2,7 @@ import { type DriveClient } from '../drive/client';
 import { FOLDER_MIME, SYNC_FILE_FIELDS, type UploadedDriveFile, fileEtag, hasUsableThumbnail } from '../drive/types';
 import { StatusError, errorStatus, escapeXml, formatDavHref } from '../http';
 import { hasHttpPreconditions } from '../http-preconditions';
-import { PERSONAL_SPACE_NAME, personalSpaceId } from '../ocis/profile';
+import { PERSONAL_SPACE_NAME, personalSpaceId, privateLinkPath } from '../ocis/profile';
 import { UPLOAD_FILE_PERM } from '../tus/protocol';
 import { type DavMount, type DavMountKind } from './mount';
 import { checkWritePreconditions } from './preconditions';
@@ -105,7 +105,7 @@ const PROTECTED_DAV_PROPS = new Set([
     'resourcetype', 'supportedlock', 'lockdiscovery', 'quota-used-bytes', 'quota-available-bytes',
 ]);
 const PROTECTED_OC_PROPS = new Set([
-    'id', 'fileid', 'spaceid', 'file-parent', 'name', 'permissions', 'size', 'has-preview',
+    'id', 'fileid', 'spaceid', 'file-parent', 'name', 'permissions', 'size', 'has-preview', 'privatelink', 'meta-path-for-user',
 ]);
 
 function isNativeProperty(property: DavProperty): boolean {
@@ -119,7 +119,7 @@ function isProtectedProperty(property: DavProperty): boolean {
         || (property.namespace === OC_NAMESPACE && PROTECTED_OC_PROPS.has(property.name));
 }
 
-function parsePropfindDepth(request: Request): '0' | '1' | Response {
+export function parsePropfindDepth(request: Request): '0' | '1' | Response {
     const raw = request.headers.get('Depth');
     if (raw === null) return '1';
     const normalized = raw.trim().toLowerCase();
@@ -215,6 +215,7 @@ export function davProperties(
     options: {
         mountKind: DavMountKind;
         spaceId: string;
+        webOrigin?: string;
         isRoot: boolean;
         quota?: { used: string; available?: string };
         folderEtagOverride?: string;
@@ -253,12 +254,16 @@ export function davProperties(
         if (file[name] !== undefined) add(name, file[name], DRIVE_NAMESPACE);
     }
     for (const [key, property] of readDeadProperties(file.appProperties)) {
+        if (isProtectedProperty(property)) continue;
         if (property.removed) result.delete(key);
         else result.set(key, property);
     }
     if (typeof file.id === 'string' && file.id) {
         add('id', file.id, OC_NAMESPACE);
         add('fileid', file.id, OC_NAMESPACE);
+        if (options.webOrigin) {
+            add('privatelink', options.webOrigin + privateLinkPath(options.spaceId, options.isRoot ? undefined : file.id), OC_NAMESPACE);
+        }
     }
     add('spaceid', options.spaceId, OC_NAMESPACE);
     if (!options.isRoot && Array.isArray(file.parents) && typeof file.parents[0] === 'string' && file.parents[0]) {
@@ -278,7 +283,7 @@ export function davProperties(
     return result;
 }
 
-export async function handlePropfind(drive: DriveClient, request: Request, mount: DavMount): Promise<Response> {
+export async function handlePropfind(drive: DriveClient, request: Request, mount: DavMount, webOrigin?: string): Promise<Response> {
     const selection = parseFind(await readPropertyBody(request));
     const depth = parsePropfindDepth(request);
     if (depth instanceof Response) return depth;
@@ -311,6 +316,7 @@ export async function handlePropfind(drive: DriveClient, request: Request, mount
         const properties = davProperties(file, {
             mountKind: mount.kind,
             spaceId,
+            webOrigin,
             isRoot: index === 0 && fpath === '/',
             quota: index === 0 ? quota : undefined,
             folderEtagOverride: folderEtags?.get(file.id),

@@ -667,12 +667,21 @@ export class SyncIndex extends DurableObject<Env> {
         return true;
     }
 
-    private visibleBelowRoot(id: string, rootId: string): ItemRow | undefined {
+    private visibleBelowRoot(id: string, rootId: string, reversePath?: string[]): ItemRow | undefined {
         const target = this.item(id);
         let row = target;
         const seen = new Set<string>();
         while (row && !seen.has(row.id) && !row.trashed && !row.explicitly_trashed) {
             if (row.id === rootId) return target;
+            if (reversePath) {
+                // A name-based follow-up request could open a different sibling.
+                const duplicate = this.ctx.storage.sql.exec(`
+                    SELECT 1 FROM path_items WHERE parent_id = ? AND name = ? AND id <> ?
+                    AND trashed = 0 AND explicitly_trashed = 0 LIMIT 1
+                `, row.parent_id, row.name, row.id).next();
+                if (!duplicate.done) return undefined;
+                reversePath.push(row.name);
+            }
             seen.add(row.id);
             row = this.item(row.parent_id);
             if (row?.mime_type !== FOLDER_MIME) return undefined;
@@ -750,6 +759,13 @@ export class SyncIndex extends DurableObject<Env> {
         const generations: Record<string, number> = Object.create(null);
         if (path === '/poll') return Response.json(snapshot);
         if (path === '/parent-paths') return Response.json({ ...snapshot, ...this.parentPaths(body.ids ?? [], root, state.mountId) });
+        if (path === '/path-by-id') {
+            const id = body.id === state.mountId ? rootId : body.id;
+            const segments: string[] = [];
+            const item = this.visibleBelowRoot(id ?? '', rootId, segments);
+            const resource = item ? { segments: segments.reverse(), folder: item.mime_type === FOLDER_MIME } : null;
+            return Response.json({ ...snapshot, resource });
+        }
         if (path === '/copy-subtree') {
             const folder = this.visibleBelowRoot(body.id ?? '', rootId);
             if (!folder || folder.mime_type !== FOLDER_MIME) {
@@ -826,7 +842,7 @@ export class SyncIndex extends DurableObject<Env> {
             await this.schedule();
             return Response.json({});
         }
-        if (!['/poll', '/resolve', '/generations', '/directory', '/copy-subtree', '/parent-paths'].includes(path)) return new Response(null, { status: 404 });
+        if (!['/poll', '/resolve', '/generations', '/directory', '/copy-subtree', '/parent-paths', '/path-by-id'].includes(path)) return new Response(null, { status: 404 });
         const response = this.read(path, body);
         await this.schedule();
         return response;

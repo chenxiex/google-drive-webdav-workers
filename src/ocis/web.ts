@@ -50,8 +50,8 @@ export async function serveWeb(request: Request, env: Env, config: RuntimeConfig
                 response_type: 'code',
                 scope: 'openid profile email offline_access',
             },
-            options: {},
-            apps: ['files', 'preview', 'pdf-viewer'],
+            options: { disabledExtensions: ['com.github.owncloud.web.files.sidebar-panel.activities'] },
+            apps: ['files', 'preview', 'pdf-viewer', ...(env.SYNC_INDEX ? ['search'] : [])],
         };
         return new Response(request.method === 'HEAD' ? null : JSON.stringify(body), {
             headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },

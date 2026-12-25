@@ -6,7 +6,7 @@ The initial probes on 2026-11-16 and 2026-11-17 used a local **oCIS 8.2.3** serv
 
 **2026-12-24 · Local browser probe passed.** Chromium 141.0.7390.37 opened the personal Space, clicked `ProbeFolder` and displayed its child `probe.png`. The [probe](../test/e2e/owncloud-web.e2e.test.ts) used the unmodified [12.3.6 release archive](https://github.com/owncloud/web/releases/tag/v12.3.6) and its OIDC callback page. The loopback HTTPS server now forwards the entire browser session to Miniflare, including the Worker’s Static Assets binding. The probe starts at the personal Space link and ends at the logout page. The test supplied a signed Access assertion on the authorization route, a test Access JWKS and MockDrive. The Worker handled the authorization code, PKCE exchange, Bearer authentication, Graph and DAV requests.
 
-The Worker serves `/config.json` with the loopback origin for both `server` and `openIdConnect.authority`, the bundled ownCloud theme, `options: {}`, apps `files`, `preview` and `pdf-viewer`, client ID `web`, response type `code` and scopes `openid profile email offline_access`. Omitting `options` triggered “Missing or invalid config”. The runner pins the browser locale to `en-US` because the host default `en-US@posix` caused a Collator error after DAV returned the directory.
+The Worker serves `/config.json` with the loopback origin for both `server` and `openIdConnect.authority`, the bundled ownCloud theme, a list of disabled extensions in `options`, apps `files`, `preview`, `pdf-viewer` and (with SyncIndex) `search`, client ID `web`, response type `code` and scopes `openid profile email offline_access`. Omitting `options` triggered “Missing or invalid config”. The runner pins the browser locale to `en-US` because the host default `en-US@posix` caused a Collator error after DAV returned the directory.
 
 | Browser request | Final result and observed dependency |
 | --- | --- |
@@ -18,6 +18,34 @@ The Worker serves `/config.json` with the loopback origin for both `server` and 
 | PROPFIND `/dav/spaces/personal%24root` and `/dav/spaces/personal%24root/ProbeFolder` | Both returned 207. The nested file appeared after clicking the folder. |
 
 [Local reproduction instructions](../test/e2e/AGENTS.md#local-owncloud-web). The [permanent link probe](#permanent-links-and-path-recovery) uses a PNG with a thumbnail to exercise Preview.
+
+### Playwright Files acceptance
+
+**2026-12-25 · Web 12.3.6 on desktop Chromium.** [Run the local suite](../test/e2e/AGENTS.md#local-owncloud-web) with Miniflare, the actual Worker and SQLite Durable Objects, a test Access issuer and MockDrive. Each case opens a fresh browser context. No Android device is needed.
+
+| Journey | Observations |
+| --- | --- |
+| Session renewal | Advancing Chromium’s clock past the advertised access token lifetime triggered a refresh grant. The Worker returned 200 with a new access token. A subsequent PROPFIND used the replacement token and returned 207. The server clock stayed unchanged. |
+| Create, upload and download | Files created a directory and uploaded a text file and an empty file. Browser downloads matched the fixture bytes. Selecting Replace for a same-name upload changed the downloaded bytes. Rename in the current directory succeeded. |
+| Resumable upload | Playwright interrupted the second PATCH of a 24 MiB + 3 byte upload. Web used HEAD to recover the acknowledged offset and completed the same session with one POST overall. The downloaded bytes matched after a reload. The interruption was transient and the tab stayed open during upload. |
+| Previews | From the normal folder listing, the authenticated image request returned 200 and the browser decoded the PNG. The authenticated PDF download matched the source bytes and opened a blob in the native PDF viewer object. Rendering inside the browser's PDF plug-in was not inspected. |
+| Search | Loading the bundled Search app exposed the search field. Web sent REPORT and displayed the matching PDF on the results page. The fixture supplies search candidates at the outbound Drive HTTP boundary. Opening a result fails as described below. |
+| Capability visibility | The file menu omitted sharing, history and favorites. The toolbar omitted notifications. The Activities panel still requested an unsupported Graph endpoint and received 404. Disabling its sidebar extension removed the entry in a second browser run. |
+
+#### Known Web file ID limitations
+
+Use a folder in the personal Space containing a file and a destination subfolder. The following actions were reproduced separately with the original Web release and the current bare Drive IDs. They remain open acceptance items.
+
+| UI action | Observed failure |
+| --- | --- |
+| Copy a file, enter the subfolder, choose Paste here | COPY omitted the Space ID from the source URL and returned 404. |
+| Cut a file and paste in the same subfolder | Web treated the move as cross-Space and offered to copy instead. It sent no MOVE. |
+| Delete a file | DELETE omitted the Space ID and returned 404. |
+| Search for the PDF and open the matching result | PROPFIND omitted the Space ID and returned 404. The bare ID lookup on `/dav/meta` succeeded, but Web retried the same incomplete path. |
+
+Web [derives storageId from oc:fileid](https://github.com/owncloud/web/blob/v12.3.6/packages/web-client/src/helpers/resource/functions.ts#L83) by taking the prefix before `!`. A bare ID yields an empty storage ID. [Paste](https://github.com/owncloud/web/blob/v12.3.6/packages/web-pkg/src/composables/actions/files/useFileActionsPaste.ts#L127) uses it to [find the source Space](https://github.com/owncloud/web/blob/v12.3.6/packages/web-pkg/src/composables/spaces/useGetMatchingSpace.ts#L24). A qualified permanent link solves direct navigation only. The Worker continues to return the existing DAV IDs and reject paths missing the Space ID.
+
+**Live status.** The staging run stopped during sandbox creation because Google rejected the configured Drive refresh token with `invalid_grant`. No Web file operations ran against Google Drive in this round. The temporary deployment was deleted. See the [live Playwright procedure](../test/e2e/AGENTS.md#live-owncloud-web).
 
 ### Static Assets on staging
 

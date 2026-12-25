@@ -28,6 +28,8 @@ Out of scope (disable via capabilities rather than faking): collaboration/shares
 
 The [optional same-origin frontend](owncloud-web.md) serves the unmodified Web 12.3.6 release. The [browser probes](ocis-probe-report.md#owncloud-web-1236) cover asset routing, OIDC login, root, folder and file links, path recovery after a rename, navigation and Web logout.
 
+[Desktop Playwright tests](ocis-probe-report.md#playwright-files-acceptance) cover local session renewal, uploads, downloads, overwrite, folder creation, rename, authenticated previews, search listings and interrupted uploads. [Copy, cut and paste, deletion and opening search results](ocis-probe-report.md#known-web-file-id-limitations) remain blocked with bare DAV IDs.
+
 Support still requires browser acceptance of token refresh, upload/download, folder creation, rename/move/copy/delete, search, authenticated previews and resumable large uploads against a real deployment and Google Drive. Confirm that excluded capabilities can be hidden or skipped during normal Files operations.
 
 ## 2. Architecture and dependencies

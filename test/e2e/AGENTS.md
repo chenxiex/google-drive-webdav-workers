@@ -36,7 +36,19 @@ pnpm run web:prepare
 OWNCLOUD_WEB_DIST=dist/web pnpm test:e2e test/e2e/owncloud-web.e2e.test.ts --reporter=verbose
 ```
 
-The [browser probe](../../docs/ocis-probe-report.md#owncloud-web-1236) starts at the personal Space link, opens a folder, renames it through DAV, recovers its old URL, follows the saved file and folder links, checks image preview and logs out. It runs on loopback with ephemeral keys, Miniflare Static Assets and MockDrive. It needs no staging credentials. Keep callback URLs, headers and request bodies out of logs. The test skips when `OWNCLOUD_WEB_DIST` is unset.
+The [Playwright suite](../../docs/ocis-probe-report.md#playwright-files-acceptance) uses desktop Chromium on loopback with ephemeral keys, Miniflare Static Assets and MockDrive. It needs no Android device or staging credentials. It skips when `OWNCLOUD_WEB_DIST` is unset. The test advances the browser clock for token renewal and interrupts one PATCH to verify TUS recovery. It supplies a synthetic Drive search page at the outbound HTTP boundary. Keep callback URLs, headers and request bodies out of logs.
+
+### Live ownCloud Web
+
+Deploy [staging](#staging-worker-workflow) with the Web assets, a dedicated Drive sandbox and Basic credentials for the fixture. Install the Playwright browser as above. The test uses the deployed bundle. Each browser context starts inside the suite’s temporary directory, which the fixture moves to Trash after the run.
+
+```bash
+LIVE_OWNCLOUD_WEB=1 LIVE_WEBDAV_URL=https://<staging-host> pnpm test:e2e test/e2e/owncloud-web-live.e2e.test.ts
+```
+
+- For a full login and token renewal check, set `LIVE_WEB_STORAGE_STATE` to a private Playwright storage state file with a valid Cloudflare Access application cookie for that staging origin. Keep it outside the repository or in a gitignored `.dev.vars*` file. The test imports only cookies so Web initiates a fresh OIDC exchange.
+- Without saved cookies, Playwright runs the OIDC exchange in an isolated Miniflare instance. It authenticates same-origin file API requests to staging using the fixture's Basic credentials. This mode exercises the file operations and excludes deployed OIDC from the results. The staging Worker uses its normal authentication configuration.
+- [Known file ID limitations](../../docs/ocis-probe-report.md#known-web-file-id-limitations) still require separate verification. Tear down staging immediately after the run.
 
 ### Live ownCloud Android
 

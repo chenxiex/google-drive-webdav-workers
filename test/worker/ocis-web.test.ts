@@ -16,13 +16,16 @@ function webBindings(overrides: Partial<Env> = {}) {
     return { bindings, fetch };
 }
 
-it('serves only public same-origin settings from the Web configuration', async () => {
-    const { bindings } = webBindings();
+it.each([
+    ['with search', {}, ['files', 'preview', 'pdf-viewer', 'search']],
+    ['without a sync index', { SYNC_INDEX: undefined }, ['files', 'preview', 'pdf-viewer']],
+] as const)('serves public same-origin Web configuration %s', async (_label, overrides, apps) => {
+    const { bindings } = webBindings(overrides);
     const response = await invokeWorker(bindings, '/config.json');
     expect(response.headers.get('Cache-Control')).toBe('no-store');
     expect(await response.json()).toEqual({
-        options: {},
-        apps: ['files', 'preview', 'pdf-viewer'],
+        options: { disabledExtensions: ['com.github.owncloud.web.files.sidebar-panel.activities'] },
+        apps,
         server: ORIGIN,
         theme: ORIGIN + '/themes/owncloud/theme.json',
         openIdConnect: {

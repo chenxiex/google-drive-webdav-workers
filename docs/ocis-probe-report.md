@@ -47,7 +47,22 @@ The Worker serves `/config.json` with the loopback origin for both `server` and 
 
 Known storage differences remain. Overwriting COPY retained the destination ID on the reference server. The Worker [stages a new copy](webdav-behavior.md#move--copy-replacement) and returns the new ID. Moving a folder into its descendant returned 409 on the reference and 403 in the Worker. Folder GET returned an empty 200 on the reference and returns 405 in the Worker.
 
-**Live status.** The staging run stopped during sandbox creation because Google rejected the configured Drive refresh token with `invalid_grant`. No Web file operations ran against Google Drive in this round. The temporary deployment was deleted. See the [live Playwright procedure](../test/e2e/AGENTS.md#live-owncloud-web).
+### Live Playwright file operations
+
+**2026-12-29 · ownCloud Web 12.3.6, desktop Chromium, Cloudflare staging and Google Drive.** All three [live cases](../test/e2e/owncloud-web-live.e2e.test.ts) passed with deployed OIDC, the Worker’s SQLite Durable Objects and a dedicated Drive root. Each fresh browser context followed the sandbox folder’s DAV permanent link. The fixture moved the sandbox to Trash and the staging deployment was deleted. No Android device was used.
+
+**Authentication.** An initial file API run used Basic authentication and a local issuer. The final [headless login procedure](../test/e2e/AGENTS.md#live-owncloud-web) used `cloudflared` to log a user in to the Access application protecting only `/oauth/authorize`. Playwright forwarded the Access token only to that endpoint. Web exchanged the authorization code at the deployed Worker and used its Bearer tokens for file operations. Basic credentials were limited to fixture setup and cleanup. A second CLI login reused the cached session without a browser prompt.
+
+The file management case advanced only Chromium’s clock past the access token’s declared lifetime. The deployed token endpoint returned 200 for a refresh grant and supplied a different access token. Web then used that token for a PROPFIND that returned 207. This verifies Worker OIDC renewal within an active Access session. Access session expiry and reauthentication were outside this run.
+
+| Files operation | Live evidence |
+| --- | --- |
+| Create, upload, download and overwrite | The browser created a directory and uploaded a text file and an empty file. Both downloads matched. The Replace action produced the expected replacement bytes. |
+| Rename, copy, move and delete | Web renamed the file, copied it to the new directory and downloaded the copy with matching bytes. Cutting and pasting the empty file moved it out of the source. Deleting the copy returned 204 and it stayed absent after reload. |
+| Preview and search | Chromium decoded the authenticated PNG preview. The PDF opened from the listing and again from the search results. Both downloads matched the source bytes and the viewer object appeared. PDF page rendering was outside this check. |
+| Upload recovery | A simulated connection reset interrupted the second PATCH of a 24 MiB + 3 byte file. Web used HEAD to recover the previous offset, resumed the same TUS session with one POST overall, and downloaded identical bytes after a reload. The tab remained open during recovery. |
+
+**Search timing.** Submitting immediately after filling the search box sometimes left the list showing no results. One run issued a list request with limit 200 followed by a suggestion request with limit 8. Only the latter completed, returning 207 with both matching files. Waiting for visible suggestions before pressing Enter allowed the full results page to load and the PDF to open. The test follows that sequence. Rapid submission remains a limitation of this browser workflow.
 
 ### Static Assets on staging
 
@@ -237,6 +252,25 @@ On 2026-12-24 the installed ownCloud app on the PFVM10 (Android 12) signed in to
 - Separate Basic-authenticated GETs to both Graph drive collections returned 200. Each returned the expected alias, the same-origin `/f/<spaceId>` URL and matching drive and root IDs. The beta request came from the fixture. Android used v1.0.
 
 The operator drove the app through Mobile MCP. This focused regression did not repeat the large upload or background camera suites. The fixture moved the sandbox to Trash, the phone returned to the login screen after removal of the temporary account, and the staging Worker was deleted.
+
+### Android regression with composite IDs
+
+**2026-12-29 · PFVM10, Android 12, ownCloud 5.0.0 release `cfaaa3151`.** The phone signed in to an isolated staging deployment through Cloudflare Access. The [three regular device tests](../test/e2e/owncloud-android.e2e.test.ts) passed in 286 seconds against a real Google Drive test folder.
+
+- The Android share picker accepted text via `ACTION_SEND` and uploaded it into a personal Space subfolder. A separate WebDAV GET matched the submitted text.
+- Sharing a 12 MiB MediaStore file through ownCloud produced a download with the expected length and the same SHA-256 as the phone copy.
+- The app created a folder and opened `Android 你好 #1.txt`. It displayed the expected text both before and after a same-length WebDAV overwrite. This case allows the [previously observed reopen](#owncloud-android-500-on-android-12-2026-12-18).
+
+A separate Mobile MCP run checked the [new ID model](webdav-behavior.md#ocis-resource-paths-and-permanent-links) through the app and independent authenticated DAV requests. The account survived an app restart. Graph returned one personal Space with matching drive and root IDs. The app displayed the four-color PNG and opened the text fixture. A thumbnail GET by resource ID returned 200 with an image content type and the original PNG download matched the fixture bytes.
+
+| Phone action | Independent check |
+| --- | --- |
+| Rename the downloaded text file | The resource ID stayed the same. Direct ID GET returned the expected content and `OC-FileID`. Meta returned the renamed path. |
+| Copy into a new folder | The copy had a distinct ID and the destination folder’s `oc:fileid` as its `oc:file-parent`. Both the phone and direct ID GET returned the original text. |
+| Move the original into another folder | The original ID was preserved, its parent and meta path changed, and HEAD on its old path returned 404. The phone reopened the moved file. |
+| Delete the nonempty copy folder | The folder disappeared after refresh. HEAD on its path and GET on the copied file's ID both returned 404. |
+
+Both sandbox folders were moved to Trash. The phone showed an empty file list after refresh. The temporary account was removed and the staging Worker was deleted. This run did not repeat the 105 MiB case, background camera uploads or long-session renewal.
 
 ### Android background transfers and token refresh (2026-12-23)
 

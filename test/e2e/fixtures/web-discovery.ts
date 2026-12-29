@@ -53,7 +53,7 @@ export async function exerciseWebDiscovery(page: Page, folderName: string): Prom
     await page.goto(directory);
     await page.getByRole('link', { name: pngName, exact: true }).waitFor();
     const previewResponse = page.waitForResponse(response => response.request().method() === 'GET'
-        && new URL(response.url()).pathname.endsWith('/' + pngName));
+        && new URL(response.url()).pathname.endsWith('/' + pngName) && new URL(response.url()).searchParams.get('preview') === '1');
     await page.getByRole('link', { name: pngName, exact: true }).click();
     const preview = await previewResponse;
     expect(preview.status()).toBe(200);
@@ -66,12 +66,17 @@ export async function exerciseWebDiscovery(page: Page, folderName: string): Prom
     }, pngName);
     await page.goto(directory);
 
+    await page.getByRole('link', { name: pdfName, exact: true }).waitFor();
     const search = page.getByRole('combobox', { name: 'Enter search term' });
-    const reportResponse = page.waitForResponse(response => response.request().method() === 'REPORT'
-        && new URL(response.url()).pathname === '/dav/spaces');
+    // The suggestions and the full results list share a restartable search task.
+    // Wait until Web has rendered the suggestions before submitting the query.
     await search.fill(term);
-    await search.press('Enter');
-    const report = await reportResponse;
+    await page.locator('#files-global-search-options .preview').first().waitFor({ state: 'visible' });
+    const [report] = await Promise.all([
+        page.waitForResponse(response => response.request().method() === 'REPORT'
+            && new URL(response.url()).pathname === '/dav/spaces'),
+        search.press('Enter'),
+    ]);
     expect(report.status()).toBe(207);
     expect(report.request().headers().authorization).toBeTruthy();
     await page.waitForURL(url => url.hash.startsWith('#/files/search/list'));

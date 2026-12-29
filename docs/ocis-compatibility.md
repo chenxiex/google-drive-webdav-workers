@@ -1,6 +1,6 @@
 # oCIS-compatible personal-drive profile (design)
 
-**ownCloud Android 5.0.0 is supported for one personal Space.** [Android acceptance](#owncloud-android-support) was completed on 2026-12-24. Desktop 7.1.1 still awaits end-to-end sync verification on Linux and Windows. ownCloud Web 12.3.6 passed [staging login, browsing and logout](ocis-probe-report.md#static-assets-on-staging). Full acceptance is pending.
+**ownCloud Android 5.0.0 is supported for one personal Space.** [Android acceptance](#owncloud-android-support) was completed on 2026-12-24. Desktop 7.1.1 still awaits end-to-end sync verification on Linux and Windows. ownCloud Web 12.3.6 passed [staging file operations and OIDC renewal](ocis-probe-report.md#live-playwright-file-operations). [Full acceptance](#owncloud-web-target) is pending.
 
 - Probe evidence and gaps: [probe report](ocis-probe-report.md)
 - Verified client source contracts & fixtures: [client contracts](ocis-client-contracts.json)
@@ -18,7 +18,7 @@ Out of scope (disable via capabilities rather than faking): collaboration/shares
 
 ### ownCloud Android support
 
-**Supported and verified on Android 12 (PFVM10).** Sign in with the Worker's HTTPS origin using Cloudflare Access and OIDC. Keep the `owncloud-android` preset if you override `OIDC_CLIENTS`. The [device tests](ocis-probe-report.md#owncloud-android-500-on-android-12-2026-12-18) covered sign-in and token refresh, browsing, downloads, file operations, previews, incoming Android shares and uploads to the personal Space. Project Spaces and sharing with other users are outside this profile.
+**Supported and verified on Android 12 (PFVM10).** Sign in with the Worker's HTTPS origin using Cloudflare Access and OIDC. Keep the `owncloud-android` preset if you override `OIDC_CLIENTS`. The [device tests](ocis-probe-report.md#owncloud-android-500-on-android-12-2026-12-18) covered sign-in and token refresh, browsing, downloads, file operations, previews, incoming Android shares and uploads to the personal Space. The [December 29 regression](ocis-probe-report.md#android-regression-with-composite-ids) verified composite IDs through rename, copy, move and deletion on the phone. Project Spaces and sharing with other users are outside this profile.
 
 - Keep `CHUNK_UPLOADS` enabled for [sequential large uploads](webdav-behavior.md#owncloud-chunking-ng). The phone created a 105 MiB file. A separate live HTTP test verified a 105 MiB replacement. Chunked replacement assigns a new Drive ID and moves the previous file and its revisions to Trash.
 - After an interrupted upload, retrying from the app's failed list can restart at the first part. If updated text opens in an empty view during sync, return to the folder and reopen the file.
@@ -30,7 +30,7 @@ The [optional same-origin frontend](owncloud-web.md) serves the unmodified Web 1
 
 [Desktop Playwright tests](ocis-probe-report.md#playwright-files-acceptance) cover local session renewal, uploads, downloads, overwrite, folder creation, rename, authenticated previews, search listings and interrupted uploads. [Copy, cut and paste, deletion and opening search results](ocis-probe-report.md#composite-resource-ids) passed locally after the change to composite IDs.
 
-Support still requires browser acceptance of token refresh, upload/download, folder creation, rename/move/copy/delete, search, authenticated previews and resumable large uploads against a real deployment and Google Drive. Confirm that excluded capabilities can be hidden or skipped during normal Files operations.
+[Live file operations and OIDC renewal](ocis-probe-report.md#live-playwright-file-operations) passed on Cloudflare staging with a Cloudflare Access user session, Worker-issued Bearer tokens and Google Drive. Search results opened after the suggestions appeared. Rapid submission can show an empty list. The remaining review covers the visibility of excluded capabilities during normal Files operations.
 
 ## 2. Architecture and dependencies
 

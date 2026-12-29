@@ -7,7 +7,7 @@ import { generateRsaPair } from '../../support/rsa';
 const team = 'https://web-test.cloudflareaccess.com';
 
 /** Issue credentials only inside Miniflare, using ephemeral Access and OIDC keys. */
-export async function startWebIssuer(outbound?: (request: Request) => Promise<Response>, assets?: string) {
+export async function startWebIssuer(outbound: (request: Request) => Promise<Response>, assets: string) {
     const [access, worker] = await Promise.all([generateRsaPair(), generateRsaPair()]);
     const now = Math.floor(Date.now() / 1000);
     const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -19,8 +19,7 @@ export async function startWebIssuer(outbound?: (request: Request) => Promise<Re
         if (request.url === team + '/cdn-cgi/access/certs') {
             return Response.json({ keys: [{ ...access.publicJwk, ...header, use: 'sig' }] });
         }
-        if (outbound) return outbound(request);
-        throw new Error('Unexpected outbound request from the local OIDC issuer');
+        return outbound(request);
     }, {
         CF_ACCESS_TEAM_DOMAIN: team, CF_ACCESS_AUD: claims.aud,
         OIDC_SIGNING_KEY: worker.pkcs8Pem, OIDC_SIGNING_KID: 'worker',

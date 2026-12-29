@@ -40,15 +40,17 @@ The [Playwright suite](../../docs/ocis-probe-report.md#playwright-files-acceptan
 
 ### Live ownCloud Web
 
-Deploy [staging](#staging-worker-workflow) with the Web assets, a dedicated Drive sandbox and Basic credentials for the fixture. Install the Playwright browser as above. The test uses the deployed bundle. Each browser context starts inside the suite’s temporary directory, which the fixture moves to Trash after the run.
+Deploy [staging](#staging-worker-workflow) with Web assets, a dedicated Drive sandbox and Cloudflare Access protecting `/oauth/authorize`. Install the Playwright browser as above. The [Dev Container](../../.devcontainer/devcontainer.json) includes `cloudflared` after rebuild. Elsewhere, [install the CLI](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) on the test host.
 
 ```bash
-LIVE_OWNCLOUD_WEB=1 LIVE_WEBDAV_URL=https://<staging-host> pnpm test:e2e test/e2e/owncloud-web-live.e2e.test.ts
+LIVE_OWNCLOUD_WEB=1 LIVE_WEBDAV_URL='https://<staging-host>' pnpm test:e2e test/e2e/owncloud-web-live.e2e.test.ts
 ```
 
-- For a full login and token renewal check, set `LIVE_WEB_STORAGE_STATE` to a private Playwright storage state file with a valid Cloudflare Access application cookie for that staging origin. Keep it outside the repository or in a gitignored `.dev.vars*` file. The test imports only cookies so Web initiates a fresh OIDC exchange.
-- Without saved cookies, Playwright runs the OIDC exchange in an isolated Miniflare instance. It authenticates same-origin file API requests to staging using the fixture's Basic credentials. This mode exercises the file operations and excludes deployed OIDC from the results. The staging Worker uses its normal authentication configuration.
-- Both suites cover [clipboard actions, deletion and opening search results](../../docs/ocis-probe-report.md#composite-resource-ids). Tear down staging immediately after the run.
+1. The [Access fixture](fixtures/cloudflare-access.ts) runs [cloudflared access login](https://developers.cloudflare.com/cloudflare-one/tutorials/cli/) for the protected path. A valid cached session is reused. If prompted, leave the test running and open the link in the indicated `.dev.vars.web-login-*.txt` file in your browser. Sign in through Access. The file is private, ignored by Git and removed when login finishes. If the process is forcibly stopped, delete the temporary file. Keep its contents and the CLI's token cache private.
+2. Playwright sends the Access user token only to the staging origin's `GET /oauth/authorize`. Each fresh browser context uses Web's OIDC flow and the deployed Worker's Bearer tokens. The file management case advances Chromium's clock and checks that Web uses a refreshed token on the next DAV request. Basic credentials are used only by the sandbox fixture for setup and cleanup.
+3. Each context opens the temporary directory via its DAV permanent link. The fixture moves it to Trash after the run. The [live report](../../docs/ocis-probe-report.md#live-playwright-file-operations) explains why the search test waits for visible suggestions. Tear down staging immediately after verification.
+
+If a recently recreated staging hostname fails to resolve, check DNS from inside the container. A cached negative answer can outlive the TTL of the new address records. Keep the deployment in place until the resolver sees the new address.
 
 ### Live ownCloud Android
 
@@ -142,6 +144,7 @@ pnpm exec wrangler delete -c wrangler.staging.jsonc --force
 | `LIVE_TUS_MB` | `12` | Total TUS multi-chunk upload size in MiB |
 | `LIVE_TUS_CHUNK_MB` | `4` | Per-`PATCH` TUS chunk size in MiB |
 | `RCLONE_BIN` | Required for selected rclone suites | Path to an exact rclone `v1.76.0` binary |
+| `LIVE_OWNCLOUD_WEB` | unset (`1` to enable) | Run desktop Chromium with cloudflared user login against staging |
 | `LIVE_OWNCLOUD_ANDROID` | unset (`1` to enable) | Run the installed Android app against the live sandbox |
 | `LIVE_ANDROID_CAMERA_DIR` | unset (camera case skipped) | Dedicated local directory name under DCIM for `test:e2e:slow`, using letters, digits, hyphens or underscores |
 | `LIVE_ANDROID_CAMERA_TARGET` | Required for the camera case | Dedicated top-level staging folder name with the same character restrictions |

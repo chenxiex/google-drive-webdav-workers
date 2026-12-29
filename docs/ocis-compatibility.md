@@ -1,6 +1,6 @@
 # oCIS-compatible personal-drive profile (design)
 
-**ownCloud Android 5.0.0 is supported for one personal Space.** [Android acceptance](#owncloud-android-support) was completed on 2026-12-24. Desktop 7.1.1 still awaits end-to-end sync verification on Linux and Windows. ownCloud Web 12.3.6 passed [staging file operations and OIDC renewal](ocis-probe-report.md#live-playwright-file-operations). [Full acceptance](#owncloud-web-target) is pending.
+**ownCloud Android 5.0.0 is supported for one personal Space.** [Android acceptance](#owncloud-android-support) was completed on 2026-12-24. Desktop 7.1.1 still awaits end-to-end sync verification on Linux and Windows. [ownCloud Web 12.3.6](#owncloud-web-target) is supported for Files in one personal Space.
 
 - Probe evidence and gaps: [probe report](ocis-probe-report.md)
 - Verified client source contracts & fixtures: [client contracts](ocis-client-contracts.json)
@@ -26,11 +26,13 @@ Out of scope (disable via capabilities rather than faking): collaboration/shares
 
 ### ownCloud Web target
 
-The [optional same-origin frontend](owncloud-web.md) serves the unmodified Web 12.3.6 release. The [browser probes](ocis-probe-report.md#owncloud-web-1236) cover asset routing, OIDC login, root, folder and file links, path recovery after a rename, navigation and Web logout.
+**Files acceptance completed on 2026-12-29.** The [optional same-origin frontend](owncloud-web.md) serves the unmodified Web 12.3.6 release. The [browser probes](ocis-probe-report.md#owncloud-web-1236) cover asset routing, OIDC login, root, folder and file links, path recovery after a rename, navigation and Web logout.
 
 [Desktop Playwright tests](ocis-probe-report.md#playwright-files-acceptance) cover local session renewal, uploads, downloads, overwrite, folder creation, rename, authenticated previews, search listings and interrupted uploads. [Copy, cut and paste, deletion and opening search results](ocis-probe-report.md#composite-resource-ids) passed locally after the change to composite IDs.
 
-[Live file operations and OIDC renewal](ocis-probe-report.md#live-playwright-file-operations) passed on Cloudflare staging with a Cloudflare Access user session, Worker-issued Bearer tokens and Google Drive. Search results opened after the suggestions appeared. Rapid submission can show an empty list. The remaining review covers the visibility of excluded capabilities during normal Files operations.
+[Live file operations and OIDC renewal](ocis-probe-report.md#live-playwright-file-operations) passed on Cloudflare staging with a Cloudflare Access user session, Worker-issued Bearer tokens and Google Drive. The [Files capability review](ocis-probe-report.md#files-capability-review) covered navigation, menus, sidebars and previews. Downloads are limited to one file at a time. Server-side account preference changes are outside the Files profile.
+
+Wait for search suggestions before pressing Enter. [Rapid submission](ocis-probe-report.md#search-timing-on-the-reference-server) can leave the results page empty on both the Worker and oCIS 8.2.3.
 
 ## 2. Architecture and dependencies
 
@@ -84,7 +86,7 @@ Security and token simplifications:
 
 ## 4. Capabilities and Space model
 
-Set `files_sharing.api_enabled = false` and `files_sharing.public.enabled = false` (Desktop defaults both to `true` when omitted), set `files_sharing.user.profile_picture = false`, disable versioning/undelete, omit `notifications` and unsupported `app_providers`/`archivers`, and omit lock capabilities. Enable `spaces.enabled = true`, `spaces.version = "1.0.0"` (required by Desktop `SpaceSupport::isValid()`), and `spaces.projects = false`, and include `ocs.data.version`. Set `core.pollinterval` to **`30000`** (milliseconds = 30 s, `#12`), matching Desktop 7.1.1's millisecond parsing (Desktop `SpacesManager` also polls `/graph/v1.0/me/drives` every 30 s).
+Set `files_sharing.api_enabled = false` and `files_sharing.public.enabled = false` (Desktop defaults both to `true` when omitted), set `files_sharing.user.profile_picture = false`, disable versioning/undelete, send `files.archivers: []` and omit `notifications`, `files.app_providers` and lock capabilities. Enable `spaces.enabled = true`, `spaces.version = "1.0.0"` (required by Desktop `SpaceSupport::isValid()`), and `spaces.projects = false`, and include `ocs.data.version`. Set `core.pollinterval` to **`30000`** (milliseconds = 30 s, `#12`), matching Desktop 7.1.1's millisecond parsing (Desktop `SpacesManager` also polls `/graph/v1.0/me/drives` every 30 s).
 
 Keep `files_sharing.search_min_length` at the oCIS default of `3`. [Android requires this integer](probes/2026-12-22/android/README.md#incoming-android-shares) even when the sharing API is disabled.
 
@@ -149,7 +151,7 @@ Map upstream failures accurately (`401`, `403`, `404`, `409`, `412`, `413`, `429
 ### Unified route layout and migration boundary
 
 Unified single-handler routing (`9.3`):
-- Default generic WebDAV `WEBDAV_PATH` changes from `/dav/` to **`/webdav/`** (still configurable via `WEBDAV_PATH`). Reject `WEBDAV_PATH` values equal to `/` or overlapping reserved oCIS prefixes (`/dav/spaces/`, `/remote.php/`, `/ocs/`, `/graph/`, `/api/v0/settings/{permissions,roles,assignments}-list`, `/oauth/`, `/status.php`, `/.well-known/`) with a `500` configuration error so generic DAV routes never shadow oCIS endpoints. When Web is enabled the same check covers [Web routes and public asset paths](owncloud-web.md#routing-and-troubleshooting).
+- Default generic WebDAV `WEBDAV_PATH` changes from `/dav/` to **`/webdav/`** (still configurable via `WEBDAV_PATH`). Reject `WEBDAV_PATH` values equal to `/` or overlapping reserved oCIS prefixes (`/dav/spaces/`, `/remote.php/`, `/ocs/`, `/graph/`, `/api/v0/settings/{permissions,roles,assignments,bundles,values}-list`, `/oauth/`, `/status.php`, `/.well-known/`) with a `500` configuration error so generic DAV routes never shadow oCIS endpoints. When Web is enabled the same check covers [Web routes and public asset paths](owncloud-web.md#routing-and-troubleshooting).
 - Always expose oCIS WebDAV and discovery endpoints at origin root (`/dav/spaces/<spaceId>/...`, `/remote.php/webdav/...`, `/remote.php/dav/files/<username>/...`, `/status.php`, `/ocs/*`, `/graph/*`, `/.well-known/*`) backed by the same Drive/WebDAV handler. OIDC `/oauth/*` routes activate automatically only when Cloudflare Access configuration is present (otherwise HTTP Basic `USERS` only).
 - Decode each path segment once; treat literal `$` and `%24` in Space IDs identically while blocking traversal or mount escapes.
 - Remove `ensureDir` globally (`9.2B`): `MKCOL`, `PUT`, and TUS creation return RFC 4918 `409 Conflict` whenever the parent collection is missing or not a folder, matching `MOVE`/`COPY`.

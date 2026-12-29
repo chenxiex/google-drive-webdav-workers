@@ -51,6 +51,8 @@ describe('WebDAV mount configuration', () => {
         '/api/v0/settings/permissions-list',
         '/api/v0/settings/roles-list',
         '/api/v0/settings/assignments-list',
+        '/api/v0/settings/bundles-list',
+        '/api/v0/settings/values-list',
         '/oauth/',
         '/oauth',
         '/oauth/authorize',

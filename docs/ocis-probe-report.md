@@ -62,7 +62,34 @@ The file management case advanced only Chromium’s clock past the access token�
 | Preview and search | Chromium decoded the authenticated PNG preview. The PDF opened from the listing and again from the search results. Both downloads matched the source bytes and the viewer object appeared. PDF page rendering was outside this check. |
 | Upload recovery | A simulated connection reset interrupted the second PATCH of a 24 MiB + 3 byte file. Web used HEAD to recover the previous offset, resumed the same TUS session with one POST overall, and downloaded identical bytes after a reload. The tab remained open during recovery. |
 
-**Search timing.** Submitting immediately after filling the search box sometimes left the list showing no results. One run issued a list request with limit 200 followed by a suggestion request with limit 8. Only the latter completed, returning 207 with both matching files. Waiting for visible suggestions before pressing Enter allowed the full results page to load and the PDF to open. The test follows that sequence. Rapid submission remains a limitation of this browser workflow.
+**Search timing.** Submitting immediately after filling the search box sometimes left the list empty on staging. One run issued a list request with limit 200 followed by a suggestion request with limit 8. Only the latter completed, returning 207 with both matching files. Waiting for visible suggestions before pressing Enter allowed the full results page to load and the PDF to open. The test follows that sequence.
+
+### Search timing on the reference server
+
+**2026-12-29 · Chromium 141, Web 12.3.6 and oCIS 8.2.3.** A local oCIS instance served the same unmodified Web release through `WEB_ASSET_CORE_PATH`. The browser signed in through oCIS OIDC and searched for a single text file. On the fast loopback connection, all five immediate submissions and both submissions after suggestions appeared showed the matching file.
+
+To reproduce the overlap seen on staging, Playwright paused the browser clock, filled the search box and pressed Enter immediately. It fetched the real list REPORT with `route.fetch()` and held the response while advancing the clock past Web’s 500 ms suggestion debounce. The response body and status were unchanged.
+
+| Observation | Original oCIS | Local Worker with MockDrive |
+| --- | --- | --- |
+| Full list REPORT (limit 200) | Server returned 207 | Server returned 207 with the matching PDF |
+| Later suggestion REPORT (limit 8) | 207 with one suggestion | 207 with the matching PDF |
+| Browser | List request cancelled with `net::ERR_ABORTED`, “No results found” | Same cancellation and empty list |
+
+Web uses the same restartable search task for suggestions and the full list. A later suggestion can cancel a pending list request. Waiting for suggestions before pressing Enter avoids this overlap. The Worker applies no special handling to either limit.
+
+### Files capability review
+
+**2026-12-29 · Unmodified Web 12.3.6, desktop Chromium, Miniflare and MockDrive.** Playwright inspected visible controls and API traffic in a personal Space. The four [local Files journeys](#playwright-files-acceptance) passed after the changes below.
+
+| Surface | Observed behavior |
+| --- | --- |
+| Application switcher, navigation and top bar | The switcher offered Files only. No project or team Spaces, Space administration, shared items, favorites, deleted files or notification bell appeared. |
+| File, folder, current folder and search result menus | No sharing, public link creation, federation, favorites, locks or online editing actions appeared. Copy permanent link remained available and requires authentication. |
+| Details, Actions, multi-selection and preview | No activity feed, version history, collaborators or sharing panel appeared. The image opened with viewer controls. Normal Files operations issued no requests for the excluded features. |
+| Downloads | Omitting `files.archivers` exposed a legacy archive action. Downloading a folder requested `GET /ocs/v2.php/cloud/user/signing-key` and failed with 404. Returning `files.archivers: []` removed archive downloads for folders and multiple selections. Single-file downloads still passed. |
+
+**Preferences outside Files.** Opening Preferences initially produced two account-data errors. The reference server returned 201 for `POST /api/v0/settings/bundles-list` with `{}` and `values-list` with `account_uuid: "me"`. It also accepted `"me"` for assignments and returned 404 for permissions. An unmatched bundle filter on oCIS returned `{}`. The [Worker’s settings lists](webdav-behavior.md#ocis-bootstrap-discovery-ocs-and-personal-space) consistently return explicit empty arrays for this profile. Preferences now loads without errors. Web still offers email notification and language changes. The Worker sends no notifications and cannot save either preference. Toggling notification mail returned 404 from `POST /api/v0/settings/values-save`, and changing language returned 405 from `PATCH /graph/v1.0/me`.
 
 ### Static Assets on staging
 

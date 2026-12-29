@@ -1,6 +1,10 @@
 # Optional ownCloud Web frontend
 
-Serve the [original ownCloud Web 12.3.6 release](https://github.com/owncloud/web/releases/tag/v12.3.6) at the Worker’s HTTPS origin. [Desktop Chromium on staging](ocis-probe-report.md#live-playwright-file-operations) verified Cloudflare Access login, OIDC renewal, file operations, previews, search and interrupted upload recovery against Google Drive. Wait for search suggestions before pressing Enter to avoid an empty results page. See the [current acceptance scope](ocis-compatibility.md#owncloud-web-target).
+Serve the [original ownCloud Web 12.3.6 release](https://github.com/owncloud/web/releases/tag/v12.3.6) at the Worker’s HTTPS origin. [Desktop Chromium on staging](ocis-probe-report.md#live-playwright-file-operations) verified Cloudflare Access login, OIDC renewal, file operations, previews, search and interrupted upload recovery against Google Drive. See the [supported Files profile](ocis-compatibility.md#owncloud-web-target).
+
+- Wait for search suggestions before pressing Enter to avoid an [empty results page](ocis-probe-report.md#search-timing-on-the-reference-server).
+- Download files individually. Folder and multi-file archive downloads are unavailable.
+- Preferences opens, but the Worker cannot save language or email notification changes. Web still shows these controls. The Worker sends no email notifications.
 
 ## Enable Web
 

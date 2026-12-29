@@ -22,8 +22,8 @@ export async function handleSettingsList(request: Request, principal: AuthPrinci
     if (typeof body.account_uuid !== 'string' || !body.account_uuid) {
         return new Response(null, { status: 400, headers });
     }
-    // Match the opaque ID returned by /graph/v1.0/me. DAV file permissions
-    // are independent of the system roles queried by the Space picker.
-    if (body.account_uuid !== principal.owner) return new Response(null, { status: 404, headers });
+    // oCIS accepts the current-user alias for values and assignments only.
+    const self = body.account_uuid === 'me' && (list === 'values' || list === 'assignments');
+    if (!self && body.account_uuid !== principal.owner) return new Response(null, { status: 404, headers });
     return Response.json({ [list]: [] }, { status: 201, headers });
 }

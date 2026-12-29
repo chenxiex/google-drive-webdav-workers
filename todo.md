@@ -74,17 +74,17 @@
 
 目标客户端包括 ownCloud Desktop 7.1.1（Linux/Windows）、ownCloud Android 5.0.0、ownCloud Web 12.3.6 原版 Files 应用和 rclone 1.76.0（兼容参照 Cyberduck CLI 9.6.0、ownCloud CLI 6.0.3）。Web 限一个个人空间，已通过同源部署、登录、文件操作、线上 OIDC 续期和退出探测。见 [Web 目标与验收边界](docs/ocis-compatibility.md#owncloud-web-target)。
 
-- [ ] **ownCloud Web 12.3.6 原版前端接入与验收**
+- [x] **ownCloud Web 12.3.6 原版 Files 个人空间验收**（2026-12-29）
   - [x] 2026-12-24 使用原版发布包、Chromium 和本地 Worker 完成 OIDC 登录、个人空间发现与子目录浏览。补齐角色、分配和 Graph beta 查询。见[接入探测报告](docs/ocis-probe-report.md#owncloud-web-1236)。
   - [x] 已对照[原版 oCIS 8.2.3](docs/ocis-probe-report.md#graph-drive-discovery-across-versions) 统一 Graph v1.0 和 v1beta1 的空间字段及过滤逻辑。
   - [x] 实现 [永久链接与路径恢复](docs/ocis-probe-report.md#permanent-links-and-path-recovery)。使用 `SyncIndex` 解析 `/dav/meta/<id>`，原版 Web 已验证目录改名后恢复旧地址、文件和目录永久链接及图片预览刷新。
   - [x] 已通过 [Static Assets 同源部署验证](docs/ocis-probe-report.md#static-assets-on-staging)，覆盖 OIDC 回调、登录、`/f/<spaceId>` 直达、Google Drive 子目录浏览及 Web 退出。
   - [x] [桌面 Playwright 本地验收](docs/ocis-probe-report.md#playwright-files-acceptance)覆盖 Web 会话续期、建目录、普通及空文件上传下载、同名替换、改名、PNG 与 PDF 预览、搜索列表和 TUS 同页断网续传。已隐藏未实现的活动面板。
   - [x] [统一资源 ID 和寻址](docs/ocis-probe-report.md#composite-resource-ids)，支持按 ID 精确选择资源和从目录 ID 解析相对路径。原版 Web 的复制、剪切粘贴、删除、搜索结果打开和单个空间查询已通过本地 Playwright 验收。
-  - [ ] 逐项确认前端能隐藏或跳过未实现能力。
+  - [x] [检查 Files 的导航、菜单、侧栏及预览](docs/ocis-probe-report.md#files-capability-review)。显式返回空归档器列表，隐藏文件夹和多选打包下载。账户偏好页面读取正常，语言和邮件通知设置写入不在 Files 支持范围内。
   - [x] 2026-12-29 [桌面 Playwright 真实文件操作验收](docs/ocis-probe-report.md#live-playwright-file-operations)通过建目录、上传下载、同名替换、重命名、移动、复制、删除、搜索、认证预览和 TUS 同页断网续传。使用线上 Worker 和 Google Drive，已通过真实 Bearer 认证复测。
   - [x] 使用 [cloudflared 用户登录](test/e2e/AGENTS.md#live-owncloud-web) 验收线上 OIDC 令牌刷新。浏览器使用新令牌发起 PROPFIND 并收到 207。
-  - [ ] 跟进 Web 12.3.6 快速提交搜索时可能显示空列表的问题。等候选结果出现后再回车可正常打开结果。
+  - [x] [原版 oCIS 8.2.3 对照复现](docs/ocis-probe-report.md#search-timing-on-the-reference-server) Web 快速提交搜索时的空列表。等候选结果出现后再回车可正常打开结果。
 
 - [x] **OC-02：基于锁定源码与上游测试核定目标客户端协议合同与精确 fixtures**
   - 已完成 `owncloud/client@9525d7331115d04ab0dd7646db3d0c084c7a1599`（含 `OAIDrive.cpp`）的定向源码及上游单测 fixtures 审计，消除无 GUI 沙箱阻塞，结果固化至 [docs/ocis-client-contracts.json](docs/ocis-client-contracts.json)、[docs/ocis-compatibility.md](docs/ocis-compatibility.md) 与 [docs/ocis-probe-report.md](docs/ocis-probe-report.md)；真机运行时抓包与浏览器交互验证已并入 `OC-10` Staging 联调。

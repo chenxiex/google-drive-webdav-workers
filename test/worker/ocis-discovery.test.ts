@@ -160,7 +160,7 @@ describe('OCS v1/v2 cloud user and capabilities', () => {
                 has_multiple_personal_spaces: false,
             });
             expect(caps.notifications).toBeUndefined();
-            expect(caps.files.archivers).toBeUndefined();
+            expect(caps.files.archivers).toEqual([]);
             expect(caps.files.app_providers).toBeUndefined();
             expect(ocs.data.version.productversion).toBe('8.2.3');
         } else {
@@ -249,7 +249,7 @@ describe('remote.php discovery and auth probes', () => {
     });
 });
 
-describe('Settings permissions for the personal Space', () => {
+describe('Settings lists for the personal Space', () => {
     const path = '/api/v0/settings/permissions-list';
     const json = { 'Content-Type': 'application/json; charset=utf-8' };
 
@@ -257,6 +257,7 @@ describe('Settings permissions for the personal Space', () => {
         ['basic', 'permissions'],
         ['bearer', 'permissions'],
         ['bearer', 'assignments'],
+        ['bearer', 'values'],
     ])('accepts the %s Graph ID for %s without Drive credentials', async (auth, list) => {
         const bindings = oidcBindings({ CLIENT_ID: '', CLIENT_SECRET: '', REFRESH_TOKEN: '' });
         const headers = auth === 'basic' ? AUTH : { Authorization: `Bearer ${await issueBearerToken(bindings)}` };
@@ -271,13 +272,25 @@ describe('Settings permissions for the personal Space', () => {
         expect(await result.json()).toEqual({ [list]: [] });
     });
 
-    it('lists the available system roles for Web', async () => {
-        const result = await callWorker(env, '/api/v0/settings/roles-list', { method: 'POST', headers: AUTH, body: '{}' });
+    it.each([
+        ['values', 201],
+        ['assignments', 201],
+        ['permissions', 404],
+    ] as const)('resolves the current-user alias according to the %s contract', async (list, status) => {
+        const result = await callWorker(env, `/api/v0/settings/${list}-list`, {
+            method: 'POST', headers: { ...AUTH, ...json }, body: JSON.stringify({ account_uuid: 'me' }),
+        });
+        expect(result.status).toBe(status);
+        if (status === 201) expect(await result.json()).toEqual({ [list]: [] });
+    });
+
+    it.each(['roles', 'bundles'])('lists available %s without an account ID', async list => {
+        const result = await callWorker(env, `/api/v0/settings/${list}-list`, { method: 'POST', headers: AUTH, body: '{}' });
         expect(result.status).toBe(201);
         expect(await result.json()).toEqual({ bundles: [] });
     });
 
-    it.each(['permissions', 'roles', 'assignments'])('authenticates before parsing and only allows POST for %s', async list => {
+    it.each(['permissions', 'roles', 'assignments', 'bundles', 'values'])('authenticates before parsing and only allows POST for %s', async list => {
         const path = `/api/v0/settings/${list}-list`;
         const bindings = oidcBindings();
         const challenge = await callWorker(bindings, path, { method: 'POST' });

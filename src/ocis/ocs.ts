@@ -18,6 +18,8 @@ const CAPABILITIES_DATA = {
             preferredUploadType: 'sha1',
         },
         files: {
+            // Omitting this list makes Web assume a legacy archive service exists.
+            archivers: [],
             undelete: false,
             versioning: false,
             favorites: false,

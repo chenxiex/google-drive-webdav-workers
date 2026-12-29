@@ -1,19 +1,29 @@
 import { decodeSegment } from '../http';
 
-export function spaceId(rootId: string): string {
-    return 'gdrive$' + rootId;
+export const SPACE_ID = 'gdrive$root';
+export const ROOT_RESOURCE_ID = SPACE_ID + '!root';
+
+export function resourceId(fileId: string): string {
+    return SPACE_ID + '!' + fileId;
 }
 
-export function resourceId(space: string, driveId: string): string {
-    return space + '!' + driveId;
+export function virtualParentId(id: string): string {
+    return '~i-' + id;
 }
 
-/** Only the public Web redirect may defer the root check until authenticated DAV resolution. */
-export function parseResourceId(rawId: string, rootId?: string): { id: string; driveId: string } | null {
+export function virtualParentPath(id: string): string {
+    return '/' + virtualParentId(id);
+}
+
+export function safeResourceName(name: string, id: string): string {
+    return name && name !== '.' && name !== '..' && !/[\\/\x00-\x1f\x7f]/.test(name) ? name : id;
+}
+
+export function parseResourceId(rawId: string): { id: string; driveId: string } | null {
     const id = decodeSegment(rawId);
-    const match = /^gdrive\$([A-Za-z0-9_-]+)(?:!([A-Za-z0-9_-]+))?$/.exec(id);
-    if (!match || (rootId !== undefined && match[1] !== rootId) || (match[2] === 'root' && match[1] !== 'root')) return null;
-    return { id, driveId: match[2] ?? match[1] };
+    if (id === SPACE_ID) return { id, driveId: 'root' };
+    const match = /^gdrive\$root!((?:~i-)?[A-Za-z0-9_-]+)$/.exec(id);
+    return match && match[1] !== '~i-root' ? { id, driveId: match[1] } : null;
 }
 
 export function encodeResourceId(id: string): string {

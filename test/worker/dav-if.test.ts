@@ -1,5 +1,5 @@
 import { DOMParser } from '@xmldom/xmldom';
-import { SELF, env } from 'cloudflare:test';
+import { SELF } from 'cloudflare:test';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUTH, ORIGIN, recordMutations, seedStandardDrive } from '../support/client';
 import { type MockDrive } from '../support/mock-drive';
@@ -101,7 +101,7 @@ describe('WebDAV If header evaluation', () => {
         expect((await request('/webdav/a.txt', { method: 'PATCH', headers: failingIf })).status).toBe(405);
     });
 
-    it('evaluates SyncIndex folder ETags, root fallback without SyncIndex, tagged transfers, oCIS %24, and cross-origin tags', async () => {
+    it('evaluates SyncIndex folder ETags, tagged transfers, oCIS %24, and cross-origin tags', async () => {
         const docsEtag = await propfindEtag('/webdav/docs/');
         expect((await request('/webdav/docs/first.txt', {
             method: 'PUT',
@@ -145,18 +145,6 @@ describe('WebDAV If header evaluation', () => {
         // Cross-origin Resource-Tag fails without outbound fetches.
         expect((await request('/webdav/a.txt', {
             headers: { If: `<https://evil.example/webdav/a.txt> ([${fileEtagFor('file-a')}])` },
-        })).status).toBe(412);
-
-        // Root folder ETag fallback when SYNC_INDEX is unbound.
-        const noSyncBindings = { ...env, SYNC_INDEX: undefined } as unknown as Env;
-        const noSyncRootEtag = await propfindEtag('/webdav/', noSyncBindings);
-        expect((await invokeWorker(noSyncBindings, '/webdav/', {
-            method: 'PROPFIND',
-            headers: { ...AUTH, Depth: '0', If: `([${noSyncRootEtag}])` },
-        })).status).toBe(207);
-        expect((await invokeWorker(noSyncBindings, '/webdav/', {
-            method: 'PROPFIND',
-            headers: { ...AUTH, Depth: '0', If: '(["stale"])' },
         })).status).toBe(412);
     });
 

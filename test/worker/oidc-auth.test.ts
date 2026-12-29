@@ -599,7 +599,7 @@ describe('OIDC discovery, JWKS, authorize, token, and userinfo', () => {
     });
 });
 
-describe('WebDAV Bearer authentication and shared ROOT_ID', () => {
+describe('WebDAV Bearer authentication and shared My Drive', () => {
     it('allows Bearer auth alongside Basic and in OIDC-only mode with isolated TUS owners', async () => {
         const drive = new MockDrive();
         drive.add({ id: 'file-shared', name: 'shared.txt', mimeType: 'text/plain', size: 5, content: new TextEncoder().encode('hello'), parents: ['root'] });
@@ -619,7 +619,7 @@ describe('WebDAV Bearer authentication and shared ROOT_ID', () => {
             scope: 'openid offline_access email profile',
         });
 
-        // Both Basic and Bearer read the same shared ROOT_ID
+        // Both Basic and Bearer read the same shared My Drive
         const basicGet = await callWorker(dualBindings, '/webdav/shared.txt', { headers: AUTH });
         expect(basicGet.status).toBe(200);
         expect(await basicGet.text()).toBe('hello');

@@ -7,19 +7,17 @@ import { invokeWorker, useMockDrive } from '../support/worker';
 
 const DAV = 'DAV:';
 const OC = 'http://owncloud.org/ns';
-const ROOT_ID = 'mount-root';
-const SPACE_ID = 'gdrive$mount-root';
-const bindings: Env = { ...env, ROOT_ID };
+const SPACE_ID = 'gdrive$root';
+const bindings = env;
 const propfind = (properties = '<oc:meta-path-for-user/>') =>
     `<d:propfind xmlns:d="${DAV}" xmlns:oc="${OC}"><d:prop>${properties}</d:prop></d:propfind>`;
 
 useMockDrive(drive => {
     drive.addFiles([
-        { id: ROOT_ID, name: 'Mounted', mimeType: FOLDER, parents: ['root'] },
-        { id: 'folder', name: '文档 & 100%', mimeType: FOLDER, parents: [ROOT_ID] },
+        { id: 'folder', name: '文档 & 100%', mimeType: FOLDER, parents: ['root'] },
         { id: 'file', name: '测 试 #1.txt', mimeType: 'text/plain', parents: ['folder'] },
-        { id: 'bad-name', name: 'Not/a/segment', mimeType: 'text/plain', parents: [ROOT_ID] },
-        { id: 'reserved', name: 'tus_uploads', mimeType: FOLDER, parents: [ROOT_ID] },
+        { id: 'bad-name', name: 'Not/a/segment', mimeType: 'text/plain', parents: ['root'] },
+        { id: 'reserved', name: 'tus_uploads', mimeType: FOLDER, parents: ['root'] },
     ]);
 });
 
@@ -42,10 +40,10 @@ async function properties(response: Response, href?: string): Promise<Record<str
 describe('oCIS meta path lookup', () => {
     it('resolves root, folder and file IDs into decoded paths through the published index', async () => {
         for (const [rawId, id, path, depth, href] of [
-            [SPACE_ID, SPACE_ID, '/', '1', '/dav/meta/gdrive$mount-root/'],
-            [SPACE_ID + '!mount-root', SPACE_ID + '!mount-root', '/', '0', '/dav/meta/gdrive$mount-root%21mount-root/'],
-            [SPACE_ID + '%21folder/', SPACE_ID + '!folder', '/文档 & 100%', '0', '/dav/meta/gdrive$mount-root%21folder/'],
-            ['gdrive%24mount-root%21file', SPACE_ID + '!file', '/文档 & 100%/测 试 #1.txt', '1', '/dav/meta/gdrive$mount-root%21file/'],
+            [SPACE_ID, SPACE_ID, '/', '1', '/dav/meta/gdrive$root/'],
+            [SPACE_ID + '!root', SPACE_ID + '!root', '/', '0', '/dav/meta/gdrive$root%21root/'],
+            [SPACE_ID + '%21folder/', SPACE_ID + '!folder', '/文档 & 100%', '0', '/dav/meta/gdrive$root%21folder/'],
+            ['gdrive%24root%21file', SPACE_ID + '!file', '/文档 & 100%/测 试 #1.txt', '1', '/dav/meta/gdrive$root%21file/'],
         ]) {
             const response = await lookup(rawId, { headers: { ...AUTH, Depth: depth } });
             expect(response.headers.get('Content-Type')).toBe('application/xml; charset=utf-8');
@@ -57,8 +55,8 @@ describe('oCIS meta path lookup', () => {
     });
 
     it('returns an empty path without exposing names for unavailable or unrepresentable resources', async () => {
-        for (const id of ['missing', 'bad-name', 'reserved']) {
-            expect((await properties(await lookup(SPACE_ID + '%21' + id)))['meta-path-for-user']).toBe('');
+        for (const [id, path] of [['missing', ''], ['bad-name', '/~i-bad-name/bad-name'], ['reserved', '/~p-root/tus_uploads']]) {
+            expect((await properties(await lookup(SPACE_ID + '%21' + id)))['meta-path-for-user']).toBe(path);
         }
     });
 
@@ -110,14 +108,11 @@ describe('oCIS meta path lookup', () => {
         ['gdrive$other%21file', 404],
         ['file', 404],
         ['personal$mount-root!file', 404],
-        ['gdrive$mount-root!root', 404],
+        ['gdrive$other!root', 404],
         ['file%2foutside', 404],
         ['file%zz', 400],
     ])('rejects invalid resource ID %s with %i', async (id, status) => {
         expect((await lookup(id)).status).toBe(status);
     });
 
-    it('requires the index instead of performing a separate Drive ancestry lookup', async () => {
-        expect((await lookup(SPACE_ID + '!file', {}, { ...bindings, SYNC_INDEX: undefined })).status).toBe(503);
-    });
 });

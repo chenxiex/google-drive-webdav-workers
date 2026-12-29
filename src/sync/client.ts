@@ -1,18 +1,22 @@
+import { type DriveResource } from '../drive/types';
 import { type CacheScope } from '../drive/cache';
 import { StatusError } from '../http';
 import { type SyncIndex } from './index-do';
-import { type IndexedCopyItem, type IndexedFolderPath, type IndexedPathItem, type PathResolution, type SyncMutation, folderEtag } from './types';
+import { type SearchPathInput, type SearchPath, type IndexedCopyItem, type IndexedPathItem, type PathResolution, type SyncMutation, folderEtag } from './types';
 
 interface Snapshot {
     epoch: string;
     rootId: string;
     rootGen: number;
     rootEtag: string;
+    rootMetadata?: DriveResource;
     generations?: Record<string, number>;
 }
 
-interface DirectorySnapshot extends Snapshot {
-    children: IndexedPathItem[];
+interface ResolvedPath extends PathResolution {
+    folderEtag?: string;
+    children?: IndexedPathItem[];
+    rootMetadata?: DriveResource;
 }
 
 const WAIT_LIMIT_MS = 60_000;
@@ -23,12 +27,12 @@ export class SyncIndexClient {
     private readonly namespace: DurableObjectNamespace<SyncIndex>;
     private readonly id: DurableObjectId;
     private epoch: string | null = null;
-    private resolvedRootId: string | null = null;
+    driveRootId: string | null = null;
     private readonly generations = new Map<string, CacheScope>();
 
-    constructor(namespace: DurableObjectNamespace<SyncIndex>, private readonly rootId: string) {
+    constructor(namespace: DurableObjectNamespace<SyncIndex>) {
         this.namespace = namespace;
-        this.id = namespace.idFromName(`sync:${rootId}`);
+        this.id = namespace.idFromName('sync');
     }
 
     private request(path: string, body: object): Promise<Response> {
@@ -36,11 +40,11 @@ export class SyncIndexClient {
         return this.namespace.get(this.id).fetch(`https://sync.internal${path}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ rootId: this.rootId, ...body }),
+            body: JSON.stringify(body),
         });
     }
 
-    private async ready<T extends Snapshot>(path: string, body: object): Promise<T | null> {
+    private async ready<T extends Snapshot>(path: string, body: object, replace = false): Promise<T | null> {
         const started = Date.now();
         const deadline = started + WAIT_LIMIT_MS;
         let delay = 25;
@@ -66,99 +70,70 @@ export class SyncIndexClient {
             }
             const data = await response.json<T & { error?: string }>().catch(() => null);
             if (!response.ok || !data) throw new StatusError(data?.error ?? 'Drive index request failed', response.ok ? 502 : response.status);
-            this.pin(data);
+            this.pin(data, replace);
             return data;
         }
     }
 
-    private pin(data: Snapshot): void {
+    private pin(data: Snapshot, replace = false): void {
         if (this.epoch !== null && this.epoch !== data.epoch) this.generations.clear();
         this.epoch = data.epoch;
-        this.resolvedRootId = data.rootId;
-        const generations = { [this.rootId]: data.rootGen, [data.rootId]: data.rootGen, ...data.generations };
+        this.driveRootId = data.rootId;
+        const generations = { root: data.rootGen, [data.rootId]: data.rootGen, ...data.generations };
         for (const [id, gen] of Object.entries(generations)) {
-            if (!this.generations.has(id)) this.generations.set(id, { epoch: data.epoch, gen });
+            if (replace || !this.generations.has(id)) this.generations.set(id, { epoch: data.epoch, gen });
         }
     }
 
-    async poll(): Promise<Snapshot> {
-        const snapshot = await this.ready<Snapshot>('/poll', {});
-        if (!snapshot) throw new StatusError('Drive mount is unavailable', 404);
+    async poll(): Promise<Snapshot & { rootMetadata: DriveResource }> {
+        const snapshot = await this.ready<Snapshot & { rootMetadata: DriveResource }>('/poll', {});
+        if (!snapshot) throw new StatusError('Drive index is unavailable', 404);
         return snapshot;
     }
 
-    async canonicalRootId(): Promise<string> {
-        return this.resolvedRootId ?? (await this.poll()).rootId;
-    }
-
-    async resolve(segments: string[], selections: Record<string, string> = {}, anchorId?: string): Promise<PathResolution & { folderEtag?: string }> {
-        const snapshot = await this.ready<Snapshot & PathResolution>('/resolve', { segments, selections, anchorId });
+    async resolve(segments: string[], selections: Record<string, string> = {}, anchorId?: string, includeChildren = false): Promise<ResolvedPath> {
+        const snapshot = await this.ready<Snapshot & ResolvedPath>('/resolve', { segments, selections, anchorId, includeChildren }, includeChildren);
         if (!snapshot) return { item: null };
         const { item, ambiguity, missingLeafParentId } = snapshot;
         // Use the generation that resolved this path, even if the request pinned an earlier one.
         const gen = item ? snapshot.generations?.[item.id] : undefined;
         return {
             item,
+            children: snapshot.children,
+            rootMetadata: item?.id === snapshot.rootId ? snapshot.rootMetadata : undefined,
+            missingAnchor: snapshot.missingAnchor,
             ambiguity,
             missingLeafParentId,
-            folderEtag: item && typeof gen === 'number' ? folderEtag(item.id, snapshot.epoch, gen) : undefined,
+            folderEtag: item && typeof gen === 'number' ? folderEtag(item.id === snapshot.rootId ? 'root' : item.id, snapshot.epoch, gen) : undefined,
         };
     }
 
-    async isWithin(id: string, ancestorId: string): Promise<boolean> {
-        const snapshot = await this.ready<Snapshot & { within: boolean }>('/is-within', { id, ancestorId });
+    async transferOverlap(sourceId: string, parentId: string, targetFolderId?: string): Promise<boolean> {
+        const snapshot = await this.ready<Snapshot & { overlap: boolean }>('/transfer-overlap', { sourceId, parentId, targetFolderId });
         if (!snapshot) throw new StatusError('Resource not found', 404);
-        return snapshot.within;
+        return snapshot.overlap;
     }
 
-    async getCopySubtree(id: string): Promise<IndexedCopyItem[] | null> {
-        const snapshot = await this.ready<Snapshot & { items: IndexedCopyItem[] | null }>('/copy-subtree', { id });
+    async getCopySubtree(id: string): Promise<IndexedCopyItem[]> {
+        const snapshot = await this.ready<Snapshot & { items: IndexedCopyItem[] }>('/copy-subtree', { id });
         if (!snapshot) throw new StatusError('Source collection not found', 404);
         return snapshot.items;
     }
 
-    async resolveParentPaths(parentIds: string[], folderIds: string[] = []): Promise<Map<string, IndexedFolderPath | null>> {
-        const ids = [...new Set([...parentIds, ...folderIds])];
-        if (ids.length === 0) return new Map();
-        const snapshot = await this.ready<Snapshot & { paths: Record<string, string[] | null> }>('/parent-paths', { ids });
-        if (!snapshot) throw new StatusError('Drive mount is unavailable', 404);
-        return new Map(ids.map(id => {
-            const segments = snapshot.paths[id];
-            const generation = snapshot.generations?.[id];
-            const canonical = id === this.rootId ? snapshot.rootId : id;
-            return [id, segments ? {
-                segments,
-                folderEtag: typeof generation === 'number' ? folderEtag(canonical, snapshot.epoch, generation) : undefined,
-            } : null];
+    async resolveSearchPaths(files: SearchPathInput[]): Promise<Map<string, SearchPath>> {
+        if (!files.length) return new Map();
+        const snapshot = await this.ready<Snapshot & { paths: Record<string, Omit<SearchPath, 'folderEtag'>> }>('/search-paths', { files });
+        if (!snapshot) throw new StatusError('Drive index is unavailable', 503);
+        return new Map(files.map(file => {
+            const path = snapshot.paths[file.id];
+            const gen = snapshot.generations?.[file.id];
+            return [file.id, { ...path, folderEtag: gen === undefined ? undefined : folderEtag(file.id, snapshot.epoch, gen) }];
         }));
-    }
-
-    async resolvePathById(id: string): Promise<{ segments: string[]; folder: boolean } | null> {
-        const snapshot = await this.ready<Snapshot & { resource: { segments: string[]; folder: boolean } | null }>('/path-by-id', { id });
-        if (!snapshot) throw new StatusError('Drive mount is unavailable', 404);
-        return snapshot.resource;
     }
 
     async getGeneration(folderId: string): Promise<CacheScope | null> {
         if (!this.generations.has(folderId)) await this.ready<Snapshot>('/generations', { ids: [folderId] });
         return this.generations.get(folderId) ?? null;
-    }
-
-    async getDirectory(folderId: string): Promise<IndexedPathItem[] | null> {
-        const pinned = this.generations.get(folderId);
-        const data = await this.ready<DirectorySnapshot>('/directory', { id: folderId });
-        const currentGen = data?.generations?.[folderId];
-        if (!data || currentGen === undefined) return null;
-        // The directory endpoint pins the contents and their generations
-        // together. A newer snapshot must use that same snapshot's validator.
-        const scope = { epoch: data.epoch, gen: currentGen };
-        if (pinned && (pinned.epoch !== scope.epoch || pinned.gen !== scope.gen)) {
-            this.generations.set(folderId, scope);
-            for (const [id, gen] of Object.entries(data.generations ?? {})) {
-                this.generations.set(id, { epoch: data.epoch, gen });
-            }
-        }
-        return data.children;
     }
 
     async getFolderEtags(folderIds: string[]): Promise<Map<string, string>> {
@@ -168,10 +143,16 @@ export class SyncIndexClient {
         for (const id of folderIds) {
             const scope = this.generations.get(id);
             if (!scope) continue;
-            const canonical = id === this.rootId ? this.resolvedRootId ?? id : id;
+            const canonical = id === this.driveRootId ? 'root' : id;
             etags.set(id, folderEtag(canonical, scope.epoch, scope.gen));
         }
         return etags;
+    }
+
+    async refresh(): Promise<void> {
+        const response = await this.request('/refresh', {});
+        await response.body?.cancel();
+        if (!response.ok) throw new StatusError('Drive index refresh failed', response.status);
     }
 
     async mutate(mutation: SyncMutation): Promise<void> {

@@ -99,8 +99,9 @@ function parseMetadata(bytes: Uint8Array): Metadata | Response {
 // Drive partial-response selectors used by this worker. Unknown supported-API
 // features fail loudly instead of pretending that the real API accepted them.
 type FieldSpec = { fields: Set<string>; nested?: Record<string, FieldSpec> };
-const fileFields = new Set(['kind', 'id', 'version', 'headRevisionId', 'name', 'mimeType', 'driveId', 'size', 'modifiedTime', 'createdTime', 'starred', 'folderColorRgb', 'appProperties', 'parents', 'trashed', 'explicitlyTrashed', 'description', 'iconLink', 'hasThumbnail', 'thumbnailVersion', 'thumbnailLink', 'imageMediaMetadata', 'md5Checksum', 'sha1Checksum', 'sha256Checksum']);
-const fileSpec: FieldSpec = { fields: fileFields };
+const fileFields = new Set(['kind', 'capabilities', 'id', 'version', 'headRevisionId', 'name', 'mimeType', 'driveId', 'size', 'modifiedTime', 'createdTime', 'starred', 'folderColorRgb', 'appProperties', 'parents', 'trashed', 'explicitlyTrashed', 'description', 'iconLink', 'hasThumbnail', 'thumbnailVersion', 'thumbnailLink', 'imageMediaMetadata', 'md5Checksum', 'sha1Checksum', 'sha256Checksum']);
+const capabilityFields = new Set(['canEdit', 'canModifyContent', 'canMoveItemWithinDrive', 'canAddMyDriveParent', 'canTrash', 'canAddChildren', 'canRename', 'canCopy', 'canDownload', 'canListChildren']);
+const fileSpec: FieldSpec = { fields: fileFields, nested: { capabilities: { fields: capabilityFields } } };
 const fileListSpec: FieldSpec = {
 	fields: new Set(['kind', 'incompleteSearch', 'nextPageToken', 'files']),
 	nested: { files: fileSpec },
@@ -177,6 +178,11 @@ function project(data: Record<string, unknown>, fields: string, spec: FieldSpec)
 }
 function representation(file: DriveFile): Record<string, unknown> {
 	return {
+		capabilities: {
+			canEdit: true, canModifyContent: true, canMoveItemWithinDrive: true, canAddMyDriveParent: false,
+			canTrash: true, canAddChildren: file.mimeType === FOLDER, canRename: true, canCopy: file.mimeType !== FOLDER,
+			canDownload: true, canListChildren: file.mimeType === FOLDER,
+		},
 		kind: 'drive#file', id: file.id, version: file.version ?? '1', name: file.name, mimeType: file.mimeType,
 		createdTime: file.createdTime, starred: file.starred ?? false,
 		...(file.description !== undefined ? { description: file.description } : {}),

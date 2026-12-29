@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import { resolveConfig } from '../config';
-import { DriveClient } from '../drive/client';
+import { DriveApi } from '../drive/api';
 import { StatusError, decodeSegment, escapeXml } from '../http';
 import {
     DRIVE_FLUSH_SIZE, MAX_TUS_REQUEST_BYTES, TUS_ALIGNMENT, driveUploadError,
@@ -25,7 +25,6 @@ interface Session {
     tail: Uint8Array;
     pending?: Part;
     closing?: boolean;
-    rootId?: string;
     stage?: Stage;
     publishing?: { stageId: string; targetId?: string; claim?: string };
     cleanup?: CleanupRetry;
@@ -48,7 +47,7 @@ function propertyResponse(href: string, size?: number): string {
     return `<d:response><d:href>${escapeXml(href)}</d:href><d:propstat><d:prop>${props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
 }
 
-// One object per root, authenticated owner and upload directory. Only the
+// One object per authenticated owner and upload directory. Only the
 // uncommitted suffix and part receipts survive between sequential PUTs.
 export class ChunkUpload extends DurableObject<Env> {
     private queue: Promise<unknown> = Promise.resolve();
@@ -104,15 +103,13 @@ export class ChunkUpload extends DurableObject<Env> {
         if (session.closing) {
             try {
                 const config = resolveConfig(this.env);
-                if (!session.rootId || session.rootId === config.rootId) {
-                    const drive = new DriveClient(config);
-                    if (!session.stage && session.uploadUrl) {
-                        session.stage = await recoverStage(drive, session.uploadUrl, session.size, session.stageName);
-                    }
-                    const stage = session.stage;
-                    if (stage && (!session.publishing || session.publishing.stageId === stage.id)) {
-                        await checkStage(drive, stage, 'trash');
-                    }
+                const drive = new DriveApi(config);
+                if (!session.stage && session.uploadUrl) {
+                    session.stage = await recoverStage(drive, session.uploadUrl, session.size, session.stageName);
+                }
+                const stage = session.stage;
+                if (stage && (!session.publishing || session.publishing.stageId === stage.id)) {
+                    await checkStage(drive, stage, 'trash');
                 }
             } catch (error) {
                 const retry = nextCleanupRetry(error, session.cleanup);
@@ -144,7 +141,6 @@ export class ChunkUpload extends DurableObject<Env> {
         if (request.method === 'MKCOL') {
             if (session) return new Response(null, { status: 405 });
             await this.save({
-                rootId: resolveConfig(this.env).rootId,
                 stageName: '.webdav-upload/' + crypto.randomUUID(), expires: Date.now() + LIFETIME,
                 next: 0, size: 0, tail: new Uint8Array(),
             });
@@ -163,7 +159,7 @@ export class ChunkUpload extends DurableObject<Env> {
             return new Response(message, { status: 409 });
         }
         if (request.method === 'PROPFIND') return this.list(request, session.next);
-        const drive = new DriveClient(resolveConfig(this.env));
+        const drive = new DriveApi(resolveConfig(this.env));
         if (request.method === 'PUT') return this.put(request, drive, session);
         if (request.method === 'MOVE') return this.prepare(request, drive, session);
         return new Response(null, { status: 405 });
@@ -199,7 +195,7 @@ export class ChunkUpload extends DurableObject<Env> {
         });
     }
 
-    private async put(request: Request, drive: DriveClient, session: Session): Promise<Response> {
+    private async put(request: Request, drive: DriveApi, session: Session): Promise<Response> {
         const raw = decodeSegment(new URL(request.url).pathname.split('/').pop()!);
         const index = parseNonNegativeInt(raw);
         if (index === null || String(index) !== raw) throw new StatusError('Invalid part number', 400);
@@ -219,7 +215,7 @@ export class ChunkUpload extends DurableObject<Env> {
         if (!session.uploadUrl) {
             const mimeType = request.headers.get('Content-Type')?.split(';')[0].trim() || 'application/octet-stream';
             const init = await requestDriveUpload(() => drive.initResumableUpload({
-                name: session.stageName, parentId: drive.config.rootId, existingFileId: null,
+                name: session.stageName, parentId: 'root', existingFileId: null,
                 mimeType: mimeType.toLowerCase().startsWith('application/vnd.google-apps.') ? 'application/octet-stream' : mimeType,
             }));
             if (!init.ok) throw await driveUploadError(init, 'Drive upload initialization failed');
@@ -247,7 +243,7 @@ export class ChunkUpload extends DurableObject<Env> {
         return new Response(null, { status: 201 });
     }
 
-    private async flush(drive: DriveClient, session: Session, part: Part, bytes: Uint8Array): Promise<void> {
+    private async flush(drive: DriveApi, session: Session, part: Part, bytes: Uint8Array): Promise<void> {
         const url = session.uploadUrl!;
         const start = session.size - session.tail.length;
         const total = session.size + part.length;
@@ -278,7 +274,7 @@ export class ChunkUpload extends DurableObject<Env> {
         }
     }
 
-    private async prepare(request: Request, drive: DriveClient, session: Session): Promise<Response> {
+    private async prepare(request: Request, drive: DriveApi, session: Session): Promise<Response> {
         const { size, tail, uploadUrl } = session;
         if (session.pending || !session.next) throw new StatusError('Incomplete upload', 409);
         if (parseNonNegativeInt(request.headers.get('OC-Total-Length')) !== size) {

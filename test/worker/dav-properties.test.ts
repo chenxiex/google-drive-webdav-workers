@@ -225,12 +225,12 @@ describe('persisted WebDAV properties', () => {
         expect(value(await listing.text(), 'urn:test', 'label')).toBe('fresh');
     });
 
-    it('writes collection properties and reads actual My Drive root metadata', async () => {
+    it('writes collection properties and reads My Drive root metadata from the snapshot', async () => {
         await patch(set('<X:label>folder</X:label>'), '/webdav/docs/');
         expect(value(await (await find(undefined, '/webdav/docs/')).text(), 'urn:test', 'label')).toBe('folder');
         const spy = vi.spyOn(drive, 'handle');
         const root = await find('<D:resourcetype/><D:displayname/>', '/webdav/');
-        expect(spy.mock.calls.some(([input]) => new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url).pathname === '/drive/v3/files/root')).toBe(true);
+        expect(spy.mock.calls.some(([input]) => new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url).pathname === '/drive/v3/files/root')).toBe(false);
         expect(root.status).toBe(207);
         const document = xml(await root.text());
         expect(document.getElementsByTagNameNS(DAV, 'collection').length).toBe(1);

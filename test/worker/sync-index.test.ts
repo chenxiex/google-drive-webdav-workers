@@ -11,52 +11,52 @@ const DAV = 'DAV:';
 let drive: MockDrive;
 let now: number;
 
-function syncStub(rootId = 'root') {
+function syncStub() {
     const namespace = (env as Env).SYNC_INDEX!;
-    return namespace.get(namespace.idFromName(`sync:${rootId}`));
+    return namespace.get(namespace.idFromName('sync'));
 }
 
-function syncCall(path: string, body: Record<string, unknown> = {}, rootId = 'root'): Promise<Response> {
-    return syncStub(rootId).fetch(`https://sync.internal${path}`, {
+function syncCall(path: string, body: Record<string, unknown> = {}): Promise<Response> {
+    return syncStub().fetch(`https://sync.internal${path}`, {
         method: 'POST',
-        body: JSON.stringify({ rootId, ...body }),
+        body: JSON.stringify(body),
     });
 }
 
-async function nextAlarm(rootId = 'root'): Promise<number | null> {
-    return runInDurableObject(syncStub(rootId), (_instance, state) => state.storage.getAlarm());
+async function nextAlarm(): Promise<number | null> {
+    return runInDurableObject(syncStub(), (_instance, state) => state.storage.getAlarm());
 }
 
-async function runAlarm(rootId = 'root'): Promise<void> {
-    const scheduled = await nextAlarm(rootId);
+async function runAlarm(): Promise<void> {
+    const scheduled = await nextAlarm();
     expect(scheduled).not.toBeNull();
     now = Math.max(now, scheduled!);
-    expect(await runDurableObjectAlarm(syncStub(rootId))).toBe(true);
+    expect(await runDurableObjectAlarm(syncStub())).toBe(true);
 }
 
-async function readyIndex(rootId = 'root'): Promise<Response> {
+async function readyIndex(): Promise<Response> {
     for (let attempt = 0; attempt < 100; attempt++) {
-        const response = await syncCall('/poll', {}, rootId);
+        const response = await syncCall('/poll');
         if (response.status !== 202) return response;
         await response.body?.cancel();
-        await runAlarm(rootId);
+        await runAlarm();
     }
     throw new Error('Index did not become ready after 100 alarms');
 }
 
-async function refreshIndex(rootId = 'root'): Promise<void> {
+async function refreshIndex(): Promise<void> {
     now += SYNC_POLL_INTERVAL_MS;
-    await runAlarm(rootId);
+    await runAlarm();
 }
 
-async function cursor(rootId = 'root'): Promise<string | undefined> {
-    return runInDurableObject(syncStub(rootId), (_instance, state) =>
+async function cursor(): Promise<string | undefined> {
+    return runInDurableObject(syncStub(), (_instance, state) =>
         JSON.parse(state.storage.sql.exec<{ value: string }>("SELECT value FROM sync_meta WHERE key = 'path_index_v2'").toArray()[0]?.value ?? '{}').cursor as string | undefined,
     );
 }
 
 async function callWorker(path: string, init: RequestInit = {}, bindings: Env = env as Env): Promise<Response> {
-    expect((await readyIndex(bindings.ROOT_ID || 'root')).status).toBe(200);
+    expect((await readyIndex()).status).toBe(200);
     return bindings === env
         ? request(path, init)
         : invokeWorker(bindings, path, { ...init, headers: basicHeaders(init.headers) });
@@ -100,9 +100,9 @@ async function getGraphRootEtag(bindings: Env = env as Env): Promise<string> {
     return data.value[0].eTag;
 }
 
-async function getFolderGenerations(rootId: string, ids: string[]): Promise<Record<string, number>> {
-    expect((await readyIndex(rootId)).status).toBe(200);
-    const response = await syncCall('/generations', { ids }, rootId);
+async function getFolderGenerations(ids: string[]): Promise<Record<string, number>> {
+    expect((await readyIndex()).status).toBe(200);
+    const response = await syncCall('/generations', { ids });
     expect(response.status).toBe(200);
     return (await response.json<{ generations: Record<string, number> }>()).generations;
 }
@@ -297,7 +297,7 @@ describe('SyncIndex anchored resolution', () => {
         ]);
         expect((await readyIndex()).status).toBe(200);
         const outbound = vi.spyOn(drive, 'handle');
-        const index = new SyncIndexClient(env.SYNC_INDEX!, 'root');
+        const index = new SyncIndexClient(env.SYNC_INDEX!);
         for (const [segments, anchor, expectedId] of [
             [[], 'duplicate-file', 'duplicate-file'],
             [[], 'file-a1', 'file-a1'],
@@ -317,89 +317,113 @@ describe('SyncIndex anchored resolution', () => {
         expect(outbound).not.toHaveBeenCalled();
     });
 
-    it('applies mounted visibility to the anchor and both endpoints of subtree comparisons', async () => {
+    it('uses object visibility and checks both transfer overlap directions', async () => {
         drive.addFiles([
             { id: 'trashed-anchor', name: 'Deleted', mimeType: FOLDER, parents: ['folder-a'], trashed: true },
-            { id: 'below-trash-anchor', name: 'child', mimeType: 'text/plain', parents: ['trashed-anchor'] },
+            { id: 'detached', name: 'Detached', mimeType: FOLDER, parents: [] },
         ]);
-        expect((await readyIndex('folder-a')).status).toBe(200);
-        const index = new SyncIndexClient(env.SYNC_INDEX!, 'folder-a');
-        for (const anchor of ['missing', 'folder-b', 'trashed-anchor', 'below-trash-anchor']) {
-            expect((await index.resolve([], {}, anchor)).item, anchor).toBeNull();
-        }
-        for (const [id, ancestor, within] of [
-            ['file-a1', 'folder-a', true],
-            ['file-a1', 'folder-a-sub', true],
-            ['folder-a-sub', 'folder-a-sub', true],
-            ['folder-a', 'folder-a-sub', false],
-            ['folder-a-sub', 'file-a1', false],
-        ] as const) {
-            expect(await index.isWithin(id, ancestor)).toBe(within);
-        }
-        for (const [id, ancestor] of [['folder-b', 'folder-a'], ['file-a1', 'missing'], ['below-trash-anchor', 'folder-a']]) {
-            await expect(index.isWithin(id, ancestor)).rejects.toMatchObject({ status: 404 });
-        }
+        await readyIndex();
+        const index = new SyncIndexClient(env.SYNC_INDEX!);
+        for (const anchor of ['missing', 'trashed-anchor']) expect((await index.resolve([], {}, anchor)).item).toBeNull();
+        expect((await index.resolve([], {}, 'detached')).item?.id).toBe('detached');
+        for (const [source, parent, target, overlap] of [
+            ['folder-a', 'folder-a-sub', undefined, true],
+            ['file-a1', 'folder-b', 'folder-a', true],
+            ['file-a1', 'folder-b', undefined, false],
+            ['detached', 'folder-b', undefined, false],
+            ['missing', 'folder-b', undefined, true],
+            ['file-a1', 'missing-parent', 'folder-a', true],
+        ] as const) expect(await index.transferOverlap(source, parent, target)).toBe(overlap);
     });
 });
 
-describe('SyncIndex paths by ID', () => {
-    it('resolves only visible, unambiguous resources without Drive reads on a published snapshot', async () => {
+describe('SyncIndex batch search paths', () => {
+    it('distinguishes canonical paths, duplicates, detached folders, and missing parents in one batch', async () => {
         drive.addFiles([
-            { id: 'trashed', name: 'Trash', mimeType: FOLDER, parents: ['root'], trashed: true, explicitlyTrashed: true },
-            { id: 'below-trash', name: 'child', mimeType: 'text/plain', parents: ['trashed'] },
-            { id: 'hidden', name: 'Document', mimeType: 'application/vnd.google-apps.document', parents: ['root'] },
-            { id: 'orphan', name: 'Orphan', mimeType: 'text/plain', parents: ['missing-parent'] },
-            { id: 'duplicate-file', name: 'f1.txt', mimeType: 'text/plain', parents: ['folder-a-sub'] },
-            { id: 'duplicate-dir-one', name: 'Duplicate', mimeType: FOLDER, parents: ['root'] },
-            { id: 'duplicate-dir-two', name: 'Duplicate', mimeType: FOLDER, parents: ['root'] },
-            { id: 'below-duplicate', name: 'child', mimeType: 'text/plain', parents: ['duplicate-dir-one'] },
+            { id: 'duplicate', name: 'f1.txt', mimeType: 'text/plain', parents: ['folder-a-sub'] },
+            { id: 'detached', name: 'Shared', mimeType: FOLDER, parents: [] },
+            { id: 'shared-leaf', name: 'leaf.txt', mimeType: 'text/plain', parents: ['detached'] },
         ]);
-        expect((await readyIndex()).status).toBe(200);
-        const outbound = vi.spyOn(drive, 'handle');
-        const index = new SyncIndexClient(env.SYNC_INDEX!, 'root');
-        expect(await index.resolvePathById('folder-a')).toEqual({ segments: ['a'], folder: true });
-        for (const id of ['trashed', 'below-trash', 'hidden', 'orphan', 'duplicate-file', 'below-duplicate']) {
-            expect(await index.resolvePathById(id), id).toBeNull();
+        await readyIndex();
+        const index = new SyncIndexClient(env.SYNC_INDEX!);
+        const paths = await index.resolveSearchPaths([
+            { id: 'file-a1', name: 'f1.txt', parentId: 'folder-a-sub', folder: false },
+            { id: 'folder-a', name: 'a', parentId: 'root', folder: true },
+            { id: 'shared-leaf', name: 'leaf.txt', parentId: 'detached', folder: false },
+            { id: 'unknown-leaf', name: 'unknown.txt', parentId: 'missing', folder: false },
+        ]);
+        expect(paths.get('file-a1')).toMatchObject({ segments: null, parentVisible: true, ambiguous: true });
+        expect(paths.get('folder-a')).toMatchObject({ segments: ['a'], parentId: 'root', parentVisible: true, ambiguous: false, folderEtag: expect.any(String) });
+        expect(paths.get('shared-leaf')).toMatchObject({ segments: null, parentVisible: true, ambiguous: false });
+        expect(paths.get('unknown-leaf')).toMatchObject({ segments: null, parentVisible: false, ambiguous: false });
+    });
+
+    it.each([1, 5, 20, 50])('resolves depth %i paths in one batch query using indexed joins', async depth => {
+        const folders = Array.from({ length: depth }, (_, index) => ({
+            id: `depth-${index}`, name: `level-${index}`, mimeType: FOLDER, parents: [index ? `depth-${index - 1}` : 'root'],
+        }));
+        drive.addFiles([...folders, { id: 'deep-file', name: 'leaf.txt', mimeType: 'text/plain', parents: [`depth-${depth - 1}`] }]);
+        await readyIndex();
+        const result = await runInDurableObject(syncStub(), async (instance, state) => {
+            const spy = vi.spyOn(state.storage.sql, 'exec');
+            const response = await instance.fetch(new Request('https://sync.internal/search-paths', {
+                method: 'POST', body: JSON.stringify({ files: [{ id: 'deep-file', name: 'leaf.txt', parentId: `depth-${depth - 1}`, folder: false }] }),
+            }));
+            const queries = spy.mock.calls.map(([query]) => query);
+            spy.mockRestore();
+            const query = queries.find(query => query.includes('WITH RECURSIVE ancestors'))!;
+            const plan = state.storage.sql.exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, JSON.stringify(['deep-file', `depth-${depth - 1}`]), 'root').toArray().map(row => row.detail);
+            return { data: await response.json<{ paths: Record<string, { segments: string[] }> }>(), queries, plan };
+        });
+        expect(result.data.paths['deep-file'].segments).toEqual([...folders.map(folder => folder.name), 'leaf.txt']);
+        expect(result.queries.filter(query => query.includes('WITH RECURSIVE ancestors'))).toHaveLength(1);
+        expect(result.queries).toHaveLength(3);
+        expect(result.plan.some(detail => detail.includes('path_items_children'))).toBe(true);
+        expect(result.plan.some(detail => detail.includes('sqlite_autoindex_path_items'))).toBe(true);
+    });
+
+    it.each(['mutation', 'feed'] as const)('publishes %s root metadata once without creating a root item row', async mode => {
+        await readyIndex();
+        const index = new SyncIndexClient(env.SYNC_INDEX!);
+        const before = await index.poll();
+        const rootMetadata = { ...before.rootMetadata, version: String(Number(before.rootMetadata.version) + 1), description: 'updated' };
+        if (mode === 'mutation') await index.mutate({ items: [rootMetadata], invalidate: ['root'] });
+        else {
+            const original = drive.handle.bind(drive);
+            vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
+                const response = await original(input, init);
+                if (requestUrl(input).pathname !== '/drive/v3/changes') return response;
+                return Response.json({ ...await response.json<Record<string, unknown>>(), changes: [{ fileId: before.rootId, file: rootMetadata }] });
+            });
+            await refreshIndex();
         }
-        expect(outbound).not.toHaveBeenCalled();
+        const after = await index.poll();
+        expect(after.rootGen).toBe(before.rootGen + 1);
+        expect(after.rootMetadata.description).toBe('updated');
+        if (mode === 'mutation') await index.mutate({ items: [rootMetadata] });
+        else await refreshIndex();
+        expect((await index.poll()).rootGen).toBe(after.rootGen);
+        const rows = await runInDurableObject(syncStub(), (_instance, state) => state.storage.sql.exec('SELECT id FROM path_items WHERE id = ?', before.rootId).toArray());
+        expect(rows).toEqual([]);
     });
 
-    it('uses the published mount snapshot through moves and refreshes', async () => {
-        const bindings = { ...env, ROOT_ID: 'folder-a' } as Env;
-        expect((await readyIndex('folder-a')).status).toBe(200);
-        const index = new SyncIndexClient(env.SYNC_INDEX!, 'folder-a');
-        expect(await index.resolvePathById('folder-a')).toEqual({ segments: [], folder: true });
-        expect(await index.resolvePathById('file-b2')).toBeNull();
-        const moved = await callWorker('/webdav/sub/f1.txt', {
-            method: 'MOVE', headers: { Destination: ORIGIN + '/webdav/renamed.txt' },
-        }, bindings);
-        expect(moved.status).toBe(201);
-        expect(await index.resolvePathById('file-a1')).toEqual({ segments: ['renamed.txt'], folder: false });
-        expect((await drive.handle('https://www.googleapis.com/drive/v3/files/file-a1?addParents=folder-b&removeParents=folder-a', {
-            method: 'PATCH', headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'outside.txt' }),
-        })).status).toBe(200);
-        expect(await index.resolvePathById('file-a1')).toEqual({ segments: ['renamed.txt'], folder: false });
-        await refreshIndex('folder-a');
-        expect(await index.resolvePathById('file-a1')).toBeNull();
-    });
-
-    it('maps the root alias and canonical Drive ID to the same indexed path', async () => {
+    it('publishes the actual root metadata while keeping its virtual validator stable', async () => {
         const original = drive.handle.bind(drive);
         vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
             const response = await original(input, init);
             if (requestUrl(input).pathname !== '/drive/v3/files/root') return response;
             return Response.json({ ...await response.json<Record<string, unknown>>(), id: 'canonical-root' });
         });
-        expect((await readyIndex()).status).toBe(200);
-        const index = new SyncIndexClient(env.SYNC_INDEX!, 'root');
-        expect(await index.canonicalRootId()).toBe('canonical-root');
-        for (const id of ['root', 'canonical-root']) {
-            expect((await index.resolve([], {}, id)).item?.id).toBe('canonical-root');
-            expect((await index.resolve(['a'], {}, id)).item?.id).toBe('folder-a');
-            expect(await index.isWithin('file-a1', id)).toBe(true);
-            expect(await index.resolvePathById(id)).toEqual({ segments: [], folder: true });
-        }
-        expect(await index.resolvePathById('file-a1')).toEqual({ segments: ['a', 'sub', 'f1.txt'], folder: false });
+        await readyIndex();
+        const index = new SyncIndexClient(env.SYNC_INDEX!);
+        const snapshot = await index.poll();
+        expect(snapshot.rootMetadata.id).toBe('canonical-root');
+        expect(snapshot.rootEtag).toMatch(/^"root-/);
+        expect(index.driveRootId).toBe('canonical-root');
+        const resolved = await index.resolve([], {}, undefined, true);
+        expect(resolved.rootMetadata?.id).toBe('canonical-root');
+        expect(resolved.children?.map(item => item.id)).toContain('folder-a');
+        expect((await index.resolve(['a'])).rootMetadata).toBeUndefined();
     });
 });
 
@@ -432,15 +456,34 @@ describe('SyncIndex local mutations and selective bubbling', () => {
     });
 });
 
-
 describe('SyncIndex background lifecycle', () => {
+    it('coalesces activity writes within thirty seconds without shortening the idle window', async () => {
+        now = Math.ceil(now / 30_000) * 30_000 + 1;
+        await readyIndex();
+        const changes = () => runInDurableObject(syncStub(), (_instance, state) =>
+            state.storage.sql.exec<{ writes: number }>('SELECT total_changes() AS writes').toArray()[0].writes,
+        );
+        const before = await changes();
+        now += 1000;
+        expect((await syncCall('/poll')).status).toBe(200);
+        expect(await changes()).toBe(before);
+        now += 30_000;
+        expect((await syncCall('/poll')).status).toBe(200);
+        expect(await changes()).toBe(before + 1);
+        const activeUntil = await runInDurableObject(syncStub(), (_instance, state) =>
+            JSON.parse(state.storage.sql.exec<{ value: string }>("SELECT value FROM sync_meta WHERE key = 'path_index_v2'").toArray()[0].value).activeUntil as number,
+        );
+        expect(activeUntil).toBeGreaterThanOrEqual(now + 600_000);
+        expect(activeUntil).toBeLessThan(now + 630_000);
+    });
+
     it('coalesces cold requests and publishes one flat account scan including Trash', async () => {
         drive.add({ id: 'space-folder', name: 'Space', mimeType: FOLDER, parents: ['root'] });
         drive.add({ id: 'space-child', name: 'Inside', mimeType: FOLDER, parents: ['space-folder'] });
         drive.add({ id: 'trash-folder', name: 'Trashed', mimeType: FOLDER, parents: ['space-folder'], trashed: true, explicitlyTrashed: true });
         drive.add({ id: 'trash-child', name: 'old.txt', mimeType: 'text/plain', parents: ['trash-folder'] });
         const rootId = 'space-folder';
-        const bindings = { ...env, ROOT_ID: rootId } as Env;
+        const bindings = env as Env;
         const original = drive.handle.bind(drive);
         const queries: URL[] = [];
         vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
@@ -450,36 +493,30 @@ describe('SyncIndex background lifecycle', () => {
             url.searchParams.set('pageSize', '2');
             return original(url, init);
         });
-        const cold = await Promise.all(Array.from({ length: 10 }, () => syncCall('/poll', {}, rootId)));
+        const cold = await Promise.all(Array.from({ length: 10 }, () => syncCall('/poll')));
         expect(cold.map(response => response.status)).toEqual(Array(10).fill(202));
         expect(queries).toHaveLength(0);
-        expect((await readyIndex(rootId)).status).toBe(200);
+        expect((await readyIndex()).status).toBe(200);
         expect(queries.length).toBeGreaterThan(1);
         expect(queries.every(url => url.searchParams.get('corpora') === 'user' && !url.searchParams.has('q'))).toBe(true);
-        const rows = await runInDurableObject(syncStub(rootId), (_instance, state) =>
+        const rows = await runInDurableObject(syncStub(), (_instance, state) =>
             state.storage.sql.exec<{ id: string; parent_id: string | null }>("SELECT id, parent_id FROM path_items WHERE id IN ('trash-folder', 'trash-child') ORDER BY id").toArray(),
         );
         expect(rows).toEqual([{ id: 'trash-child', parent_id: 'trash-folder' }, { id: 'trash-folder', parent_id: rootId }]);
-        const tree = await propfindTree('/webdav/', '1', bindings);
+        const tree = await propfindTree('/webdav/Space/', '1', bindings);
         expect(tree.names).toContain('Inside');
         expect(tree.names).not.toContain('Trashed');
-        expect((await callWorker('/webdav/Trashed/old.txt', {}, bindings)).status).toBe(404);
-        expect(await getFolderGenerations(rootId, [rootId, 'space-child', 'folder-a'])).toEqual({ [rootId]: expect.any(Number), 'space-child': expect.any(Number) });
+        expect((await callWorker('/webdav/Space/Trashed/old.txt', {}, bindings)).status).toBe(404);
+        expect(await getFolderGenerations([rootId, 'space-child', 'folder-a'])).toEqual({ [rootId]: expect.any(Number), 'space-child': expect.any(Number), 'folder-a': expect.any(Number) });
     });
 
-    it('keeps parentless shared records detached while allowing one as ROOT_ID', async () => {
+    it('indexes detached folders and resolves their children without root membership', async () => {
         drive.add({ id: 'shared-folder', name: 'Shared', mimeType: FOLDER, parents: [] });
-        drive.add({ id: 'shared-leaf', name: 'leaf.txt', mimeType: 'text/plain', parents: ['shared-folder'], content: new Uint8Array([1]) });
+        drive.add({ id: 'shared-leaf', name: 'leaf.txt', mimeType: 'text/plain', parents: ['shared-folder'] });
         await readyIndex();
-        const detached = await runInDurableObject(syncStub(), (_instance, state) =>
-            state.storage.sql.exec<{ parent_id: string | null }>("SELECT parent_id FROM path_items WHERE id = 'shared-folder'").toArray()[0],
-        );
-        expect(detached).toEqual({ parent_id: null });
-        expect((await callWorker('/webdav/Shared/leaf.txt')).status).toBe(404);
-        const custom = { ...env, ROOT_ID: 'shared-folder' } as Env;
-        const readable = await callWorker('/webdav/leaf.txt', {}, custom);
-        expect(readable.status).toBe(200);
-        await readable.body?.cancel();
+        const index = new SyncIndexClient(env.SYNC_INDEX!);
+        expect((await index.resolve(['leaf.txt'], {}, 'shared-folder')).item?.id).toBe('shared-leaf');
+        expect(await index.getFolderEtags(['shared-folder'])).toHaveProperty('size', 1);
     });
 
     it('restores a baseline Trash subtree by reusing stored parent relations', async () => {
@@ -529,7 +566,7 @@ describe('SyncIndex background lifecycle', () => {
         expect((await syncCall('/poll')).status).toBe(202);
         await runAlarm();
         expect((await syncCall('/poll')).status).toBe(200);
-        now += 600_001;
+        now += 630_001;
         await runAlarm();
         expect(await nextAlarm()).toBeNull();
     });
@@ -586,25 +623,23 @@ describe('SyncIndex incremental publication', () => {
         else expect(after.get('/webdav/b/')).toBe(before.get('/webdav/b/'));
     });
 
-    it('indexes external folders before moving them into ROOT_ID without subtree scans', async () => {
-        const rootId = 'space';
-        drive.add({ id: rootId, name: 'Space', mimeType: FOLDER, parents: ['root'] });
-        drive.add({ id: 'outside', name: 'Outside', mimeType: FOLDER, parents: ['root'] });
-        const bindings = { ...env, ROOT_ID: rootId } as Env;
-        const root1 = await getGraphRootEtag(bindings);
+    it('updates detached generations and reuses subtrees when moved into My Drive', async () => {
+        drive.add({ id: 'outside', name: 'Outside', mimeType: FOLDER, parents: [] });
+        const root1 = await getGraphRootEtag();
+        const before = await getFolderGenerations(['outside']);
         drive.add({ id: 'new-folder', name: 'New', mimeType: FOLDER, parents: ['outside'] });
         drive.add({ id: 'new-file', name: 'new.txt', mimeType: 'text/plain', parents: ['new-folder'] });
         const spy = vi.spyOn(drive, 'handle');
-        await refreshIndex(rootId);
-        expect(await getGraphRootEtag(bindings)).toBe(root1);
-        await drive.handle('https://www.googleapis.com/drive/v3/files/outside?addParents=space&removeParents=root', {
+        await refreshIndex();
+        expect(await getGraphRootEtag()).toBe(root1);
+        expect((await getFolderGenerations(['outside'])).outside).toBeGreaterThan(before.outside);
+        await drive.handle('https://www.googleapis.com/drive/v3/files/outside?addParents=root', {
             method: 'PATCH', headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' }, body: '{}',
         });
-        await refreshIndex(rootId);
-        expect(parseGen(await getGraphRootEtag(bindings)).gen).toBeGreaterThan(parseGen(root1).gen);
-        expect(await getFolderGenerations(rootId, ['new-folder'])).toHaveProperty('new-folder');
+        await refreshIndex();
+        expect(parseGen(await getGraphRootEtag()).gen).toBeGreaterThan(parseGen(root1).gen);
         expect(spy.mock.calls.map(([input]) => requestUrl(input)).filter(url => url.pathname === '/drive/v3/files')).toEqual([]);
-        expect((await propfindTree('/webdav/Outside/New/', '1', bindings)).names).toContain('new.txt');
+        expect((await propfindTree('/webdav/Outside/New/', '1')).names).toContain('new.txt');
     });
 
     it('resumes more than fifty change pages across alarms and a DO restart before publishing', async () => {
@@ -751,53 +786,17 @@ describe('SyncIndex write notification recovery', () => {
 });
 
 describe('SyncIndex snapshot recovery', () => {
-    it('backfills COPY metadata from an existing path index while retaining its published paths', async () => {
-        const before = await getGraphRootEtag();
-        await runInDurableObject(syncStub(), (_instance, state) => {
-            state.storage.sql.exec(`
-                ALTER TABLE path_items DROP COLUMN copy_metadata;
-                ALTER TABLE path_seed DROP COLUMN copy_metadata;
-                ALTER TABLE path_delta DROP COLUMN copy_metadata;
-                UPDATE sync_meta SET value = json_remove(value, '$.copyMetadataReady') WHERE key = 'path_index_v2';
-            `);
-        });
-        await abortAllDurableObjects();
-        drive.add({ id: 'copy-file', name: 'notes.txt', mimeType: 'text/plain', parents: ['folder-a-sub'], appProperties: { key: 'value' } });
 
-        const oldTree = await syncCall('/copy-subtree', { id: 'folder-a' });
-        expect(oldTree.status).toBe(200);
-        expect(await oldTree.json()).toMatchObject({ rootEtag: before, items: null });
-        await runAlarm();
-
-        const rebuilt = await syncCall('/copy-subtree', { id: 'folder-a' });
-        expect(rebuilt.status).toBe(200);
-        expect(await rebuilt.json()).toMatchObject({ items: expect.arrayContaining([
-            { id: 'copy-file', name: 'notes.txt', mimeType: 'text/plain', parentId: 'folder-a-sub', appProperties: { key: 'value' } },
-        ]) });
-    });
-
-    it('rebuilds legacy topology once and replaces its epoch', async () => {
-        const root1 = await getGraphRootEtag();
-        await runInDurableObject(syncStub(), (_instance, state) => {
-            state.storage.sql.exec("DELETE FROM sync_meta WHERE key NOT IN ('config_root_id', 'resolved_root_id', 'page_token', 'epoch', 'gen_seq', 'last_poll_at')");
-        });
-        await abortAllDurableObjects();
-        const spy = vi.spyOn(drive, 'handle');
-        const root2 = await getGraphRootEtag();
-        expect(parseGen(root2).epoch).not.toBe(parseGen(root1).epoch);
-        expect(spy.mock.calls.some(([input]) => requestUrl(input).pathname === '/drive/v3/files')).toBe(true);
-        spy.mockClear();
-        expect(await getGraphRootEtag()).toBe(root2);
-        expect(spy.mock.calls.some(([input]) => requestUrl(input).pathname === '/drive/v3/files')).toBe(false);
-    });
-
-    it.each([400, 410])('rebuilds for a confirmed rejected change cursor (%s)', async status => {
+    it.each([400, 410, 'removed root'] as const)('rebuilds when changes invalidate the snapshot (%s)', async status => {
         const before = await getGraphRootEtag();
         const original = drive.handle.bind(drive);
         let rejected = false;
         vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
             if (!rejected && requestUrl(input).pathname === '/drive/v3/changes') {
                 rejected = true;
+                if (status === 'removed root') {
+                    return Response.json({ changes: [{ fileId: 'root', removed: true }], newStartPageToken: 'not-published' });
+                }
                 return Response.json({ error: { message: 'Injected invalid change cursor', errors: [{ reason: 'invalid', location: 'pageToken' }] } }, { status });
             }
             return original(input, init);

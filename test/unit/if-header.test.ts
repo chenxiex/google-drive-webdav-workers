@@ -9,7 +9,7 @@ import {
 } from '../../src/webdav/if-header';
 
 const principal: AuthPrincipal = { owner: 'basic:test', id: 'test', displayName: 'test' };
-const baseConfig = { basePath: '/webdav/', rootId: 'root' };
+const baseConfig = { basePath: '/webdav/',  };
 
 describe('parseIfHeader', () => {
     it.each<[string, string, ParsedIfHeader]>([
@@ -103,7 +103,7 @@ describe('parseIfHeader', () => {
 });
 
 describe('resolveIfResource', () => {
-    it.each<[string, string, string, { basePath: string; rootId: string; publicOrigin?: string }, string | null]>([
+    it.each<[string, string, string, { basePath: string; publicOrigin?: string }, string | null]>([
         ['relative path-absolute with trailing slash', '/webdav/docs/', 'https://example.com/webdav/', baseConfig, '/docs'],
         ['same-origin absolute URI', 'https://example.com/webdav/a.txt', 'https://example.com/webdav/', baseConfig, '/a.txt'],
         ['PUBLIC_ORIGIN absolute URI', 'https://files.example.org/webdav/sub/b.txt', 'https://internal.local/webdav/a.txt', { ...baseConfig, publicOrigin: 'https://files.example.org' }, '/sub/b.txt'],

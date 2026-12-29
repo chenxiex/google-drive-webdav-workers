@@ -25,7 +25,7 @@ import { serveWeb, webOriginFor } from './ocis/web';
 import { handleTusCreate, handleTusUpload } from './tus/handler';
 import { handleDelete, handleGet, handleHead, handleLock, handleMkcol, handleOptions } from './webdav/handler';
 import { evaluateIfHeader } from './webdav/if-header';
-import { SPACE_PREFIX, classifyDavPrefix, mountConfig, resolveDavMount, spaceDavPrefix } from './webdav/mount';
+import { SPACE_PREFIX, classifyDavPrefix, resolveDavMount, spaceDavPrefix } from './webdav/mount';
 import { handlePropfind, handleProppatch } from './webdav/properties';
 import { handleCopy, handleMove } from './webdav/transfer';
 import { handlePut } from './webdav/upload';
@@ -142,7 +142,6 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
     try {
         const config = resolveConfig(env);
         const webOrigin = env.ASSETS ? webOriginFor(url, config) : undefined;
-        const linkOrigin = env.SYNC_INDEX ? webOrigin : undefined;
 
         if (pathname === '/.well-known/webfinger') {
             return handleWebFinger(request);
@@ -183,7 +182,7 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             return pathname.endsWith('/user')
                 ? handleOcsUser(request, version, auth)
                 : handleOcsCapabilities(request, version, {
-                    search: !!env.SYNC_INDEX, chunks: !!env.CHUNK_UPLOADS, privateLinks: !!linkOrigin,
+                    chunks: !!env.CHUNK_UPLOADS, privateLinks: !!webOrigin,
                 });
         }
         const settingsList = SETTINGS_LISTS.get(pathname);
@@ -223,7 +222,7 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             if (auth instanceof Response) return auth;
             const missingDrive = assertDriveConfigured(config);
             if (missingDrive) return missingDrive;
-            return await handleSearchReport(createDriveClient(config, env), request, reportSpacePrefix, linkOrigin);
+            return await handleSearchReport(createDriveClient(config, env), request, reportSpacePrefix, webOrigin);
         }
         if (pathname.startsWith(CHUNK_PREFIX) && env.CHUNK_UPLOADS) {
             const auth = await authenticateRequest(request, env, config, { preferBearer: true });
@@ -235,7 +234,7 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
         const davPrefix = classifyDavPrefix(pathname, config);
         if (!davPrefix) {
             if (method === 'GET' || method === 'HEAD') {
-                return await serveWeb(request, env, config, webOrigin);
+                return await serveWeb(request, env, webOrigin);
             }
             return new Response('404 Not Found', { status: 404 });
         }
@@ -250,10 +249,10 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
 
         const missingDrive = assertDriveConfigured(config);
         const drive = createDriveClient(config, env);
-        const mount = resolveDavMount(pathname, davPrefix.kind === 'space' && !missingDrive ? await mountConfig(drive) : config, auth);
+        const mount = resolveDavMount(pathname, config, auth);
         if (!mount) return new Response('404 Not Found', { status: 404 });
         if (method === 'OPTIONS' && mount.kind === 'remote-webdav' && isRootAddress(mount)) {
-            return handleOcisDavOptions(Boolean(env.SYNC_INDEX));
+            return handleOcisDavOptions();
         }
         if (missingDrive) return missingDrive;
 
@@ -275,12 +274,12 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
 
         switch (method) {
             case 'OPTIONS':
-                return handleOptions(mount.isTusPath, Boolean(drive.sync));
+                return handleOptions(mount.isTusPath);
             case 'REPORT':
-                if (!mount.isTusPath) return await handleSearchReport(drive, request, reportSpacePrefix ?? SPACE_PREFIX, linkOrigin);
+                if (!mount.isTusPath) return await handleSearchReport(drive, request, reportSpacePrefix ?? SPACE_PREFIX, webOrigin);
                 break;
             case 'PROPFIND':
-                return await handlePropfind(drive, request, mount, linkOrigin);
+                return await handlePropfind(drive, request, mount, webOrigin);
             case 'PROPPATCH':
                 return await handleProppatch(drive, request, mount);
             case 'MKCOL':

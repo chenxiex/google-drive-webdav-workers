@@ -181,7 +181,7 @@ export function handleOcsUser(request: Request, version: OcsVersion, principal: 
 export function handleOcsCapabilities(
     request: Request,
     version: OcsVersion,
-    features: { search: boolean; chunks: boolean; privateLinks: boolean },
+    features: { chunks: boolean; privateLinks: boolean },
 ): Response {
     const { capabilities } = CAPABILITIES_DATA;
     const caps = {
@@ -189,7 +189,6 @@ export function handleOcsCapabilities(
         files: { ...capabilities.files, bigfilechunking: features.chunks, privateLinks: features.privateLinks },
         dav: { chunking: features.chunks ? '1.0' : '' },
     };
-    if (!features.search) return ocsResponse(request, version, { ...CAPABILITIES_DATA, capabilities: caps });
     return ocsResponse(request, version, {
         ...CAPABILITIES_DATA,
         capabilities: {

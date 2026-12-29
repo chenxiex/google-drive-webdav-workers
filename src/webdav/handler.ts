@@ -1,8 +1,8 @@
-import { type DriveClient } from '../drive/client';
-import { addressKey, isRootAddress, FOLDER_MIME, type UploadedDriveFile, fileEtag } from '../drive/types';
+import { type IndexedDriveClient } from '../drive/client';
+import { addressKey, isRootAddress, isVirtualParent, FOLDER_MIME, type UploadedDriveFile, fileEtag } from '../drive/types';
 import { StatusError, errorStatus, retryAfterHeaders } from '../http';
 import { evaluateHttpPreconditions, hasHttpPreconditions, lastModifiedTimestamp } from '../http-preconditions';
-import { resourceId, spaceId } from '../ocis/ids';
+import { resourceId, ROOT_RESOURCE_ID } from '../ocis/ids';
 import { type AuthPrincipal } from '../ocis/profile';
 import { TUS_CHECKSUM_ALGORITHMS, TUS_EXTENSIONS, TUS_VERSION } from '../tus/protocol';
 import { evaluateIfHeader } from './if-header';
@@ -10,11 +10,11 @@ import { type DavMount } from './mount';
 import { checkWritePreconditions } from './preconditions';
 import { handlePreview } from './preview';
 
-export function handleOptions(isTusPath = false, supportsSearch = false): Response {
+export function handleOptions(isTusPath = false): Response {
     // Locking (Class 2) is not implemented; PATCH is supported only on TUS upload URLs.
     const allowed_methods = [
         'GET', 'HEAD', 'OPTIONS', 'PUT', 'PROPFIND', 'PROPPATCH', 'MKCOL', 'DELETE', 'MOVE', 'COPY', 'POST',
-        ...(isTusPath ? ['PATCH'] : supportsSearch ? ['REPORT'] : []),
+        isTusPath ? 'PATCH' : 'REPORT',
     ].join(',');
     return new Response(null, {
         status: 200,
@@ -31,7 +31,7 @@ export function handleOptions(isTusPath = false, supportsSearch = false): Respon
     });
 }
 
-export async function handleMkcol(drive: DriveClient, request: Request, mount: DavMount): Promise<Response> {
+export async function handleMkcol(drive: IndexedDriveClient, request: Request, mount: DavMount): Promise<Response> {
     if (request.body) {
         const reader = request.body.getReader();
         try {
@@ -48,13 +48,14 @@ export async function handleMkcol(drive: DriveClient, request: Request, mount: D
         }
     }
 
-    if (isRootAddress(mount)) return new Response(null, { status: 405 });
-    const { name, parentId, existing: metadata } = await drive.resolveTarget(mount, hasHttpPreconditions(request));
-    if (metadata) return new Response('<D:error xmlns:D="DAV:"><D:exception>MethodNotAllowed</D:exception><D:message>The resource you tried to create already exists</D:message></D:error>', { status: 405 });
+    if (isRootAddress(mount) || isVirtualParent(mount)) return new Response(null, { status: 405 });
+    const target = await drive.resolveTarget(mount, hasHttpPreconditions(request));
+    if (target.kind === 'existing') return new Response('<D:error xmlns:D="DAV:"><D:exception>MethodNotAllowed</D:exception><D:message>The resource you tried to create already exists</D:message></D:error>', { status: 405 });
 
     const precondition = await checkWritePreconditions(drive, request, null);
     if (precondition) return precondition;
 
+    const { name, parentId } = target;
     const response = await drive.createFolder(name, parentId);
 
     if (response.ok) {
@@ -87,7 +88,7 @@ function conditionalReadResponse(status: 304 | 412, etag: string | undefined, la
     return response;
 }
 
-export async function handleGet(drive: DriveClient, request: Request, mount: DavMount, principal: AuthPrincipal): Promise<Response> {
+export async function handleGet(drive: IndexedDriveClient, request: Request, mount: DavMount, principal: AuthPrincipal): Promise<Response> {
     const url = new URL(request.url);
     if (url.searchParams.get('preview') === '1') {
         return await handlePreview(drive, request, mount);
@@ -103,6 +104,7 @@ export async function handleGet(drive: DriveClient, request: Request, mount: Dav
         while (metadata) {
             if (metadata.mimeType === FOLDER_MIME) return methodNotAllowedOnCollection();
 
+            if (metadata.capabilities?.canDownload === false) return new Response(null, { status: 403 });
             const etag = fileEtag(metadata);
             if (failedRevision && !(await evaluateIfHeader(drive, request, mount, principal, { etag }))) {
                 return new Response('Precondition Failed', { status: 412 });
@@ -135,7 +137,7 @@ export async function handleGet(drive: DriveClient, request: Request, mount: Dav
                 result.headers.set('Content-Security-Policy', "sandbox; default-src 'none'");
                 result.headers.set('X-Content-Type-Options', 'nosniff');
                 result.headers.set('Accept-Ranges', 'bytes');
-                if (response.ok) result.headers.set('OC-FileID', resourceId(spaceId(await drive.canonicalRootId()), metadata.id));
+                if (response.ok) result.headers.set('OC-FileID', resourceId(metadata.id));
                 setFileValidators(result.headers, etag, lastModified);
                 return result;
             }
@@ -171,7 +173,7 @@ export async function handleGet(drive: DriveClient, request: Request, mount: Dav
     }
 }
 
-export async function handleHead(drive: DriveClient, request: Request, mount: DavMount): Promise<Response> {
+export async function handleHead(drive: IndexedDriveClient, request: Request, mount: DavMount): Promise<Response> {
     const metadata = await drive.resolveResource(mount, { bypassLeafCache: true });
     if (metadata) {
         const size = metadata.size ? metadata.size.toString() : '0';
@@ -186,7 +188,7 @@ export async function handleHead(drive: DriveClient, request: Request, mount: Da
         return new Response(null, {
             status: 200,
             headers: {
-                'OC-FileID': resourceId(spaceId(await drive.canonicalRootId()), metadata.id),
+                'OC-FileID': isRootAddress(mount) ? ROOT_RESOURCE_ID : resourceId(metadata.id),
                 'Content-Length': size,
                 'Content-Type': mimeType,
                 'Last-Modified': new Date(lastModified ?? Date.now()).toUTCString(),
@@ -198,13 +200,15 @@ export async function handleHead(drive: DriveClient, request: Request, mount: Da
     return new Response(null, { status: 404 });
 }
 
-export async function handleDelete(drive: DriveClient, request: Request, mount: DavMount): Promise<Response> {
-    if (isRootAddress(mount)) return new Response(null, { status: 403 });
+export async function handleDelete(drive: IndexedDriveClient, request: Request, mount: DavMount): Promise<Response> {
+    if (isRootAddress(mount) || isVirtualParent(mount)) return new Response(null, { status: 403 });
     const metadata = await drive.resolveResource(mount, { bypassLeafCache: hasHttpPreconditions(request) });
     if (metadata) {
         const precondition = await checkWritePreconditions(drive, request, metadata);
         if (precondition) return precondition;
 
+        await drive.checkMutable(metadata);
+        if (metadata.capabilities?.canTrash === false) return new Response(null, { status: 403 });
         let confirmed = false;
         let deleted: UploadedDriveFile | null = null;
         let uncertain = false;
@@ -223,12 +227,12 @@ export async function handleDelete(drive: DriveClient, request: Request, mount: 
             if (confirmed) {
                 await drive.notifySync({
                     items: deleted?.id ? [{ ...deleted, id: deleted.id }] : [],
-                    ...(!deleted?.id ? { invalidate: [metadata.parents?.[0] ?? drive.config.rootId] } : {}),
+                    ...(!deleted?.id ? { invalidate: [metadata.parents?.[0] ?? metadata.id] } : {}),
                 }).catch(error => console.error('DELETE sync update failed:', error));
             } else if (uncertain) {
                 await drive.notifySync({
                     items: [],
-                    invalidate: [metadata.parents?.[0] ?? drive.config.rootId],
+                    invalidate: [metadata.parents?.[0] ?? metadata.id],
                 }).catch(error => console.error('DELETE sync touch failed:', error));
             }
             // Evict even after an ambiguous upstream failure. Clear local paths

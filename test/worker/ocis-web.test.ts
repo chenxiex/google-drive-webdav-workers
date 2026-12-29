@@ -18,7 +18,6 @@ function webBindings(overrides: Partial<Env> = {}) {
 
 it.each([
     ['with search', {}, ['files', 'preview', 'pdf-viewer', 'search']],
-    ['without a sync index', { SYNC_INDEX: undefined }, ['files', 'preview', 'pdf-viewer']],
 ] as const)('serves public same-origin Web configuration %s', async (_label, overrides, apps) => {
     const { bindings } = webBindings(overrides);
     const response = await invokeWorker(bindings, '/config.json');
@@ -53,7 +52,7 @@ it.each([
     ['no asset binding', '/', { ASSETS: undefined }, 404],
     ['disabled client', '/config.json', { OIDC_CLIENTS: '[]' }, 503],
     ['other issuer', '/', { PUBLIC_ORIGIN: 'https://other.example.org' }, 503],
-    ['other Space', '/f/gdrive$other', { ROOT_ID: 'mount-root' }, 404],
+    ['other Space', '/f/gdrive$other', {}, 404],
     ['legacy ID', '/f/personal$root!photo', {}, 404],
     ['bare ID', '/f/photo', {}, 404],
     ['unknown API', '/graph/v1.0/other', {}, 404],
@@ -69,7 +68,7 @@ it.each([
 it.each([
     ['gdrive%24root', 'gdrive$root'],
     ['gdrive$root!photo?openWithDefaultApp=false&unrelated=test', 'gdrive$root%21photo?openWithDefaultApp=false'],
-    ['gdrive$canonical!canonical', 'gdrive$canonical%21canonical'],
+    ['gdrive$root!~i-file', 'gdrive$root%21~i-file'],
 ])('routes %s to Web without disclosing the path before sign-in', async (id, target) => {
     const { bindings } = webBindings();
     const response = await invokeWorker(bindings, '/f/' + id);
@@ -80,7 +79,6 @@ it.each([
 it.each([
     ['configured Web', {}, true],
     ['no assets', { ASSETS: undefined }, false],
-    ['no index', { SYNC_INDEX: undefined }, false],
     ['no Web client', { OIDC_CLIENTS: '[]' }, false],
 ] as const)('advertises permanent links with %s', async (_label, overrides, enabled) => {
     const { bindings } = webBindings(overrides);

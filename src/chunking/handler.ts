@@ -1,5 +1,5 @@
-import { type DriveClient } from '../drive/client';
-import { FOLDER_MIME } from '../drive/types';
+import { type IndexedDriveClient } from '../drive/client';
+import { FOLDER_MIME, targetDetails } from '../drive/types';
 import { decodeRelativeSegments } from '../http';
 import { type AuthPrincipal } from '../ocis/profile';
 import { parseUnixMtime } from '../tus/protocol';
@@ -13,7 +13,7 @@ export const CHUNK_PREFIX = '/remote.php/dav/uploads/';
 
 export async function handleChunkRequest(
     request: Request,
-    drive: DriveClient,
+    drive: IndexedDriveClient,
     principal: AuthPrincipal,
     namespace: DurableObjectNamespace<ChunkUpload>,
 ): Promise<Response> {
@@ -32,7 +32,7 @@ export async function handleChunkRequest(
     }
 
     // A transfer ID is client-chosen. Never let it address another user's session.
-    const id = namespace.idFromName(JSON.stringify([drive.config.rootId, principal.owner, transfer]));
+    const id = namespace.idFromName(JSON.stringify([principal.owner, transfer]));
     const stub = namespace.get(id);
     const headers = new Headers();
     for (const key of ['Content-Type', 'Content-Length', 'Depth', 'OC-Total-Length', 'OC-Checksum']) {
@@ -50,7 +50,9 @@ export async function handleChunkRequest(
     const targetPath = mount.fpath;
     const rawMtime = request.headers.get('X-OC-Mtime');
     const modifiedTime = rawMtime === null ? undefined : parseUnixMtime(rawMtime);
-    const { parentId, existing: target } = await drive.resolveTarget(mount, true);
+    const { parentId, existing: target } = targetDetails(await drive.resolveTarget(mount, true));
+    if (!parentId) return new Response('Destination parent is unavailable', { status: 409 });
+    if (target?.capabilities?.canTrash === false) return new Response(null, { status: 403 });
     if (target && request.headers.get('Overwrite')?.toUpperCase() === 'F') return new Response(null, { status: 412 });
     if (target?.mimeType === FOLDER_MIME) return new Response('Cannot overwrite a collection', { status: 409 });
     const precondition = await checkWritePreconditions(drive, request, target);

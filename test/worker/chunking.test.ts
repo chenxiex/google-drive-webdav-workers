@@ -47,7 +47,7 @@ function bytes(size: number): Uint8Array {
 
 function sessionStub(path: string) {
     const namespace = env.CHUNK_UPLOADS!;
-    const id = namespace.idFromName(JSON.stringify(['root', 'basic:test', path.split('/').pop()]));
+    const id = namespace.idFromName(JSON.stringify(['basic:test', path.split('/').pop()]));
     return namespace.get(id);
 }
 

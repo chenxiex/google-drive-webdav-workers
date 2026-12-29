@@ -36,16 +36,27 @@ export interface IndexedCopyItem extends IndexedPathItem, CopyMetadata {
 
 export interface PathResolution {
     item: IndexedPathItem | null;
+    missingAnchor?: boolean;
     // Only a missing last segment can be created in this parent.
     missingLeafParentId?: string;
     ambiguity?: { parentId: string; name: string; ids: string[]; segmentIndex: number };
 }
 
-export interface IndexedFolderPath {
-    segments: string[];
-    folderEtag?: string;
-}
-
 export function folderEtag(folderId: string, epoch: string, etagGen: number): string {
     return `"${folderId}-${epoch}-${etagGen}"`;
+}
+
+export interface SearchPathInput {
+    id: string;
+    name: string;
+    parentId?: string;
+    folder: boolean;
+}
+
+export interface SearchPath {
+    segments: string[] | null;
+    parentId: string | null;
+    parentVisible: boolean;
+    ambiguous: boolean;
+    folderEtag?: string;
 }

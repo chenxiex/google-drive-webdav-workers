@@ -51,10 +51,10 @@ export function handleStatusPhp(request: Request): Response {
     });
 }
 
-export function handleOcisDavOptions(supportsSearch = false): Response {
+export function handleOcisDavOptions(): Response {
     const allowedMethods = [
         'GET', 'HEAD', 'OPTIONS', 'PUT', 'PROPFIND', 'PROPPATCH', 'MKCOL', 'DELETE', 'MOVE', 'COPY', 'POST',
-        ...(supportsSearch ? ['REPORT'] : []),
+        'REPORT',
     ].join(', ');
     return new Response(null, {
         status: 204,

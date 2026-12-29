@@ -57,7 +57,7 @@ If a recently recreated staging hostname fails to resolve, check DNS from inside
 Use a dedicated, unlocked Android device with USB debugging authorized and ownCloud 5.0.0 (`com.owncloud.android`) installed. Set `ANDROID_SERIAL` when more than one device is connected. The app must be able to reach the staging origin directly. It cannot add the fixture's `X-Dev-Gate` header.
 
 1. Deploy staging and sync secrets as described below. Keep the Access policy on `/oauth/authorize`.
-2. If staging overrides `OIDC_CLIENTS`, include `owncloud-android`. In ownCloud, enter the HTTPS origin without the DAV path. Complete Access in the browser, accept the return to ownCloud and open the personal file list. Dismiss any first-run dialogs. The signed-in account and the Basic Auth fixture must see the same isolated `ROOT_ID`.
+2. If staging overrides `OIDC_CLIENTS`, include `owncloud-android`. In ownCloud, enter the HTTPS origin without the DAV path. Complete Access in the browser, accept the return to ownCloud and open the personal file list. Dismiss any first-run dialogs. The signed-in account and the Basic Auth fixture must see the same dedicated test account.
 3. Leave the list at the top with the screen on. Run the following command without interacting with the phone.
 
 ```bash
@@ -89,8 +89,7 @@ LIVE_OWNCLOUD_ANDROID=1 LIVE_WEBDAV_URL=https://<staging-host> LIVE_ANDROID_CAME
 - Copy `wrangler.staging.example.jsonc` to `wrangler.staging.jsonc` (gitignored) and set your staging custom domain. For [Web staging](../../docs/owncloud-web.md#enable-web), copy the optional `build` and `assets` settings from `wrangler.jsonc` into that local file. Never commit `wrangler.staging.jsonc`, `.env`, personal hostnames, or secrets, and never print secret values in terminal output or logs.
 - Keep `"workers_dev": false` and `"preview_urls": false` in `wrangler.staging.jsonc` so all staging traffic is forced through your custom domain and its Cloudflare Edge WAF gate (e.g. requiring the `X-Dev-Gate` header from `.env`).
 - **Google Drive sandbox isolation**:
-  - Use either a dedicated test Google account or set `ROOT_ID` in `.env` to a dedicated sandbox subfolder's **Google Drive Folder ID** (from the folder URL `https://drive.google.com/drive/folders/<ID>`, *not* the folder display name).
-  - Remember `ROOT_ID` is an application-layer root mapping only; it protects non-sandbox Drive files from Worker mutations, but does not narrow the OAuth refresh token's Google API scope.
+  - Use a dedicated test Google account. All authenticated users can access the account's supported Drive items, including shared files. The fixture creates a temporary directory to organize and clean up its own test files. That directory does not constrain the Worker's access.
 
 ### 2. Deploy, Test, and Tear Down
 

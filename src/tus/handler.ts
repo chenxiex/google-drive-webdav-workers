@@ -1,6 +1,6 @@
-import { type DriveClient } from '../drive/client';
+import { type IndexedDriveClient } from '../drive/client';
 import { DriveOAuthError } from '../drive/oauth';
-import { addressKey, FOLDER_MIME, type UploadedDriveFile, fileEtag } from '../drive/types';
+import { addressKey, FOLDER_MIME, type UploadedDriveFile, fileEtag, targetDetails } from '../drive/types';
 import { StatusError, pathJoin, retryAfterHeaders } from '../http';
 import { matchesIfMatch } from '../http-preconditions';
 import { type AuthPrincipal } from '../ocis/profile';
@@ -54,7 +54,7 @@ function tusVersion(request: Request, allowOmittedOnHead = false): Response | un
 }
 
 async function uploadSingleShotCreation(
-    drive: DriveClient,
+    drive: IndexedDriveClient,
     uploadUrl: string,
     bytes: Uint8Array,
 ): Promise<UploadedDriveFile> {
@@ -78,23 +78,23 @@ async function uploadSingleShotCreation(
 }
 
 async function cleanupFailedChecksum(
-    drive: DriveClient,
+    drive: IndexedDriveClient,
     targetPath: string,
-    parentId: string,
+    parentId: string | null,
     fileId: string | null,
     isNew: boolean,
 ): Promise<void> {
     if (isNew && fileId) {
         await drive.trashFile(fileId).catch(() => undefined);
     }
-    await drive.notifySync({ items: [], invalidate: [parentId] })
+    await drive.notifySync({ items: [], invalidate: [parentId ?? fileId!] })
         .catch(() => console.error('TUS sync update failed'));
     await drive.cache.invalidateFileAndParent(targetPath)
         .catch(() => console.error('TUS cache invalidation failed'));
 }
 
 export async function handleTusCreate(
-    drive: DriveClient,
+    drive: IndexedDriveClient,
     env: Env,
     principal: AuthPrincipal,
     request: Request,
@@ -117,7 +117,7 @@ export async function handleTusCreate(
 }
 
 async function createTusUpload(
-    drive: DriveClient,
+    drive: IndexedDriveClient,
     env: Env,
     principal: AuthPrincipal,
     request: Request,
@@ -174,13 +174,14 @@ async function createTusUpload(
     if (/[\x00-\x1f\x7f\\]/.test(fpath) || fpath.split('/').some(seg => seg === '.' || seg === '..')) {
         return tusError('Invalid upload path', 400);
     }
-    if (metadata.filename === undefined && fpath.endsWith('/') && !(mount.anchorId && fpath === '/')) {
+    if (metadata.filename === undefined && fpath.endsWith('/') && !((mount.anchorId || mount.singleId) && fpath === '/')) {
         return tusError('A filename is required', 400);
     }
-    const address = { anchorId: mount.anchorId, fpath: metadata.filename === undefined ? fpath : pathJoin(fpath, metadata.filename) };
+    const address = { anchorId: mount.anchorId, singleId: mount.singleId, fpath: metadata.filename === undefined ? fpath : pathJoin(fpath, metadata.filename) };
     const targetPath = addressKey(address);
     const ifMatch = request.headers.get('If-Match');
-    const { name, parentId, existing } = await drive.resolveTarget(address, ifMatch !== null);
+    const { name, parentId, existing } = targetDetails(await drive.resolveTarget(address, ifMatch !== null));
+    if (existing?.capabilities?.canModifyContent === false) return tusError('Content modification is not permitted', 403);
     if (existing?.mimeType === FOLDER_MIME) return tusError('Cannot overwrite a collection', 409);
     const existingFileId = existing?.id || null;
     if (!matchesIfMatch(ifMatch, existing ? fileEtag(existing) : undefined, Boolean(existing))) {
@@ -256,19 +257,18 @@ async function createTusUpload(
 
         await drive.notifySync({
             items: completedFile.id ? [{ ...completedFile, id: completedFile.id }] : [],
-            ...(!completedFile.id ? { invalidate: [parentId] } : {}),
+            ...(!completedFile.id ? { invalidate: [parentId ?? fileId!] } : {}),
         })
             .catch(() => console.error('TUS sync update failed'));
         await drive.cache.invalidateFileAndParent(targetPath)
             .catch(() => console.error('TUS cache invalidation failed'));
 
         const headers = tusHeaders({ Location: location, 'Upload-Offset': String(totalSize) });
-        applyCompletionHeaders(headers, await drive.canonicalRootId(), { ...completedFile, ...(fileId ? { id: fileId } : {}) });
+        applyCompletionHeaders(headers, { ...completedFile, ...(fileId ? { id: fileId } : {}) });
         return new Response(null, { status: 201, headers });
     }
 
     const session: TusSession = {
-        rootId: await drive.canonicalRootId(),
         uploadUrl,
         totalSize,
         targetPath,
@@ -298,7 +298,7 @@ async function createTusUpload(
 }
 
 export async function handleTusUpload(
-    drive: DriveClient,
+    drive: IndexedDriveClient,
     env: Env,
     owner: string,
     request: Request,
@@ -322,21 +322,21 @@ export async function handleTusUpload(
 
     if (response.headers.get('x-tus-complete') === '1') {
         const targetPath = decodeURIComponent(response.headers.get('x-tus-target-path')!);
-        const parentId = response.headers.get('x-tus-parent-id')!;
+        const parentId = response.headers.get('x-tus-parent-id');
         let file: UploadedDriveFile | null = null;
         try {
             file = JSON.parse(decodeURIComponent(response.headers.get('x-tus-file') ?? '')) as UploadedDriveFile;
         } catch { /* An unreadable completion still reconciles through the change feed. */ }
         await drive.notifySync({
             items: file?.id ? [{ ...file, id: file.id }] : [],
-            ...(!file?.id ? { invalidate: [parentId] } : {}),
+            ...(!file?.id ? { invalidate: [parentId ?? response.headers.get('x-tus-file-id')!] } : {}),
         })
             .catch(() => console.error('TUS sync update failed'));
         await drive.cache.invalidateFileAndParent(targetPath)
             .catch(() => console.error('TUS cache invalidation failed'));
     } else if (response.headers.get('x-tus-checksum-mismatch') === '1') {
         const targetPath = decodeURIComponent(response.headers.get('x-tus-target-path')!);
-        const parentId = response.headers.get('x-tus-parent-id')!;
+        const parentId = response.headers.get('x-tus-parent-id');
         const fileId = response.headers.get('x-tus-file-id');
         const isNew = response.headers.get('x-tus-is-new') === '1';
         await cleanupFailedChecksum(drive, targetPath, parentId, fileId, isNew);

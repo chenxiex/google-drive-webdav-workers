@@ -278,8 +278,7 @@ describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth chec
     });
 
     it('emits Desktop and Android oc:* properties, stabilizes oc:id across MOVE, and enforces root/read-only rules', async () => {
-        drive.add({ id: 'custom-root', name: 'Workspace', mimeType: FOLDER, parents: ['outside-parent'] });
-        drive.add({ id: 'child-dir', name: 'sub', mimeType: FOLDER, parents: ['custom-root'] });
+        drive.add({ id: 'child-dir', name: 'sub', mimeType: FOLDER, parents: ['root'] });
         drive.add({ id: 'child-file', name: 'item.txt', mimeType: 'text/plain', size: 5, content: new Uint8Array([1, 2, 3, 4, 5]), parents: ['child-dir'] });
         drive.add({
             id: 'child-img',
@@ -287,64 +286,64 @@ describe('OC-07 PROPFIND oCIS properties, Prefer: return=minimal, and Depth chec
             mimeType: 'image/png',
             size: 4,
             content: new Uint8Array([1, 2, 3, 4]),
-            parents: ['custom-root'],
+            parents: ['root'],
             thumbnailLink: 'https://thumb.example/pic',
         });
         installDriveMock(drive);
 
-        const customEnv = oidcBindings({ ROOT_ID: 'custom-root', ASSETS: {} as Fetcher });
-        const propXml = await (await invokeWorker(customEnv, '/dav/spaces/gdrive$custom-root/', {
+        const customEnv = oidcBindings({ ASSETS: {} as Fetcher });
+        const propXml = await (await invokeWorker(customEnv, '/dav/spaces/gdrive$root/', {
             method: 'PROPFIND',
             headers: { ...AUTH, Depth: '1' },
         })).text();
         const doc = xml(propXml);
         const responses = Array.from(doc.getElementsByTagNameNS(DAV, 'response'));
-        expect(responses).toHaveLength(3);
+        expect(responses).toHaveLength(5);
 
         const byHref = new Map(responses.map(node => [node.getElementsByTagNameNS(DAV, 'href')[0]?.textContent, node]));
-        const rootNode = byHref.get('/dav/spaces/gdrive$custom-root/')!;
-        expect(rootNode.getElementsByTagNameNS(OC, 'id')[0]?.textContent).toBe('gdrive$custom-root!custom-root');
-        expect(rootNode.getElementsByTagNameNS(OC, 'fileid')[0]?.textContent).toBe('gdrive$custom-root!custom-root');
-        expect(rootNode.getElementsByTagNameNS(OC, 'spaceid')[0]?.textContent).toBe('gdrive$custom-root');
-        expect(propValue(rootNode, OC, 'file-parent')).toBe('gdrive$custom-root');
-        expect(propValue(rootNode, OC, 'privatelink')).toBe(ORIGIN + '/f/gdrive$custom-root%21custom-root');
-        expect(rootNode.getElementsByTagNameNS(OC, 'name')[0]?.textContent).toBe('Workspace');
+        const rootNode = byHref.get('/dav/spaces/gdrive$root/')!;
+        expect(rootNode.getElementsByTagNameNS(OC, 'id')[0]?.textContent).toBe('gdrive$root!root');
+        expect(rootNode.getElementsByTagNameNS(OC, 'fileid')[0]?.textContent).toBe('gdrive$root!root');
+        expect(rootNode.getElementsByTagNameNS(OC, 'spaceid')[0]?.textContent).toBe('gdrive$root');
+        expect(propValue(rootNode, OC, 'file-parent')).toBe('gdrive$root');
+        expect(propValue(rootNode, OC, 'privatelink')).toBe(ORIGIN + '/f/gdrive$root%21root');
+        expect(rootNode.getElementsByTagNameNS(OC, 'name')[0]?.textContent).toBe('My Drive');
         expect(rootNode.getElementsByTagNameNS(OC, 'permissions')[0]?.textContent).toBe('RDNVCK');
         expect(rootNode.getElementsByTagNameNS(OC, 'size')[0]?.textContent).toBe('0');
         expect(rootNode.getElementsByTagNameNS(OC, 'has-preview')[0]?.textContent).toBe('0');
         expect(rootNode.getElementsByTagNameNS(DAV, 'getcontentlength').length).toBe(0);
 
-        const dirNode = byHref.get('/dav/spaces/gdrive$custom-root/sub/')!;
-        expect(dirNode.getElementsByTagNameNS(OC, 'file-parent')[0]?.textContent).toBe('gdrive$custom-root!custom-root');
+        const dirNode = byHref.get('/dav/spaces/gdrive$root/sub/')!;
+        expect(dirNode.getElementsByTagNameNS(OC, 'file-parent')[0]?.textContent).toBe('gdrive$root!root');
         expect(dirNode.getElementsByTagNameNS(OC, 'permissions')[0]?.textContent).toBe('RDNVCK');
         expect(dirNode.getElementsByTagNameNS(OC, 'size')[0]?.textContent).toBe('0');
         expect(dirNode.getElementsByTagNameNS(OC, 'has-preview')[0]?.textContent).toBe('0');
         expect(dirNode.getElementsByTagNameNS(DAV, 'getcontentlength').length).toBe(0);
 
-        const imgNode = byHref.get('/dav/spaces/gdrive$custom-root/pic.png')!;
-        expect(propValue(imgNode, OC, 'privatelink')).toBe(ORIGIN + '/f/gdrive$custom-root%21child-img');
-        expect(imgNode.getElementsByTagNameNS(OC, 'id')[0]?.textContent).toBe('gdrive$custom-root!child-img');
-        expect(imgNode.getElementsByTagNameNS(OC, 'file-parent')[0]?.textContent).toBe('gdrive$custom-root!custom-root');
+        const imgNode = byHref.get('/dav/spaces/gdrive$root/pic.png')!;
+        expect(propValue(imgNode, OC, 'privatelink')).toBe(ORIGIN + '/f/gdrive$root%21child-img');
+        expect(imgNode.getElementsByTagNameNS(OC, 'id')[0]?.textContent).toBe('gdrive$root!child-img');
+        expect(imgNode.getElementsByTagNameNS(OC, 'file-parent')[0]?.textContent).toBe('gdrive$root!root');
         expect(imgNode.getElementsByTagNameNS(OC, 'permissions')[0]?.textContent).toBe('RDNVW');
         expect(imgNode.getElementsByTagNameNS(OC, 'size')[0]?.textContent).toBe('4');
         expect(imgNode.getElementsByTagNameNS(OC, 'has-preview')[0]?.textContent).toBe('1');
         expect(imgNode.getElementsByTagNameNS(OC, 'checksum')[0]?.textContent).toContain('SHA1:');
 
         // MOVE preserves oc:id and updates oc:file-parent
-        expect((await invokeWorker(customEnv, '/dav/spaces/gdrive$custom-root/sub/item.txt', {
+        expect((await invokeWorker(customEnv, '/dav/spaces/gdrive$root/sub/item.txt', {
             method: 'MOVE',
-            headers: { ...AUTH, Destination: ORIGIN + '/dav/spaces/gdrive$custom-root/moved-item.txt' },
+            headers: { ...AUTH, Destination: ORIGIN + '/dav/spaces/gdrive$root/moved-item.txt' },
         })).status).toBe(201);
-        const movedDoc = xml(await (await invokeWorker(customEnv, '/dav/spaces/gdrive$custom-root/moved-item.txt', {
+        const movedDoc = xml(await (await invokeWorker(customEnv, '/dav/spaces/gdrive$root/moved-item.txt', {
             method: 'PROPFIND',
             headers: { ...AUTH, Depth: '0' },
         })).text());
-        expect(propValue(movedDoc, OC, 'id')).toBe('gdrive$custom-root!child-file');
-        expect(propValue(movedDoc, OC, 'file-parent')).toBe('gdrive$custom-root!custom-root');
+        expect(propValue(movedDoc, OC, 'id')).toBe('gdrive$root!child-file');
+        expect(propValue(movedDoc, OC, 'file-parent')).toBe('gdrive$root!root');
         expect(propValue(movedDoc, OC, 'has-preview')).toBe('0');
 
         // Live oc:* properties are protected on PROPPATCH (403) while oc:checksums remains a 200 no-op
-        const patchRes = await invokeWorker(customEnv, '/dav/spaces/gdrive$custom-root/moved-item.txt', {
+        const patchRes = await invokeWorker(customEnv, '/dav/spaces/gdrive$root/moved-item.txt', {
             method: 'PROPPATCH',
             headers: AUTH,
             body: `<D:propertyupdate xmlns:D="DAV:" xmlns:oc="${OC}"><D:set><D:prop><oc:id>fake</oc:id><oc:privatelink>fake</oc:privatelink><oc:permissions>R</oc:permissions><oc:checksums><oc:checksum>SHA1:0000</oc:checksum></oc:checksums></D:prop></D:set></D:propertyupdate>`,

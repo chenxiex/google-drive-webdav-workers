@@ -10,7 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { workerBindings } from '../support/drive-bindings';
 import { serveMockDrive } from '../support/local-runtime';
 import { exerciseWebDiscovery, previewFiles, png } from './fixtures/web-discovery';
-import { exerciseWebFiles } from './fixtures/web-files';
+import { downloadFile, exerciseWebFiles } from './fixtures/web-files';
 import { exerciseWebResume } from './fixtures/web-resume';
 import { startWebIssuer, watchWebLogin } from './fixtures/web-oidc';
 import { FOLDER, MockDrive } from '../support/mock-drive';
@@ -25,6 +25,7 @@ describe.skipIf(!assets)('ownCloud Web with MockDrive', () => {
     let recoveringOldPath = false;
     const failures: string[] = [];
     const drive = new MockDrive();
+    const virtualPdf = previewFiles('Virtual').files[1];
     const [user, password] = Object.entries(JSON.parse(workerBindings.USERS) as Record<string, string>)[0];
     const auth = { Authorization: 'Basic ' + Buffer.from(`${user}:${password}`).toString('base64') };
     beforeAll(async () => {
@@ -34,7 +35,7 @@ describe.skipIf(!assets)('ownCloud Web with MockDrive', () => {
             id: 'child', name: 'probe.png', parents: ['folder'], mimeType: 'image/png',
             content: png, size: png.length, thumbnailContent: png, thumbnailContentType: 'image/png',
         });
-        for (const name of ['Files', 'Search', 'Resume']) {
+        for (const name of ['Files', 'Search', 'Resume', 'MoveTarget']) {
             drive.add({ id: name, name, mimeType: FOLDER, parents: ['root'] });
         }
         const { term, files } = previewFiles('Search');
@@ -44,12 +45,20 @@ describe.skipIf(!assets)('ownCloud Web with MockDrive', () => {
                 ...(mimeType === 'image/png' ? { thumbnailContent: png, thumbnailContentType: mimeType } : {}) });
             return { id, name, mimeType, parents: ['Search'], size: String(buffer.length) };
         });
+        drive.add({ id: 'external-parent', name: 'External', mimeType: FOLDER, parents: [] });
+        const virtualFiles = ['Detached', 'External'].map((kind, index) => {
+            const id = 'virtual-' + index;
+            const name = 'webvirtual' + kind + '.pdf';
+            const parents = index ? ['external-parent'] : [];
+            drive.add({ id, name, mimeType: virtualPdf.mimeType, parents, content: virtualPdf.buffer, size: virtualPdf.buffer.length });
+            return { id, name, mimeType: virtualPdf.mimeType, ...(index ? { parents } : {}), size: String(virtualPdf.buffer.length) };
+        });
         const issuer = await startWebIssuer(request => {
             // Search responses are injected at the outbound Drive boundary.
             const url = new URL(request.url);
             const query = url.searchParams.get('q');
             if (url.pathname === '/drive/v3/files' && query?.includes('contains')) {
-                return Promise.resolve(Response.json({ files: query.includes(term) ? results : [] }));
+                return Promise.resolve(Response.json({ files: query.includes(term) ? results : query.includes('webvirtual') ? virtualFiles : [] }));
             }
             return serveMockDrive(drive, request);
         }, assets);
@@ -172,6 +181,65 @@ describe.skipIf(!assets)('ownCloud Web with MockDrive', () => {
         await page.locator('#_userMenuButton').click();
         await page.locator('#oc-topbar-account-logout').click({ timeout: 10000 });
         await page.waitForURL(url => url.hash.startsWith('#/logout'), { timeout: 10000 });
+    }));
+
+    it('opens, locates, copies and follows permanent links for virtual search results', () => runBrowser(async page => {
+        await page.goto(origin + '/f/gdrive$root');
+        await page.locator('#new-folder-btn').waitFor();
+        const search = page.getByRole('combobox', { name: 'Enter search term' });
+        await search.fill('webvirtual');
+        await page.locator('#files-global-search-options .preview').first().waitFor({ state: 'visible' });
+        await search.press('Enter');
+        await page.waitForURL(url => url.hash.startsWith('#/files/search/list'));
+        const resultsUrl = page.url();
+        for (const [id, name, virtual] of [
+            ['virtual-0', 'webvirtualDetached.pdf', '~i-virtual-0'],
+            ['virtual-1', 'webvirtualExternal.pdf', '~p-external-parent'],
+        ]) {
+            await page.goto(resultsUrl);
+            const result = page.getByRole('link', { name, exact: true });
+            await result.waitFor();
+            expect(decodeURIComponent(await result.getAttribute('href') ?? '')).toContain('/' + virtual + '/' + name);
+            const downloaded = page.waitForResponse(response => response.request().method() === 'GET'
+                && new URL(response.url()).pathname.endsWith('/' + name));
+            await result.click();
+            expect((await downloaded).status()).toBe(200);
+            await page.locator('object[aria-label="PDF document"]').waitFor();
+            await page.goto(origin + '/f/gdrive$root%21' + id);
+            await page.locator('object[aria-label="PDF document"]').waitFor();
+            await page.goto(resultsUrl);
+            await page.getByRole('link', { name: virtual, exact: true }).click();
+            await page.waitForURL(url => url.hash.startsWith('#/files/spaces/personal/files/' + virtual + '?'));
+            const entry = page.getByRole('link', { name, exact: true });
+            await entry.waitFor();
+            expect((await downloadFile(page, name)).equals(virtualPdf.buffer)).toBe(true);
+            await page.getByText(name, { exact: true }).first().click({ button: 'right' });
+            await page.getByText('Copy', { exact: true }).last().click();
+            await page.goto(origin + '/index.html#/files/spaces/personal/files/Files');
+            await page.getByRole('button', { name: 'Paste here', exact: true }).click();
+            await page.getByRole('link', { name, exact: true }).waitFor();
+            expect((await downloadFile(page, name)).equals(virtualPdf.buffer)).toBe(true);
+        }
+
+        // Renaming in a one-item directory must not manufacture a real parent.
+        await page.goto(origin + '/index.html#/files/spaces/personal/files/~i-virtual-0');
+        await page.getByRole('link', { name: 'webvirtualDetached.pdf', exact: true }).click({ button: 'right' });
+        await page.getByText('Rename', { exact: true }).last().click();
+        await page.locator('.oc-modal input').fill('renamed-share');
+        await page.locator('.oc-modal-body-actions-confirm').click();
+        await page.getByRole('link', { name: 'renamed-share.pdf', exact: true }).waitFor();
+        expect(drive.findById('virtual-0')?.parents).toEqual([]);
+        await page.goto(origin + '/f/gdrive$root%21virtual-0');
+        await page.locator('object[aria-label="PDF document"]').waitFor();
+
+        const externalName = 'webvirtualExternal.pdf';
+        await page.goto(origin + '/index.html#/files/spaces/personal/files/~p-external-parent');
+        await page.getByRole('link', { name: externalName, exact: true }).click({ button: 'right' });
+        await page.getByText('Cut', { exact: true }).last().click();
+        await page.goto(origin + '/index.html#/files/spaces/personal/files/MoveTarget');
+        await page.getByRole('button', { name: 'Paste here', exact: true }).click();
+        await page.getByRole('link', { name: externalName, exact: true }).waitFor();
+        expect(drive.findById('virtual-1')?.parents).toEqual(['MoveTarget']);
     }));
 
     it.each([

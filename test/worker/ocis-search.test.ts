@@ -7,18 +7,16 @@ import { invokeWorker, useMockDrive } from '../support/worker';
 
 const DAV = 'DAV:';
 const OC = 'http://owncloud.org/ns';
-const ROOT_ID = 'mount-root';
-const bindings: Env = { ...env, ROOT_ID };
+const bindings = env;
 const report = (pattern = 'report', limit = '100') => `<oc:search-files xmlns:oc="${OC}" xmlns:D="${DAV}"><D:prop><D:displayname/><D:getcontentlength/><D:getetag/><oc:fileid/><oc:spaceid/></D:prop><oc:search><oc:pattern>${pattern}</oc:pattern><oc:limit>${limit}</oc:limit></oc:search></oc:search-files>`;
 
 const fixture = useMockDrive(drive => {
     drive.addFiles([
-        { id: ROOT_ID, name: 'Mounted', mimeType: FOLDER, parents: ['root'] },
-        { id: 'level-one', name: 'One & two', mimeType: FOLDER, parents: [ROOT_ID] },
+        { id: 'level-one', name: 'One & two', mimeType: FOLDER, parents: ['root'] },
         { id: 'level-two', name: '中文', mimeType: FOLDER, parents: ['level-one'] },
         { id: 'level-three', name: '100%', mimeType: FOLDER, parents: ['level-two'] },
         { id: 'outside', name: 'Outside', mimeType: FOLDER, parents: ['root'] },
-        { id: 'trash-folder', name: 'Deleted', mimeType: FOLDER, parents: [ROOT_ID], trashed: true },
+        { id: 'trash-folder', name: 'Deleted', mimeType: FOLDER, parents: ['root'], trashed: true },
         { id: 'result-folder', name: 'report folder', mimeType: FOLDER, parents: ['level-three'] },
     ]);
 });
@@ -33,11 +31,11 @@ beforeEach(() => {
 
 async function warmIndex(): Promise<void> {
     const namespace = bindings.SYNC_INDEX!;
-    const stub = namespace.get(namespace.idFromName(`sync:${ROOT_ID}`));
+    const stub = namespace.get(namespace.idFromName('sync'));
     for (let attempt = 0; attempt < 100; attempt++) {
         const response = await stub.fetch('https://sync.internal/poll', {
             method: 'POST',
-            body: JSON.stringify({ rootId: ROOT_ID }),
+            body: JSON.stringify({}),
         });
         if (response.status !== 202) {
             expect(response.status).toBe(200);
@@ -58,89 +56,82 @@ function search(body = report(), headers: HeadersInit = AUTH, searchBindings = b
 }
 
 describe('oCIS Drive search', () => {
-    it('filters paginated Drive matches through indexed deep parent paths', async () => {
-        await warmIndex();
-        const candidate = (id: string, name: string, parent: string, mimeType = 'text/plain'): DriveFile => ({
-            id, name, parents: [parent], mimeType, size: '123', version: '7',
-            modifiedTime: '2026-12-01T12:00:00Z', createdTime: '2026-11-01T10:00:00Z',
-        });
-        const pages = [
-            {
-                files: [
-                    candidate('result-one', 'report & one.txt', 'level-three'),
-                    candidate('outside-file', 'report outside.txt', 'outside'),
-                    candidate('native-doc', 'report document', 'level-three', 'application/vnd.google-apps.document'),
-                ],
-                nextPageToken: 'search-page-two',
-            },
-            {
-                files: [
-                    candidate('result-two', 'report two.txt', 'level-three'),
-                    candidate('result-folder', 'report folder', 'level-three', FOLDER),
-                    candidate('trashed-descendant', 'report deleted.txt', 'trash-folder'),
-                    candidate('unknown-parent', 'report unknown.txt', 'missing-folder'),
-                ],
-            },
+    it('batches all candidates and returns canonical and virtual name-bearing URLs', async () => {
+        const files: DriveFile[] = [
+            { id: 'inside', name: 'report.txt', mimeType: 'text/plain', parents: ['level-three'], content: new TextEncoder().encode('inside') },
+            { id: 'shared', name: 'Shared', mimeType: FOLDER, parents: [] },
+            { id: 'outside-file', name: 'outside.txt', mimeType: 'text/plain', parents: ['shared'] },
+            { id: 'loose', name: 'loose.txt', mimeType: 'text/plain', parents: [] },
+            { id: 'duplicate-one', name: 'same.txt', mimeType: 'text/plain', parents: ['level-three'] },
+            { id: 'duplicate-two', name: 'same.txt', mimeType: 'text/plain', parents: ['level-three'] },
+            { id: 'slash', name: 'not/a/name', mimeType: 'text/plain', parents: ['level-three'] },
         ];
-        const queries: URL[] = [];
+        fixture.drive.addFiles(files);
+        await warmIndex();
+        const hits = [...files, { id: 'not-indexed', name: 'report.txt', mimeType: 'text/plain', parents: ['level-three'] }];
         const handle = fixture.drive.handle.bind(fixture.drive);
-        const outbound = vi.spyOn(fixture.drive, 'handle').mockImplementation((input, init) => {
+        const queries: URL[] = [];
+        vi.spyOn(fixture.drive, 'handle').mockImplementation((input, init) => {
             const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
             if (url.pathname === '/drive/v3/files' && url.searchParams.get('q')?.includes('contains')) {
                 queries.push(url);
-                return Promise.resolve(Response.json(pages[url.searchParams.has('pageToken') ? 1 : 0]));
+                return Promise.resolve(Response.json(url.searchParams.has('pageToken')
+                    ? { files: hits.slice(3) } : { files: hits.slice(0, 3), nextPageToken: 'next' }));
             }
             return handle(input, init);
         });
-
-        const indexCalls: { path: string; ids: string[] }[] = [];
-        const namespace = bindings.SYNC_INDEX!;
-        const observedNamespace = {
-            idFromName: (name: string) => namespace.idFromName(name),
-            get: (id: DurableObjectId) => ({
-                fetch: (url: string, init: RequestInit) => {
-                    indexCalls.push({ path: new URL(url).pathname, ids: JSON.parse(String(init.body)).ids });
-                    return namespace.get(id).fetch(url, init);
-                },
-            }),
-        } as typeof namespace;
-        const response = await search(report(), AUTH, { ...bindings, SYNC_INDEX: observedNamespace });
+        const response = await search();
         expect(response.status).toBe(207);
-        expect(response.headers.get('Content-Type')).toBe('application/xml; charset=utf-8');
-        expect(response.headers.get('Content-Range')).toBe('rows 0-2/3');
+        expect(response.headers.get('Content-Range')).toBe('rows 0-7/8');
         const document = new DOMParser().parseFromString(await response.text(), 'application/xml');
-        const results = Array.from(document.getElementsByTagNameNS(DAV, 'response'));
-        const prefix = '/dav/spaces/gdrive$mount-root/One%20%26%20two/%E4%B8%AD%E6%96%87/100%25/';
-        expect(results.map(result => result.getElementsByTagNameNS(DAV, 'href')[0]?.textContent)).toEqual([
-            `${prefix}report%20%26%20one.txt`,
-            `${prefix}report%20two.txt`,
-            `${prefix}report%20folder/`,
+        const hrefs = Array.from(document.getElementsByTagNameNS(DAV, 'href')).map(node => node.textContent);
+        expect(hrefs).toEqual([
+            '/dav/spaces/gdrive$root/One%20%26%20two/%E4%B8%AD%E6%96%87/100%25/report.txt',
+            '/dav/spaces/gdrive$root/~i-shared/Shared/',
+            '/dav/spaces/gdrive$root/~p-shared/outside.txt',
+            '/dav/spaces/gdrive$root/~i-loose/loose.txt',
+            '/dav/spaces/gdrive$root/~i-duplicate-one/same.txt',
+            '/dav/spaces/gdrive$root/~i-duplicate-two/same.txt',
+            '/dav/spaces/gdrive$root/~i-slash/slash',
+            '/dav/spaces/gdrive$root/~i-not-indexed/report.txt',
         ]);
-        expect(results.map(result => result.getElementsByTagNameNS(OC, 'fileid')[0]?.textContent)).toEqual([
-            'gdrive$mount-root!result-one', 'gdrive$mount-root!result-two', 'gdrive$mount-root!result-folder',
-        ]);
-        expect(results.every(result => result.getElementsByTagNameNS(OC, 'spaceid')[0]?.textContent === 'gdrive$mount-root')).toBe(true);
-        expect(document.getElementsByTagNameNS(DAV, 'creationdate')).toHaveLength(0);
-        expect(results[0].getElementsByTagNameNS('urn:google:drive', 'createdTime')[0]?.textContent).toBe('2026-11-01T10:00:00Z');
-        expect(results[0].getElementsByTagNameNS(DAV, 'getlastmodified')[0]?.textContent).toBe('Tue, 01 Dec 2026 12:00:00 GMT');
-        expect(results[0].getElementsByTagNameNS(DAV, 'getcontentlength')[0]?.textContent).toBe('123');
-        expect(results[0].getElementsByTagNameNS(DAV, 'getetag')[0]?.textContent).toBe('"result-one-7"');
-        expect(results[2].getElementsByTagNameNS(DAV, 'getetag')[0]?.textContent).toMatch(/^"result-folder-[0-9a-f]{8}-\d+"$/);
-        expect(queries).toHaveLength(2);
-        expect(queries[0].searchParams.get('q')).toContain("name contains 'report'");
-        expect(queries[0].searchParams.get('q')).toContain("fullText contains 'report'");
-        expect(queries[0].searchParams.get('q')).toContain('trashed = false');
-        expect(queries[0].searchParams.get('fields')).toContain('parents');
-        expect(queries[1].searchParams.get('pageToken')).toBe('search-page-two');
-        expect(indexCalls).toEqual([{
-            path: '/parent-paths',
-            ids: ['level-three', 'outside', 'trash-folder', 'missing-folder', 'result-folder'],
-        }]);
-        expect(outbound.mock.calls.some(([input]) => {
-            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
-            return url.pathname.startsWith('/drive/v3/files/');
-        })).toBe(false);
+        expect(queries.map(url => url.searchParams.get('pageSize'))).toEqual(['1000', '1000']);
+        expect(queries[0].searchParams.get('q')).toContain("not mimeType contains 'application/vnd.google-apps.'");
+        expect(queries[0].searchParams.get('fields')).toContain('capabilities(');
+        expect(Array.from(document.getElementsByTagNameNS(OC, 'fileid')).map(node => node.textContent))
+            .toEqual(hits.map(file => 'gdrive$root!' + file.id));
     });
+
+    it('avoids the index for an empty Drive result', async () => {
+        const handle = fixture.drive.handle.bind(fixture.drive);
+        vi.spyOn(fixture.drive, 'handle').mockImplementation((input, init) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+            return url.pathname === '/drive/v3/files' ? Promise.resolve(Response.json({ files: [] })) : handle(input, init);
+        });
+        const namespace = { idFromName: (name: string) => env.SYNC_INDEX.idFromName(name), get: () => { throw new Error('Unexpected index access'); } } as unknown as NonNullable<Env['SYNC_INDEX']>;
+        expect((await search(report(), AUTH, { ...env, SYNC_INDEX: namespace })).status).toBe(207);
+    });
+
+    it.each(['candidate budget', 'page budget', 'repeated cursor', 'incomplete response'])(
+        'enforces the search %s', async mode => {
+            const handle = fixture.drive.handle.bind(fixture.drive);
+            let page = 0;
+            vi.spyOn(fixture.drive, 'handle').mockImplementation((input, init) => {
+                const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+                if (url.pathname !== '/drive/v3/files' || !url.searchParams.get('q')?.includes('contains')) return handle(input, init);
+                page++;
+                if (mode === 'incomplete response') return Promise.resolve(Response.json({ incompleteSearch: true }));
+                if (mode === 'repeated cursor') return Promise.resolve(Response.json({ files: [], nextPageToken: 'same' }));
+                if (mode === 'page budget') return Promise.resolve(Response.json({ files: [], nextPageToken: String(page) }));
+                return Promise.resolve(Response.json({ files: Array.from({ length: page < 5 ? 1000 : 1 }, (_, index) => ({
+                    id: 'result-' + page + '-' + index, name: 'report.txt', mimeType: 'text/plain',
+                })), nextPageToken: String(page) }));
+            });
+            const response = await search();
+            expect(response.status).toBe(mode === 'incomplete response' || mode === 'repeated cursor' ? 502 : 422);
+            expect(page).toBe(mode === 'page budget' ? 40 : mode === 'candidate budget' ? 5 : mode === 'repeated cursor' ? 2 : 1);
+        },
+    );
 
     it('returns a usable Space href for iOS search', async () => {
         const content = 'iOS search result';
@@ -174,7 +165,7 @@ describe('oCIS Drive search', () => {
         const document = new DOMParser().parseFromString(await response.text(), 'application/xml');
         const result = document.getElementsByTagName('d:response')[0];
         const href = result?.getElementsByTagName('d:href')[0]?.textContent;
-        expect(href).toBe('/remote.php/dav/spaces/gdrive$mount-root/One%20%26%20two/%E4%B8%AD%E6%96%87/100%25/report%20%23.txt');
+        expect(href).toBe('/remote.php/dav/spaces/gdrive$root/One%20%26%20two/%E4%B8%AD%E6%96%87/100%25/report%20%23.txt');
         expect(document.getElementsByTagNameNS(DAV, 'creationdate')).toHaveLength(0);
         expect(result?.getElementsByTagNameNS('urn:google:drive', 'createdTime')[0]?.textContent).toBe('2026-11-01T10:00:00Z');
         expect(result?.getElementsByTagName('d:getcontentlength')[0]?.textContent).toBe(String(content.length));

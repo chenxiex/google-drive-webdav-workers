@@ -14,7 +14,7 @@ export function webOriginFor(url: URL, config: RuntimeConfig): string | undefine
     return url.origin;
 }
 
-export async function serveWeb(request: Request, env: Env, config: RuntimeConfig, origin?: string): Promise<Response> {
+export async function serveWeb(request: Request, env: Env, origin?: string): Promise<Response> {
     if (!env.ASSETS) return new Response(null, { status: 404 });
     const url = new URL(request.url);
     const path = url.pathname === '/' ? '/index.html' : url.pathname;
@@ -27,9 +27,8 @@ export async function serveWeb(request: Request, env: Env, config: RuntimeConfig
         return new Response('ownCloud Web requires a same-origin public web OIDC client.', { status: 503 });
     }
     if (link) {
-        if (!env.SYNC_INDEX) return new Response('Permanent links require SyncIndex.', { status: 503 });
         const rawId = path.slice(3);
-        const resource = parseResourceId(rawId, config.rootId === 'root' ? undefined : config.rootId);
+        const resource = parseResourceId(rawId);
         if (!resource) return new Response(null, { status: 404 });
         // Resolve the path only after Web has signed in and issued its own PROPFIND.
         const target = privateLinkPath(resource.id);
@@ -51,7 +50,7 @@ export async function serveWeb(request: Request, env: Env, config: RuntimeConfig
                 scope: 'openid profile email offline_access',
             },
             options: { disabledExtensions: ['com.github.owncloud.web.files.sidebar-panel.activities'] },
-            apps: ['files', 'preview', 'pdf-viewer', ...(env.SYNC_INDEX ? ['search'] : [])],
+            apps: ['files', 'preview', 'pdf-viewer', 'search'],
         };
         return new Response(request.method === 'HEAD' ? null : JSON.stringify(body), {
             headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },

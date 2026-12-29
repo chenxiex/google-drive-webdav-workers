@@ -239,6 +239,7 @@
                 },
                 "files_sharing": {
                   "api_enabled": false,
+                  "search_min_length": 3,
                   "resharing": false,
                   "public": {
                     "enabled": false
@@ -280,14 +281,16 @@
         "body": {
           "value": [
             {
-              "id": "personal$root",
+              "id": "gdrive$abc123",
               "driveType": "personal",
+              "driveAlias": "personal/files",
+              "webUrl": "https://dav.example.com/f/gdrive$abc123",
               "name": "Personal",
               "eTag": "\"root-etag\"",
               "root": {
-                "id": "personal$root",
+                "id": "gdrive$abc123",
                 "eTag": "\"root-etag\"",
-                "webDavUrl": "https://dav.example.com/dav/spaces/personal$root"
+                "webDavUrl": "https://dav.example.com/dav/spaces/gdrive$abc123"
               }
             }
           ]
@@ -296,7 +299,7 @@
       "invariants": [
         "Both top-level eTag and root.eTag MUST be populated and change together: Desktop Space::setDrive checks root.eTag (space.cpp:65-72), whereas ETagWatcher::slotSpaceChanged reads top-level OAIDrive::getETag via space->eTag() (space.cpp:140, etagwatcher.cpp:39, OAIDrive.cpp:201,436).",
         "drive.id must equal drive.root.id: SpacesManager keys spaces by drive.id while Space::id returns root.id.",
-        "quota, owner, special, webUrl, description, and virtual/shares are safe to omit."
+        "Web uses webUrl and driveAlias. Quota, owner, special, description and virtual/shares may be omitted."
       ]
     }
   },
@@ -333,7 +336,7 @@
     },
     "tus_checksums_and_chunks": {
       "desktop_upload_metadata": "filename=<relative subpath>, checksum=\"SHA1 <hex>\", mtime=<integer Unix seconds>; creation-with-upload POST size min(remaining, max_chunk_size); reads ETag, OC-Perm, OC-FileID from completion response (falls back to PROPFIND Depth: 0).",
-      "rclone_tus_post": "rclone 1.76.0 sends whole-file OC-Checksum: SHA1:<hex> on TUS POST (wire-10485760.json #68) in addition to Upload-Metadata."
+      "rclone_tus_post": "rclone 1.76.0 can send OC-Checksum: SHA1:<hex> on TUS POST (wire-10485760.json #68). It can send the previous destination digest on overwrite. The Worker ignores this header on TUS creation, which follows the oCIS 8.2.3 behavior."
     },
     "conflict_status_412": {
       "contract": "Desktop 7.1.1 (propagateuploadcommon.cpp:252) maps HTTP 412 Precondition Failed on If-Match mismatch natively to conflict/rediscovery."

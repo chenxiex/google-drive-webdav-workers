@@ -1,7 +1,7 @@
 import { type DriveClient } from '../drive/client';
 import { DriveOAuthError } from '../drive/oauth';
-import { FOLDER_MIME, type UploadedDriveFile, fileEtag } from '../drive/types';
-import { StatusError, pathJoin, retryAfterHeaders, splitPath } from '../http';
+import { addressKey, FOLDER_MIME, type UploadedDriveFile, fileEtag } from '../drive/types';
+import { StatusError, pathJoin, retryAfterHeaders } from '../http';
 import { matchesIfMatch } from '../http-preconditions';
 import { type AuthPrincipal } from '../ocis/profile';
 import { evaluateIfHeader } from '../webdav/if-header';
@@ -16,10 +16,8 @@ import {
     applyCompletionHeaders,
     driveUploadError,
     isOffsetStreamContentType,
-    mergeExpectedChecksums,
     parseDriveUploadResponse,
     parseNonNegativeInt,
-    parseOcChecksum,
     parseTusMetadata,
     parseUnixMtime,
     parseUploadChecksum,
@@ -169,27 +167,20 @@ async function createTusUpload(
     const rawOcMtime = request.headers.get('X-OC-Mtime');
     const headerMtime = rawOcMtime !== null ? parseUnixMtime(rawOcMtime) : undefined;
     const modifiedTime = metadata.mtime ?? headerMtime;
-    const rawOcChecksum = request.headers.get('OC-Checksum');
-    const ocChecksum = rawOcChecksum !== null ? parseOcChecksum(rawOcChecksum) : undefined;
-    const expectedChecksums = mergeExpectedChecksums(metadata.checksum, ocChecksum);
+    const expectedChecksums = metadata.checksum ? [metadata.checksum] : [];
     if (uploadChecksumHeader !== null) parseUploadChecksum(uploadChecksumHeader);
 
     const { fpath } = mount;
     if (/[\x00-\x1f\x7f\\]/.test(fpath) || fpath.split('/').some(seg => seg === '.' || seg === '..')) {
         return tusError('Invalid upload path', 400);
     }
-    if (metadata.filename === undefined && fpath.endsWith('/')) {
+    if (metadata.filename === undefined && fpath.endsWith('/') && !(mount.anchorId && fpath === '/')) {
         return tusError('A filename is required', 400);
     }
-    const targetPath = metadata.filename === undefined ? fpath : pathJoin(fpath, metadata.filename);
-    const { name, parent } = splitPath(targetPath);
-    if (!name) return tusError('A filename is required', 400);
-
-    const parentMetadata = await drive.getFolderMetadata(parent);
-    if (!parentMetadata) return tusError('Parent collection is missing or not a collection', 409);
-
+    const address = { anchorId: mount.anchorId, fpath: metadata.filename === undefined ? fpath : pathJoin(fpath, metadata.filename) };
+    const targetPath = addressKey(address);
     const ifMatch = request.headers.get('If-Match');
-    const existing = await drive.getMetadata(targetPath, { bypassLeafCache: ifMatch !== null });
+    const { name, parentId, existing } = await drive.resolveTarget(address, ifMatch !== null);
     if (existing?.mimeType === FOLDER_MIME) return tusError('Cannot overwrite a collection', 409);
     const existingFileId = existing?.id || null;
     if (!matchesIfMatch(ifMatch, existing ? fileEtag(existing) : undefined, Boolean(existing))) {
@@ -209,7 +200,7 @@ async function createTusUpload(
 
     const origin = drive.config.publicOrigin ?? requestUrl.origin;
     const sessionId = crypto.randomUUID();
-    const location = `${origin}${mount.hrefBase}tus_uploads/${sessionId}`;
+    const location = `${origin}${mount.tusBase}tus_uploads/${sessionId}`;
 
     if (totalSize === 0) {
         if (!verifyDriveChecksums(expectedChecksums, null, true)) {
@@ -219,7 +210,7 @@ async function createTusUpload(
             drive,
             targetPath,
             name,
-            parentMetadata.id,
+            parentId,
             existingFileId,
             metadata.filetype,
             modifiedTime,
@@ -245,7 +236,7 @@ async function createTusUpload(
     const init = await requestDriveUpload(() => drive.initResumableUpload({
         existingFileId,
         name,
-        parentId: parentMetadata.id,
+        parentId,
         mimeType: metadata.filetype,
         contentLength: totalSize,
         modifiedTime,
@@ -259,28 +250,29 @@ async function createTusUpload(
         const completedFile = await uploadSingleShotCreation(drive, uploadUrl, initialChunk);
         const fileId = existingFileId ?? completedFile.id ?? null;
         if (!verifyDriveChecksums(expectedChecksums, completedFile, false)) {
-            await cleanupFailedChecksum(drive, targetPath, parentMetadata.id, fileId, existingFileId === null);
+            await cleanupFailedChecksum(drive, targetPath, parentId, fileId, existingFileId === null);
             return tusError('Checksum mismatch', 460);
         }
 
         await drive.notifySync({
             items: completedFile.id ? [{ ...completedFile, id: completedFile.id }] : [],
-            ...(!completedFile.id ? { invalidate: [parentMetadata.id] } : {}),
+            ...(!completedFile.id ? { invalidate: [parentId] } : {}),
         })
             .catch(() => console.error('TUS sync update failed'));
         await drive.cache.invalidateFileAndParent(targetPath)
             .catch(() => console.error('TUS cache invalidation failed'));
 
         const headers = tusHeaders({ Location: location, 'Upload-Offset': String(totalSize) });
-        applyCompletionHeaders(headers, { ...completedFile, ...(fileId ? { id: fileId } : {}) });
+        applyCompletionHeaders(headers, await drive.canonicalRootId(), { ...completedFile, ...(fileId ? { id: fileId } : {}) });
         return new Response(null, { status: 201, headers });
     }
 
     const session: TusSession = {
+        rootId: await drive.canonicalRootId(),
         uploadUrl,
         totalSize,
         targetPath,
-        parentId: parentMetadata.id,
+        parentId,
         owner,
         existingFileId,
         expectedChecksums,

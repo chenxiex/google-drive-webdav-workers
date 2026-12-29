@@ -10,18 +10,22 @@ import {
     handleWebFinger,
     introspectBearerToken,
 } from './auth/oidc';
-import { type RuntimeConfig, resolveConfig } from './config';
-import { DriveClient } from './drive/client';
+import { SETTINGS_LISTS, type RuntimeConfig, resolveConfig, resolvePublicOrigin } from './config';
+import { CHUNK_PREFIX, handleChunkRequest } from './chunking/handler';
+import { createDriveClient } from './drive/client';
+import { isRootAddress } from './drive/types';
 import { StatusError, errorStatus } from './http';
-import { handleGraphMeDrives } from './ocis/graph';
+import { handleGraphMe, handleGraphMeDrives, handleGraphRoleDefinitions } from './ocis/graph';
+import { handleMeta } from './ocis/meta';
 import { handleOcsCapabilities, handleOcsUser } from './ocis/ocs';
 import { type AuthPrincipal, handleOcisDavOptions, handleStatusPhp } from './ocis/profile';
 import { handleSearchReport } from './ocis/search';
-import { SyncIndexClient } from './sync/client';
+import { handleSettingsList } from './ocis/settings';
+import { serveWeb, webOriginFor } from './ocis/web';
 import { handleTusCreate, handleTusUpload } from './tus/handler';
 import { handleDelete, handleGet, handleHead, handleLock, handleMkcol, handleOptions } from './webdav/handler';
 import { evaluateIfHeader } from './webdav/if-header';
-import { SPACE_PREFIX, classifyDavPrefix, resolveDavMount, spaceDavPrefix } from './webdav/mount';
+import { SPACE_PREFIX, classifyDavPrefix, mountConfig, resolveDavMount, spaceDavPrefix } from './webdav/mount';
 import { handlePropfind, handleProppatch } from './webdav/properties';
 import { handleCopy, handleMove } from './webdav/transfer';
 import { handlePut } from './webdav/upload';
@@ -80,7 +84,7 @@ async function authenticateRequest(
             return new Response('Unauthorized', { status: 401, headers: buildChallenges(false) });
         }
         const bearer = extractBearerToken(request);
-        const principal = bearer.token ? await introspectBearerToken(bearer.token, env) : null;
+        const principal = bearer.token ? await introspectBearerToken(bearer.token, env, config.oidc.clients) : null;
         if (!principal) {
             return new Response('Unauthorized', { status: 401, headers: buildChallenges(true) });
         }
@@ -126,15 +130,9 @@ function assertDriveConfigured(config: RuntimeConfig): Response | null {
     return null;
 }
 
-function createDriveClient(config: RuntimeConfig, env: Env): DriveClient {
-    const sync = env.SYNC_INDEX
-        ? new SyncIndexClient(env.SYNC_INDEX, config.rootId)
-        : null;
-    return new DriveClient(config, sync);
-}
-
 export async function handleRequest(request: Request, env: Env, _ctx?: ExecutionContext): Promise<Response> {
-    const { pathname } = new URL(request.url);
+    const url = new URL(request.url);
+    const { pathname } = url;
     const method = request.method.toUpperCase();
 
     if (pathname === '/robots.txt') return new Response('User-agent: *\nDisallow: /', { status: 200 });
@@ -143,6 +141,8 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
 
     try {
         const config = resolveConfig(env);
+        const webOrigin = env.ASSETS ? webOriginFor(url, config) : undefined;
+        const linkOrigin = env.SYNC_INDEX ? webOrigin : undefined;
 
         if (pathname === '/.well-known/webfinger') {
             return handleWebFinger(request);
@@ -182,17 +182,39 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             const version = pathname.startsWith('/ocs/v1.php/') ? 1 : 2;
             return pathname.endsWith('/user')
                 ? handleOcsUser(request, version, auth)
-                : handleOcsCapabilities(request, version, Boolean(env.SYNC_INDEX));
+                : handleOcsCapabilities(request, version, {
+                    search: !!env.SYNC_INDEX, chunks: !!env.CHUNK_UPLOADS, privateLinks: !!linkOrigin,
+                });
         }
-        if (pathname === '/graph/v1.0/me/drives') {
+        const settingsList = SETTINGS_LISTS.get(pathname);
+        if (settingsList) {
+            const auth = await authenticateRequest(request, env, config, { preferBearer: true });
+            if (auth instanceof Response) return auth;
+            return await handleSettingsList(request, auth, settingsList);
+        }
+        const roleDefinitions = pathname === '/graph/v1beta1/roleManagement/permissions/roleDefinitions';
+        const drives = pathname === '/graph/v1.0/me/drives' || pathname === '/graph/v1beta1/me/drives';
+        const driveDetail = /^\/graph\/(?:v1\.0|v1beta1)\/drives\/([^/]+)$/.exec(pathname);
+        if (roleDefinitions || drives || driveDetail || pathname === '/graph/v1.0/me') {
             const auth = await authenticateRequest(request, env, config, { preferBearer: true });
             if (auth instanceof Response) return auth;
             if (method !== 'GET' && method !== 'HEAD') {
                 return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
             }
+            const origin = resolvePublicOrigin(request, config, 'HTTPS is required for Graph endpoints');
+            if (roleDefinitions) return handleGraphRoleDefinitions(request);
+            if (pathname === '/graph/v1.0/me') return handleGraphMe(request, auth);
             const missingDrive = assertDriveConfigured(config);
             if (missingDrive) return missingDrive;
-            return await handleGraphMeDrives(request, config, createDriveClient(config, env));
+            return await handleGraphMeDrives(request, origin, createDriveClient(config, env), driveDetail?.[1]);
+        }
+        const meta = /^\/dav\/meta(?:\/([^/]+))?\/?$/.exec(pathname);
+        if (meta) {
+            const auth = await authenticateRequest(request, env, config, { preferBearer: true });
+            if (auth instanceof Response) return auth;
+            const missingDrive = assertDriveConfigured(config);
+            if (missingDrive) return missingDrive;
+            return await handleMeta(createDriveClient(config, env), request, meta[1] ?? '');
         }
         const reportPath = pathname.endsWith('/') ? pathname : pathname + '/';
         const reportSpacePrefix = method === 'REPORT' ? spaceDavPrefix(reportPath) : null;
@@ -201,10 +223,20 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             if (auth instanceof Response) return auth;
             const missingDrive = assertDriveConfigured(config);
             if (missingDrive) return missingDrive;
-            return await handleSearchReport(createDriveClient(config, env), request, reportSpacePrefix);
+            return await handleSearchReport(createDriveClient(config, env), request, reportSpacePrefix, linkOrigin);
+        }
+        if (pathname.startsWith(CHUNK_PREFIX) && env.CHUNK_UPLOADS) {
+            const auth = await authenticateRequest(request, env, config, { preferBearer: true });
+            if (auth instanceof Response) return auth;
+            const missingDrive = assertDriveConfigured(config);
+            if (missingDrive) return missingDrive;
+            return await handleChunkRequest(request, createDriveClient(config, env), auth, env.CHUNK_UPLOADS);
         }
         const davPrefix = classifyDavPrefix(pathname, config);
         if (!davPrefix) {
+            if (method === 'GET' || method === 'HEAD') {
+                return await serveWeb(request, env, config, webOrigin);
+            }
             return new Response('404 Not Found', { status: 404 });
         }
         if ('redirect' in davPrefix) {
@@ -216,20 +248,16 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
         const auth = await authenticateRequest(request, env, config, { preferBearer: davPrefix.preferBearer });
         if (auth instanceof Response) return auth;
 
-        const mount = resolveDavMount(pathname, config, auth);
-        if (!mount) {
-            return new Response('404 Not Found', { status: 404 });
-        }
-
-        if (method === 'OPTIONS' && mount.kind === 'remote-webdav' && mount.fpath === '/') {
+        const missingDrive = assertDriveConfigured(config);
+        const drive = createDriveClient(config, env);
+        const mount = resolveDavMount(pathname, davPrefix.kind === 'space' && !missingDrive ? await mountConfig(drive) : config, auth);
+        if (!mount) return new Response('404 Not Found', { status: 404 });
+        if (method === 'OPTIONS' && mount.kind === 'remote-webdav' && isRootAddress(mount)) {
             return handleOcisDavOptions(Boolean(env.SYNC_INDEX));
         }
-
-        const missingDrive = assertDriveConfigured(config);
         if (missingDrive) return missingDrive;
 
         const owner = auth.owner;
-        const drive = createDriveClient(config, env);
 
         const evaluatesDavIf = method === 'PROPFIND'
             || method === 'PROPPATCH'
@@ -249,10 +277,10 @@ export async function handleRequest(request: Request, env: Env, _ctx?: Execution
             case 'OPTIONS':
                 return handleOptions(mount.isTusPath, Boolean(drive.sync));
             case 'REPORT':
-                if (!mount.isTusPath) return await handleSearchReport(drive, request, reportSpacePrefix ?? SPACE_PREFIX);
+                if (!mount.isTusPath) return await handleSearchReport(drive, request, reportSpacePrefix ?? SPACE_PREFIX, linkOrigin);
                 break;
             case 'PROPFIND':
-                return await handlePropfind(drive, request, mount);
+                return await handlePropfind(drive, request, mount, linkOrigin);
             case 'PROPPATCH':
                 return await handleProppatch(drive, request, mount);
             case 'MKCOL':

@@ -1,15 +1,7 @@
 import { defineConfig } from 'vitest/config';
-import { cloudflareTest } from '@cloudflare/vitest-pool-workers';
+import { cloudflareTest } from '@cloudflare/vitest-plugin';
 import { workerBindings } from './test/support/drive-bindings';
-
-const compat = {
-	compatibilityDate: '2026-04-15',
-	durableObjects: {
-		TUS_UPLOADS: { className: 'TusUpload', useSQLite: true },
-		AUTH_DO: { className: 'AuthStore', useSQLite: true },
-		SYNC_INDEX: { className: 'SyncIndex', useSQLite: true },
-	},
-};
+import { workerEntry, workerRuntime } from './test/support/worker-config';
 
 export default defineConfig({
 	test: {
@@ -24,9 +16,9 @@ export default defineConfig({
 			{
 				plugins: [
 					cloudflareTest({
-						main: 'src/index.ts',
+						main: workerEntry,
 						miniflare: {
-							...compat,
+							...workerRuntime,
 							bindings: workerBindings,
 							outboundService(request) {
 								throw new Error(`Blocked outbound network request in worker test: ${request.method} ${request.url}`);

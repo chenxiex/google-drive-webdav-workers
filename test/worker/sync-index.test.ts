@@ -2,6 +2,7 @@ import { DOMParser } from '@xmldom/xmldom';
 import { abortAllDurableObjects, env, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { SYNC_POLL_INTERVAL_MS } from '../../src/sync/index-do';
+import { SyncIndexClient } from '../../src/sync/client';
 import { FOLDER, ORIGIN } from '../support/client';
 import { type MockDrive } from '../support/mock-drive';
 import { basicHeaders, invokeWorker, request, useMockDrive } from '../support/worker';
@@ -285,6 +286,122 @@ const LOCAL_MUTATION_CASES: LocalMutationCase[] = [
         },
     },
 ];
+
+describe('SyncIndex anchored resolution', () => {
+    it('selects exact IDs through duplicate names and resolves relative children from the selected directory', async () => {
+        drive.addFiles([
+            { id: 'duplicate-file', name: 'f1.txt', mimeType: 'text/plain', parents: ['folder-a-sub'] },
+            { id: 'same-dir-one', name: 'Same', mimeType: FOLDER, parents: ['root'] },
+            { id: 'same-dir-two', name: 'Same', mimeType: FOLDER, parents: ['root'] },
+            { id: 'selected-child', name: 'child.txt', mimeType: 'text/plain', parents: ['same-dir-two'] },
+        ]);
+        expect((await readyIndex()).status).toBe(200);
+        const outbound = vi.spyOn(drive, 'handle');
+        const index = new SyncIndexClient(env.SYNC_INDEX!, 'root');
+        for (const [segments, anchor, expectedId] of [
+            [[], 'duplicate-file', 'duplicate-file'],
+            [[], 'file-a1', 'file-a1'],
+            [[], 'same-dir-two', 'same-dir-two'],
+            [['child.txt'], 'same-dir-two', 'selected-child'],
+        ] as const) {
+            const result = await index.resolve([...segments], {}, anchor);
+            expect(result.item?.id).toBe(expectedId);
+        }
+        expect((await index.resolve(['child.txt'], {}, 'same-dir-one')).item).toBeNull();
+        expect((await index.resolve(['anything'], {}, 'duplicate-file')).item).toBeNull();
+        expect((await index.resolve([], {}, 'same-dir-two')).folderEtag).toMatch(/^"same-dir-two-/);
+        // Direct file resolution carries the current parent generation for metadata cache scope.
+        const direct = await syncCall('/resolve', { anchorId: 'duplicate-file', segments: [] });
+        const data = await direct.json<{ generations: Record<string, number> }>();
+        expect(data.generations['folder-a-sub']).toBeGreaterThan(0);
+        expect(outbound).not.toHaveBeenCalled();
+    });
+
+    it('applies mounted visibility to the anchor and both endpoints of subtree comparisons', async () => {
+        drive.addFiles([
+            { id: 'trashed-anchor', name: 'Deleted', mimeType: FOLDER, parents: ['folder-a'], trashed: true },
+            { id: 'below-trash-anchor', name: 'child', mimeType: 'text/plain', parents: ['trashed-anchor'] },
+        ]);
+        expect((await readyIndex('folder-a')).status).toBe(200);
+        const index = new SyncIndexClient(env.SYNC_INDEX!, 'folder-a');
+        for (const anchor of ['missing', 'folder-b', 'trashed-anchor', 'below-trash-anchor']) {
+            expect((await index.resolve([], {}, anchor)).item, anchor).toBeNull();
+        }
+        for (const [id, ancestor, within] of [
+            ['file-a1', 'folder-a', true],
+            ['file-a1', 'folder-a-sub', true],
+            ['folder-a-sub', 'folder-a-sub', true],
+            ['folder-a', 'folder-a-sub', false],
+            ['folder-a-sub', 'file-a1', false],
+        ] as const) {
+            expect(await index.isWithin(id, ancestor)).toBe(within);
+        }
+        for (const [id, ancestor] of [['folder-b', 'folder-a'], ['file-a1', 'missing'], ['below-trash-anchor', 'folder-a']]) {
+            await expect(index.isWithin(id, ancestor)).rejects.toMatchObject({ status: 404 });
+        }
+    });
+});
+
+describe('SyncIndex paths by ID', () => {
+    it('resolves only visible, unambiguous resources without Drive reads on a published snapshot', async () => {
+        drive.addFiles([
+            { id: 'trashed', name: 'Trash', mimeType: FOLDER, parents: ['root'], trashed: true, explicitlyTrashed: true },
+            { id: 'below-trash', name: 'child', mimeType: 'text/plain', parents: ['trashed'] },
+            { id: 'hidden', name: 'Document', mimeType: 'application/vnd.google-apps.document', parents: ['root'] },
+            { id: 'orphan', name: 'Orphan', mimeType: 'text/plain', parents: ['missing-parent'] },
+            { id: 'duplicate-file', name: 'f1.txt', mimeType: 'text/plain', parents: ['folder-a-sub'] },
+            { id: 'duplicate-dir-one', name: 'Duplicate', mimeType: FOLDER, parents: ['root'] },
+            { id: 'duplicate-dir-two', name: 'Duplicate', mimeType: FOLDER, parents: ['root'] },
+            { id: 'below-duplicate', name: 'child', mimeType: 'text/plain', parents: ['duplicate-dir-one'] },
+        ]);
+        expect((await readyIndex()).status).toBe(200);
+        const outbound = vi.spyOn(drive, 'handle');
+        const index = new SyncIndexClient(env.SYNC_INDEX!, 'root');
+        expect(await index.resolvePathById('folder-a')).toEqual({ segments: ['a'], folder: true });
+        for (const id of ['trashed', 'below-trash', 'hidden', 'orphan', 'duplicate-file', 'below-duplicate']) {
+            expect(await index.resolvePathById(id), id).toBeNull();
+        }
+        expect(outbound).not.toHaveBeenCalled();
+    });
+
+    it('uses the published mount snapshot through moves and refreshes', async () => {
+        const bindings = { ...env, ROOT_ID: 'folder-a' } as Env;
+        expect((await readyIndex('folder-a')).status).toBe(200);
+        const index = new SyncIndexClient(env.SYNC_INDEX!, 'folder-a');
+        expect(await index.resolvePathById('folder-a')).toEqual({ segments: [], folder: true });
+        expect(await index.resolvePathById('file-b2')).toBeNull();
+        const moved = await callWorker('/webdav/sub/f1.txt', {
+            method: 'MOVE', headers: { Destination: ORIGIN + '/webdav/renamed.txt' },
+        }, bindings);
+        expect(moved.status).toBe(201);
+        expect(await index.resolvePathById('file-a1')).toEqual({ segments: ['renamed.txt'], folder: false });
+        expect((await drive.handle('https://www.googleapis.com/drive/v3/files/file-a1?addParents=folder-b&removeParents=folder-a', {
+            method: 'PATCH', headers: { Authorization: 'Bearer test-access-token', 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'outside.txt' }),
+        })).status).toBe(200);
+        expect(await index.resolvePathById('file-a1')).toEqual({ segments: ['renamed.txt'], folder: false });
+        await refreshIndex('folder-a');
+        expect(await index.resolvePathById('file-a1')).toBeNull();
+    });
+
+    it('maps the root alias and canonical Drive ID to the same indexed path', async () => {
+        const original = drive.handle.bind(drive);
+        vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
+            const response = await original(input, init);
+            if (requestUrl(input).pathname !== '/drive/v3/files/root') return response;
+            return Response.json({ ...await response.json<Record<string, unknown>>(), id: 'canonical-root' });
+        });
+        expect((await readyIndex()).status).toBe(200);
+        const index = new SyncIndexClient(env.SYNC_INDEX!, 'root');
+        expect(await index.canonicalRootId()).toBe('canonical-root');
+        for (const id of ['root', 'canonical-root']) {
+            expect((await index.resolve([], {}, id)).item?.id).toBe('canonical-root');
+            expect((await index.resolve(['a'], {}, id)).item?.id).toBe('folder-a');
+            expect(await index.isWithin('file-a1', id)).toBe(true);
+            expect(await index.resolvePathById(id)).toEqual({ segments: [], folder: true });
+        }
+        expect(await index.resolvePathById('file-a1')).toEqual({ segments: ['a', 'sub', 'f1.txt'], folder: false });
+    });
+});
 
 describe('SyncIndex local mutations and selective bubbling', () => {
     it('uses the collection DAV:getetag for conditional MOVE after a descendant changes', async () => {

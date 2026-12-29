@@ -1,5 +1,6 @@
 import { SELF, env, runInDurableObject } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
+import presets from '../../src/auth/client-presets.json';
 import { base64UrlDecode, base64UrlEncode } from '../../src/auth/jwt';
 import { AUTH, ORIGIN, basic } from '../support/client';
 import { MockDrive } from '../support/mock-drive';
@@ -188,6 +189,7 @@ describe('OIDC auto-activation and config boundaries', () => {
     });
 
     it.each([
+        ['client registry alone', { OIDC_CLIENTS: '["owncloud-web"]' }],
         ['missing CF_ACCESS_TEAM_DOMAIN', { CF_ACCESS_AUD: ACCESS_AUD, OIDC_SIGNING_KEY: 'k' }],
         ['missing OIDC_SIGNING_KEY', { CF_ACCESS_AUD: ACCESS_AUD, CF_ACCESS_TEAM_DOMAIN: ACCESS_TEAM }],
         ['missing CF_ACCESS_AUD', { CF_ACCESS_TEAM_DOMAIN: ACCESS_TEAM, OIDC_SIGNING_KEY: 'k' }],
@@ -265,7 +267,7 @@ describe('OIDC discovery, JWKS, authorize, token, and userinfo', () => {
 
     it('rejects unauthenticated or unallowlisted /oauth/authorize without redirecting and redirects PKCE errors', async () => {
         installFetchRouter();
-        const bindings = oidcBindings();
+        const bindings = oidcBindings({ OIDC_CLIENTS: '["owncloud-desktop"]' });
         const { challenge } = await createPkcePair();
 
         // Missing Access assertion -> 401
@@ -285,10 +287,10 @@ describe('OIDC discovery, JWKS, authorize, token, and userinfo', () => {
         expect(badRedirect.status).toBe(400);
         expect(badRedirect.headers.has('Location')).toBe(false);
 
-        // Unknown client -> 400 JSON
+        // The configured subset replaces the defaults, even for another known preset.
         expect((await callWorker(
             bindings,
-            `/oauth/authorize?response_type=code&client_id=bogus&redirect_uri=${encodeURIComponent(DESKTOP_REDIRECT)}&code_challenge=${challenge}&code_challenge_method=S256`,
+            `/oauth/authorize?response_type=code&client_id=${ANDROID_ID}&redirect_uri=${encodeURIComponent(ANDROID_REDIRECT)}&code_challenge=${challenge}&code_challenge_method=S256`,
             { headers: { 'Cf-Access-Jwt-Assertion': assertion } },
         )).status).toBe(400);
 
@@ -386,13 +388,20 @@ describe('OIDC discovery, JWKS, authorize, token, and userinfo', () => {
         })).status).toBe(401);
     });
 
-    it('issues Desktop tokens with client credentials in the form body', async () => {
+    it.each([
+        { preset: 'owncloud-desktop', redirectUri: DESKTOP_REDIRECT, authMethod: 'post' },
+        { preset: 'owncloud-android', redirectUri: 'oc://android.owncloud.com', authMethod: 'post' },
+        { preset: 'owncloud-ios', redirectUri: 'oc://ios.owncloud.com', authMethod: 'basic' },
+        { preset: 'owncloud-web', redirectUri: 'https://files.example.org/oidc-callback.html', authMethod: 'none' },
+    ] as const)('exchanges a PKCE code for the $preset preset', async ({ preset, redirectUri, authMethod }) => {
         installFetchRouter();
-        const { tokens } = await authorizeAndExchange(oidcBindings(), {
-            clientId: DESKTOP_ID,
-            redirectUri: DESKTOP_REDIRECT,
-            clientSecret: DESKTOP_SECRET,
-            authMethod: 'post',
+        const client = presets[preset];
+        const bindings = oidcBindings({ OIDC_CLIENTS: JSON.stringify([preset]), PUBLIC_ORIGIN: 'https://files.example.org' });
+        const { tokens } = await authorizeAndExchange(bindings, {
+            clientId: client.client_id,
+            redirectUri,
+            clientSecret: 'client_secret' in client ? client.client_secret : undefined,
+            authMethod,
             scope: 'openid offline_access',
         });
         expect(tokens).toMatchObject({
@@ -468,14 +477,34 @@ describe('OIDC discovery, JWKS, authorize, token, and userinfo', () => {
 
     it('supports reusable refresh_token, revocation, and deterministic DO expiration', async () => {
         installFetchRouter();
-        const bindings = oidcBindings();
+        const clientId = 'external-service';
+        const clientSecret = 'test-only-credential';
+        const redirectUri = 'https://service.example.org/callback';
+        const bindings = oidcBindings({
+            OIDC_CLIENTS: JSON.stringify(['opencloud-android', {
+                client_id: clientId, client_secret: clientSecret, redirect_uris: [redirectUri],
+            }]),
+        });
         const { tokens } = await authorizeAndExchange(bindings, {
-            clientId: DESKTOP_ID,
-            redirectUri: DESKTOP_REDIRECT,
-            clientSecret: DESKTOP_SECRET,
+            clientId,
+            redirectUri,
+            clientSecret,
             authMethod: 'basic',
             scope: 'openid offline_access email profile',
         });
+
+        // A replacement list excludes the client from both the API and token endpoints.
+        const disabled = oidcBindings({ OIDC_CLIENTS: '[]' });
+        const headers = { Authorization: `Bearer ${tokens.access_token}` };
+        for (const path of ['/oauth/userinfo', '/ocs/v2.php/cloud/user']) {
+            expect((await callWorker(disabled, path, { headers })).status).toBe(401);
+        }
+        const disabledRefresh = await callWorker(disabled, '/oauth/token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: basic(clientId, clientSecret) },
+            body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token }).toString(),
+        });
+        expect(disabledRefresh.status).toBe(401);
 
         // Two refreshes with the same refresh_token both succeed
         for (const scope of [undefined, 'openid email']) {
@@ -488,7 +517,7 @@ describe('OIDC discovery, JWKS, authorize, token, and userinfo', () => {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/x-www-form-urlencoded',
-                    Authorization: basic(DESKTOP_ID, DESKTOP_SECRET),
+                    Authorization: basic(clientId, clientSecret),
                 },
                 body: body.toString(),
             });
@@ -518,32 +547,35 @@ describe('OIDC discovery, JWKS, authorize, token, and userinfo', () => {
             await instance.alarm();
             expect(state.storage.sql.exec<{ c: number }>('SELECT COUNT(*) AS c FROM access_tokens').one().c).toBe(0);
         });
-        expect((await callWorker(bindings, '/oauth/userinfo', {
-            headers: { Authorization: `Bearer ${tokens.access_token}` },
-        })).status).toBe(401);
+        const profile = '/graph/v1.0/me?$expand=memberOf';
+        expect((await callWorker(bindings, profile, { headers })).status).toBe(401);
 
-        // Mint a fresh access token via refresh, then revoke the refresh token
+        // Android retries the profile request after a client_secret_post
+        // refresh with the complete original scope.
         const freshRes = await callWorker(bindings, '/oauth/token', {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/x-www-form-urlencoded',
-                Authorization: basic(DESKTOP_ID, DESKTOP_SECRET),
-            },
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body: new URLSearchParams({
                 grant_type: 'refresh_token',
+                client_id: clientId,
+                client_secret: clientSecret,
+                scope: 'openid offline_access email profile',
                 refresh_token: tokens.refresh_token,
             }).toString(),
         });
+        expect(freshRes.status).toBe(200);
         const freshAccess = (await freshRes.json<{ access_token: string }>()).access_token;
-        expect((await callWorker(bindings, '/oauth/userinfo', {
+        const retried = await callWorker(bindings, profile, {
             headers: { Authorization: `Bearer ${freshAccess}` },
-        })).status).toBe(200);
+        });
+        expect(retried.status).toBe(200);
+        expect(await retried.json()).toMatchObject({ id: 'oidc:cf-sub-alice', memberOf: [] });
 
         const revokeRes = await callWorker(bindings, '/oauth/revoke', {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/x-www-form-urlencoded',
-                Authorization: basic(DESKTOP_ID, DESKTOP_SECRET),
+                Authorization: basic(clientId, clientSecret),
             },
             body: new URLSearchParams({ token: tokens.refresh_token }).toString(),
         });
@@ -557,7 +589,7 @@ describe('OIDC discovery, JWKS, authorize, token, and userinfo', () => {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/x-www-form-urlencoded',
-                Authorization: basic(DESKTOP_ID, DESKTOP_SECRET),
+                Authorization: basic(clientId, clientSecret),
             },
             body: new URLSearchParams({
                 grant_type: 'refresh_token',

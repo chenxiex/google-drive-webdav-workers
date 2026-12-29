@@ -1,15 +1,20 @@
 import { type RuntimeConfig } from '../config';
-import { StatusError, TransferError, encodeQueryString, escapeQuery, trimString } from '../http';
-import { type SyncIndexClient } from '../sync/client';
+import { StatusError, TransferError, encodeQueryString, escapeQuery, retryAfterHeaders, splitPath, trimString } from '../http';
+import { SyncIndexClient } from '../sync/client';
 import { type IndexedPathItem, type SyncFile, type SyncMutation } from '../sync/types';
 import { type MemoryCache, isolateCache, scopedCacheKey } from './cache';
-import { getAccessToken } from './oauth';
-import { FOLDER_MIME, PROPERTY_FIELDS, SYNC_FILE_FIELDS, type StorageQuota, UPLOAD_RESULT_FIELDS, fileEtag, isGoogleThumbnailHost, isVisibleDriveItem, parseThumbnailUrl } from './types';
+import { DriveOAuthError, getAccessToken } from './oauth';
+import {
+    type DriveAddress, type DriveResource, type DriveTarget, type StorageQuota, type UploadedDriveFile,
+    FOLDER_MIME, PROPERTY_FIELDS, SYNC_FILE_FIELDS, UPLOAD_RESULT_FIELDS,
+    addressKey, fileEtag, isGoogleThumbnailHost, isRootAddress, isVisibleDriveItem, parseThumbnailUrl,
+} from './types';
 
 const FOLDER_META_TTL = 300000;
 const FILE_META_TTL = 30000;
 const MAX_THUMBNAIL_REDIRECTS = 2;
 const THUMBNAIL_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const UPLOAD_STAGE_REQUEST_TIMEOUT_MS = 10_000;
 
 function normalizeMetadataPath(path: string): string {
     path = path.startsWith('/') ? path : '/' + path;
@@ -27,10 +32,18 @@ function parseNonNegativeBigInt(value: unknown): bigint | undefined {
     return undefined;
 }
 
+export function createDriveClient(config: RuntimeConfig, env: Env): DriveClient {
+    const sync = env.SYNC_INDEX
+        ? new SyncIndexClient(env.SYNC_INDEX, config.rootId)
+        : null;
+    return new DriveClient(config, sync);
+}
+
 export class DriveClient {
     readonly config: RuntimeConfig;
     readonly cache: MemoryCache;
     readonly sync: SyncIndexClient | null;
+    private resolvedRoot?: Promise<string>;
 
     constructor(config: RuntimeConfig, sync: SyncIndexClient | null = null) {
         this.config = config;
@@ -46,8 +59,15 @@ export class DriveClient {
         await this.sync?.mutate(mutation);
     }
 
-    private rootMetadata() {
-        return { id: this.config.rootId, mimeType: FOLDER_MIME, size: 0, modifiedTime: null };
+    async canonicalRootId(): Promise<string> {
+        if (this.config.rootId !== 'root') return this.config.rootId;
+        return this.resolvedRoot ??= this.sync
+            ? this.sync.canonicalRootId()
+            : this.getPropertyMetadata('root').then(file => file.id);
+    }
+
+    private rootMetadata(id = this.config.rootId): DriveResource {
+        return { id, name: '', mimeType: FOLDER_MIME, size: 0 };
     }
 
     async jsonHeaders(): Promise<Record<string, string>> {
@@ -57,13 +77,66 @@ export class DriveClient {
         };
     }
 
-    async getPropertyMetadata(id: string): Promise<any> {
+    async getPropertyMetadata(id: string): Promise<DriveResource> {
         const response = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(id)
             + '?fields=' + encodeURIComponent(PROPERTY_FIELDS), {
             headers: { Authorization: 'Bearer ' + (await this.getAccessToken()) },
         });
         if (!response.ok) throw new StatusError('Drive property read failed: ' + await response.text(), response.status);
         return response.json();
+    }
+
+    /** Read the upload's actual Drive state, including Trash and parent information. */
+    async getUploadStage(id: string): Promise<UploadedDriveFile> {
+        const response = await this.requestUploadStage(id, 'GET');
+        const file = await response.json<UploadedDriveFile>().catch(() => null);
+        if (!file || typeof file.id !== 'string' || !file.id || (id !== 'root' && file.id !== id)) {
+            throw new StatusError('Drive upload state response unreadable', 502);
+        }
+        return file;
+    }
+
+    async trashUploadStage(id: string): Promise<void> {
+        const response = await this.requestUploadStage(id, 'PATCH');
+        await response.body?.cancel().catch(() => undefined);
+    }
+
+    private async requestUploadStage(id: string, method: 'GET' | 'PATCH'): Promise<Response> {
+        let response: Response;
+        try {
+            const token = await getAccessToken(this.config, {
+                timeoutMs: UPLOAD_STAGE_REQUEST_TIMEOUT_MS,
+                onFetch: () => undefined,
+            });
+            response = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(id)
+                + '?fields=' + encodeURIComponent(UPLOAD_RESULT_FIELDS), {
+                method,
+                headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+                ...(method === 'PATCH' ? { body: JSON.stringify({ trashed: true }) } : {}),
+                signal: AbortSignal.timeout(UPLOAD_STAGE_REQUEST_TIMEOUT_MS),
+            });
+        } catch (error) {
+            if (error instanceof DriveOAuthError) {
+                throw new StatusError('Drive upload cleanup authentication failed', error.status,
+                    retryAfterHeaders(error.retryAfter));
+            }
+            throw new StatusError('Drive upload cleanup connection failed', 502);
+        }
+        if (response.ok) return response;
+        let status = response.status;
+        if (status === 403) {
+            const body = await response.json<{ error?: { errors?: Array<{ reason?: string }> } }>().catch(error => {
+                if (error instanceof SyntaxError) return null;
+                throw new StatusError('Drive upload cleanup response interrupted', 502);
+            });
+            if (body?.error?.errors?.some(({ reason }) => reason === 'rateLimitExceeded' || reason === 'userRateLimitExceeded')) {
+                status = 429;
+            }
+        } else {
+            await response.body?.cancel().catch(() => undefined);
+        }
+        throw new StatusError('Drive upload cleanup request failed', status >= 400 && status <= 599 ? status : 502,
+            retryAfterHeaders(response.headers.get('Retry-After')));
     }
 
     async createFolder(name: string, parentId: string): Promise<Response> {
@@ -160,6 +233,7 @@ export class DriveClient {
         contentRange: string,
         body: Uint8Array | ReadableStream<Uint8Array>,
         streaming = false,
+        signal?: AbortSignal,
     ): Promise<Response> {
         return fetch(uploadUrl, {
             method: 'PUT',
@@ -168,6 +242,7 @@ export class DriveClient {
                 'Content-Range': contentRange,
             },
             body,
+            signal,
             ...(streaming ? { duplex: 'half' } : {}),
         });
     }
@@ -194,28 +269,48 @@ export class DriveClient {
         return this.parseTransferResult(response, 'Drive create');
     }
 
-    async transferWrite(id: string, body: Record<string, unknown>, headers: Record<string, string>, copy = false, parents = ''): Promise<SyncFile> {
+    async transferWrite(id: string, body: Record<string, unknown>, headers: Record<string, string>, copy = false, parents = '', signal?: AbortSignal): Promise<SyncFile> {
         const response = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(id)
             + (copy ? '/copy' : '') + '?fields=' + encodeURIComponent(SYNC_FILE_FIELDS) + parents, {
-            method: copy ? 'POST' : 'PATCH', headers, body: JSON.stringify(body),
+            method: copy ? 'POST' : 'PATCH', headers, body: JSON.stringify(body), signal,
         });
         return this.parseTransferResult(response, 'Drive write for ' + id, copy ? id : undefined, copy ? undefined : id);
     }
 
-    /** Resolves `path` only when it refers to an existing visible folder, otherwise `null`. */
-    async getFolderMetadata(path: string): Promise<any | null> {
-        const metadata = await this.getMetadata(path || '/');
-        return metadata?.mimeType === FOLDER_MIME ? metadata : null;
+    /** Resolve an existing item or a named creation slot in a visible parent. */
+    async resolveTarget(address: DriveAddress, bypassLeafCache: boolean): Promise<DriveTarget> {
+        if (this.sync) {
+            // Resolve the parent and leaf together. Only named targets can be created.
+            const { item, missingLeafParentId } = await this.resolveIndexedPath(address);
+            const existing = item ? await this.getIndexedMetadata(address, item, bypassLeafCache) : null;
+            if (address.fpath === '/' && !existing) throw new StatusError('Resource not found', 404);
+            const parentId = item?.parentId ?? missingLeafParentId;
+            if (!parentId || isRootAddress(address)) throw new StatusError('Missing destination parent', 409);
+            return { name: item?.name ?? splitPath(address.fpath).name, parentId, existing };
+        }
+        if (address.anchorId) throw new StatusError('Resource ID addressing requires SyncIndex', 503);
+        // Resolve the public identity before the first write, even without the index.
+        await this.canonicalRootId();
+        const { name, parent } = splitPath(address.fpath);
+        const folder = await this.resolveResource({ fpath: parent || '/' });
+        if (folder?.mimeType !== FOLDER_MIME) throw new StatusError('Parent collection is missing or not a collection', 409);
+        const existing = await this.resolveResource(address, { bypassLeafCache });
+        return { name, parentId: folder.id, existing };
     }
 
-    async getMetadata(path: string, options?: { bypassLeafCache?: boolean }): Promise<any> {
-        path = normalizeMetadataPath(path);
+    async resolveResource(address: DriveAddress, options?: { bypassLeafCache?: boolean }): Promise<DriveResource | null> {
         const bypassLeafCache = options?.bypassLeafCache ?? false;
         if (this.sync) {
-            const { item } = await this.resolveIndexedPath(path);
-            return item ? this.getIndexedMetadata(path, item, bypassLeafCache) : null;
+            const { item } = await this.resolveIndexedPath(address);
+            return item ? this.getIndexedMetadata(address, item, bypassLeafCache) : null;
         }
-        if (path === '/') return this.rootMetadata();
+        if (address.anchorId) throw new StatusError('Resource ID addressing requires SyncIndex', 503);
+        return this.resolveUnindexedPath(address.fpath, bypassLeafCache);
+    }
+
+    private async resolveUnindexedPath(fpath: string, bypassLeafCache: boolean): Promise<DriveResource | null> {
+        const path = normalizeMetadataPath(fpath);
+        if (path === '/') return this.rootMetadata(await this.canonicalRootId());
         if (!bypassLeafCache) {
             const cached = await this.cache.get(path);
             if (cached) return cached;
@@ -261,26 +356,25 @@ export class DriveClient {
     }
 
     /** Reads a collection validator from the path snapshot or a file validator from Drive. */
-    async getResourceEtag(path: string): Promise<string | undefined> {
-        path = normalizeMetadataPath(path);
+    async getResourceEtag(address: DriveAddress): Promise<string | undefined> {
         if (this.sync) {
-            const { item, folderEtag } = await this.resolveIndexedPath(path);
+            const { item, folderEtag } = await this.resolveIndexedPath(address);
             if (!item) return undefined;
             if (item.mimeType === FOLDER_MIME) return folderEtag;
-            const metadata = await this.getIndexedMetadata(path, item, true);
+            const metadata = await this.getIndexedMetadata(address, item, true);
             return metadata ? fileEtag(metadata) : undefined;
         }
 
-        const metadata = await this.getMetadata(path, { bypassLeafCache: true });
+        const metadata = await this.resolveResource(address, { bypassLeafCache: true });
         if (!metadata) return undefined;
-        return fileEtag(path === '/' ? await this.getPropertyMetadata(metadata.id) : metadata);
+        return fileEtag(address.fpath === '/' ? await this.getPropertyMetadata(metadata.id) : metadata);
     }
 
-    private async resolveIndexedPath(path: string) {
+    private async resolveIndexedPath({ anchorId, fpath }: DriveAddress) {
         const sync = this.sync!;
-        const fragments = trimString(path, '/').split('/').filter(Boolean);
+        const fragments = trimString(fpath, '/').split('/').filter(Boolean);
         const selections: Record<string, string> = {};
-        let resolved = await sync.resolve(fragments);
+        let resolved = await sync.resolve(fragments, selections, anchorId);
         while (resolved.ambiguity) {
             const { parentId, name, ids, segmentIndex } = resolved.ambiguity;
             let pageToken: string | undefined;
@@ -297,19 +391,20 @@ export class DriveClient {
             } while (!chosen && pageToken);
             if (!chosen) return { item: null };
             selections[String(segmentIndex)] = chosen;
-            resolved = await sync.resolve(fragments, selections);
+            resolved = await sync.resolve(fragments, selections, anchorId);
         }
         return resolved;
     }
 
-    private async getIndexedMetadata(path: string, item: IndexedPathItem, bypassLeafCache: boolean): Promise<any> {
-        if (!trimString(path, '/')) return { ...this.rootMetadata(), id: item.id };
+    private async getIndexedMetadata(address: DriveAddress, item: IndexedPathItem, bypassLeafCache: boolean): Promise<DriveResource | null> {
+        if (isRootAddress(address)) return this.rootMetadata(item.id);
 
+        const path = addressKey({ anchorId: address.anchorId, fpath: normalizeMetadataPath(address.fpath) });
         const sync = this.sync!;
         const scope = await sync.getGeneration(item.parentId ?? item.id);
         const cacheKey = scopedCacheKey(path, scope);
-        let metadata = scope && !bypassLeafCache ? await this.cache.get(cacheKey) : null;
-        if (!metadata) {
+        let metadata: DriveResource | null = scope && !bypassLeafCache ? await this.cache.get(cacheKey) : null;
+        if (metadata?.id !== item.id) {
             const response = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(item.id)
                 + '?fields=' + encodeURIComponent(`${PROPERTY_FIELDS},thumbnailLink,imageMediaMetadata,trashed`), {
                 headers: { Authorization: 'Bearer ' + (await this.getAccessToken()) },
@@ -320,7 +415,8 @@ export class DriveClient {
                 return null;
             }
             if (!response.ok) throw new StatusError('Drive metadata read failed: ' + await response.text(), response.status);
-            metadata = await response.json<any>();
+            metadata = await response.json<DriveResource>();
+            if (metadata.id !== item.id) throw new StatusError('Unexpected Drive resource ID', 502);
             if (metadata.trashed || !isVisibleDriveItem(metadata)) {
                 await this.cache.delete(path);
                 return null;

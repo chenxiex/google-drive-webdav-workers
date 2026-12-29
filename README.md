@@ -5,8 +5,10 @@ A Cloudflare Workers script that transforms Google Drive into a WebDAV server.
 ## Features
 
 - **WebDAV Support**: Mount your Google Drive in Windows Explorer, macOS Finder, Infuse, rclone, and other DAV clients.
+- **ownCloud Android 5.0.0** is supported for one personal Space. [Verified on Android 12](docs/ocis-compatibility.md#owncloud-android-support) with OIDC sign-in, file operations, previews, large uploads and automatic photo and video uploads.
+- **[Optional ownCloud Web](docs/owncloud-web.md)** serves the original Files app on the Worker’s HTTPS origin. [Web 12.3.6 is supported for one personal Space](docs/ocis-compatibility.md#owncloud-web-target).
 - **High Performance**: Uses Cloudflare Workers with bounded isolate-local caching.
-- **Resumable Uploads**: Supports Google Drive resumable uploads for streaming `PUT` and Durable Object-backed TUS sessions.
+- **Resumable Uploads**: Supports streaming `PUT`, TUS, and [sequential ownCloud Chunking NG](docs/webdav-behavior.md#owncloud-chunking-ng) uploads to Google Drive.
 - **Multi-Status Support**: Implements WebDAV operations (`PROPFIND`, `PROPPATCH`, `MKCOL`, `MOVE`, `COPY`, `DELETE`, etc.).
 - **Environment Variables**: Configure credentials and behavior via Cloudflare bindings and secrets.
 
@@ -30,8 +32,9 @@ See [WebDAV behavior details](docs/webdav-behavior.md) for protocol semantics an
 
 2. **Deploy to Cloudflare**:
 
-   - Install dependencies with `pnpm install --frozen-lockfile` and deploy with `pnpm exec wrangler deploy`. Choose your Worker name in `wrangler.jsonc` first.
-   - Keep the Durable Object bindings and migrations in `wrangler.jsonc`; resumable TUS uploads and OAuth tokens require durable storage.
+   - Choose your Worker name in `wrangler.jsonc`. To include [ownCloud Web](docs/owncloud-web.md#enable-web), uncomment the combined `build` and `assets` block. Wrangler prepares the frontend automatically.
+   - For [GitHub-connected Workers Builds](docs/owncloud-web.md#deploy-from-github), leave the build command empty and keep the default deploy command. For a local deployment, run `pnpm install --frozen-lockfile` and `pnpm run deploy`.
+   - Keep the Durable Object bindings and migrations in `wrangler.jsonc`. When upgrading a custom configuration, add `CHUNK_UPLOADS` and migration `v4-chunks` to enable Chunking NG. A chunked overwrite moves the old file to Trash and gives the replacement a new Drive ID. Ordinary PUT and TUS continue to update the original file in place.
    - Set `CLIENT_ID`, `CLIENT_SECRET`, `REFRESH_TOKEN`, and `USERS` (or optional Cloudflare Access + OIDC secrets below) before using the Worker. Store sensitive values as Cloudflare encrypted secrets rather than committing them to source.
 
 ## Environment Variables
@@ -51,6 +54,7 @@ Instead of editing [src/config.ts](src/config.ts), configure variables via Cloud
 | `CF_ACCESS_TEAM_DOMAIN` | No | Cloudflare Access team domain (`https://<team>.cloudflareaccess.com`). | `https://team.cloudflareaccess.com` |
 | `OIDC_SIGNING_KEY` | No | Static RSA private key (base64 PKCS#8 DER, PKCS#8 PEM, or private JWK JSON) used to sign OIDC ID tokens. | `MIIEvQIBADANBg...` |
 | `OIDC_SIGNING_KID` | No | Optional key ID (`kid`) for `OIDC_SIGNING_KEY` (auto-derived if omitted). | `oidc-key-2026` |
+| `OIDC_CLIENTS` | No | JSON array of [OAuth presets and custom client registrations](docs/webdav-behavior.md#oauth-client-registry). Omit for defaults or Basic-only mode. | `["owncloud-desktop","owncloud-ios"]` |
 | `PUBLIC_ORIGIN` | No | Optional canonical `https://` origin URL for OAuth/OIDC metadata instead of the incoming request origin. | `https://dav.example.com` |
 
 `CLIENT_ID` and `CLIENT_SECRET` must belong to the same OAuth client, and `REFRESH_TOKEN` must have been issued to that client (tokens obtained with shared rclone credentials will not work). Missing Google OAuth bindings fail closed with a `500` configuration error. `.env.example` contains placeholders only.
@@ -77,16 +81,18 @@ Cloudflare Access is a Zero Trust edge policy rather than a Worker binding, so i
 
    If you prefer a `.pem` file (`openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out oidc-private.pem`), you can upload it directly via `pnpm exec wrangler secret put OIDC_SIGNING_KEY < oidc-private.pem`, paste it multi-line inside quotes in `.env`, or convert it to a single line with `base64 < oidc-private.pem | tr -d '\n'`.
 
-4. **Configure Worker Secrets and Deploy**: Upload `CF_ACCESS_AUD`, `CF_ACCESS_TEAM_DOMAIN`, and `OIDC_SIGNING_KEY` (plus optional `OIDC_SIGNING_KID` and `PUBLIC_ORIGIN`):
+4. **Configure Worker Secrets and Deploy**: Upload `CF_ACCESS_AUD`, `CF_ACCESS_TEAM_DOMAIN`, and `OIDC_SIGNING_KEY` (plus optional `OIDC_SIGNING_KID`, `OIDC_CLIENTS` and `PUBLIC_ORIGIN`):
 
    ```bash
    pnpm exec wrangler secret put CF_ACCESS_AUD
    pnpm exec wrangler secret put CF_ACCESS_TEAM_DOMAIN
    pnpm exec wrangler secret put OIDC_SIGNING_KEY   # or: ... < oidc-private.pem
-   pnpm exec wrangler deploy
+   pnpm run deploy
    ```
 
    Alternatively, populate `.env` from [.env.example](.env.example) and run `node scripts/sync-staging-secrets.mjs --config wrangler.jsonc`. Setting these secrets auto-activates OAuth/OIDC support. Once OIDC is configured, `USERS` becomes optional: keep it for HTTP Basic WebDAV clients (such as `rclone` or Finder), or omit it to allow OAuth/Bearer access only.
+
+   With OIDC enabled, the default registry includes ownCloud Desktop, Android, iOS/iPadOS, Web and OpenCloud Android. To restrict this list or register another client, set `OIDC_CLIENTS` as shown in [.env.example](.env.example). The value replaces the complete registry. Use a Worker secret for any private credentials. See [OAuth client registration](docs/webdav-behavior.md#oauth-client-registry) for callbacks and compatibility limits.
 
 5. **Verify**:
    - Confirm discovery and public JWKS endpoints bypass Access and return `200` JSON directly (no login redirect):
@@ -99,3 +105,4 @@ Cloudflare Access is a Zero Trust edge policy rather than a Worker binding, so i
 ## Documentation
 
 - [WebDAV & OAuth/OIDC behavior](docs/webdav-behavior.md) — Implemented protocol semantics and boundaries.
+- [Testing and staging](test/e2e/AGENTS.md#choosing-a-test-run) — `pnpm check` runs offline. Regular `pnpm test:e2e` excludes slow cases such as Android background uploads. Run those explicitly with `pnpm test:e2e:slow`.

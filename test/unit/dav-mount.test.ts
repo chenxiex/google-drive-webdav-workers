@@ -62,9 +62,9 @@ describe('decodeSegment and decodeRelativeSegments', () => {
 
 describe('formatDavHref', () => {
     it.each([
-        ['/dav/spaces/personal$root/', [], true, '/dav/spaces/personal$root/'],
-        ['/dav/spaces/personal$root/', ['100% done', 'a%20b.txt'], false, '/dav/spaces/personal$root/100%25%20done/a%2520b.txt'],
-        ['/dav/spaces/personal$root/', ['folder & dir'], true, '/dav/spaces/personal$root/folder%20%26%20dir/'],
+        ['/dav/spaces/gdrive$root/', [], true, '/dav/spaces/gdrive$root/'],
+        ['/dav/spaces/gdrive$root/', ['100% done', 'a%20b.txt'], false, '/dav/spaces/gdrive$root/100%25%20done/a%2520b.txt'],
+        ['/dav/spaces/gdrive$root/', ['folder & dir'], true, '/dav/spaces/gdrive$root/folder%20%26%20dir/'],
         ['/webdav/', ['x & y [#].txt'], false, '/webdav/x%20%26%20y%20%5B%23%5D.txt'],
     ])('formats %s + %j (folder=%s) -> %s', (hrefBase, segments, isFolder, expected) => {
         expect(formatDavHref(hrefBase, segments, isFolder)).toBe(expected);
@@ -73,8 +73,8 @@ describe('formatDavHref', () => {
 
 describe('classifyDavPrefix', () => {
     it.each([
-        ['/dav/spaces/personal$root', { kind: 'space', preferBearer: true }],
-        ['/dav/spaces/personal%24root/a.txt', { kind: 'space', preferBearer: true }],
+        ['/dav/spaces/gdrive$root', { kind: 'space', preferBearer: true }],
+        ['/dav/spaces/gdrive%24root/a.txt', { kind: 'space', preferBearer: true }],
         ['/remote.php/webdav', { kind: 'remote-webdav', preferBearer: true }],
         ['/remote.php/webdav/a.txt', { kind: 'remote-webdav', preferBearer: true }],
         ['/remote.php/dav/files/test/a.txt', { kind: 'remote-files', preferBearer: true }],
@@ -90,25 +90,25 @@ describe('classifyDavPrefix', () => {
 
 describe('resolveDavMount', () => {
     it.each([
-        ['/dav/spaces/personal$root', 'root', basicPrincipal, {
+        ['/dav/spaces/gdrive$root', 'root', basicPrincipal, {
             kind: 'space',
-            hrefBase: '/dav/spaces/personal$root/',
+            hrefBase: '/dav/spaces/gdrive$root/',
             segments: [],
             fpath: '/',
             isTusPath: false,
             tusSessionId: null,
         }],
-        ['/dav/spaces/personal%24root/dir/file.txt', 'root', oidcPrincipal, {
+        ['/dav/spaces/gdrive%24root/dir/file.txt', 'root', oidcPrincipal, {
             kind: 'space',
-            hrefBase: '/dav/spaces/personal$root/',
+            hrefBase: '/dav/spaces/gdrive$root/',
             segments: ['dir', 'file.txt'],
             fpath: '/dir/file.txt',
             isTusPath: false,
             tusSessionId: null,
         }],
-        ['/dav/spaces/personal%24folder%2Fwith%24special/a.txt', 'folder/with$special', basicPrincipal, {
+        ['/dav/spaces/gdrive%24folder%5Fspecial/a.txt', 'folder_special', basicPrincipal, {
             kind: 'space',
-            hrefBase: '/dav/spaces/personal$folder%2Fwith%24special/',
+            hrefBase: '/dav/spaces/gdrive$folder_special/',
             segments: ['a.txt'],
             fpath: '/a.txt',
             isTusPath: false,
@@ -145,7 +145,7 @@ describe('resolveDavMount', () => {
     it.each([
         '/dav/spaces/',
         '/dav/spaces/other$root/',
-        '/dav/spaces/personal%2524root/',
+        '/dav/spaces/gdrive%2524root/',
         '/remote.php/dav/files/',
         '/remote.php/dav/files/other/',
         '/other/a.txt',
@@ -155,12 +155,12 @@ describe('resolveDavMount', () => {
 });
 
 describe('resolveDestinationMount', () => {
-    const spaceMount = resolveDavMount('/dav/spaces/personal$root/a.txt', baseConfig, oidcPrincipal)!;
+    const spaceMount = resolveDavMount('/dav/spaces/gdrive$root/a.txt', baseConfig, oidcPrincipal)!;
 
     it('accepts equivalent $ / %24 destinations and PUBLIC_ORIGIN', () => {
         const dest = resolveDestinationMount(
-            'https://files.example.org/dav/spaces/personal%24root/b.txt',
-            'https://internal.local/dav/spaces/personal$root/a.txt',
+            'https://files.example.org/dav/spaces/gdrive%24root/b.txt',
+            'https://internal.local/dav/spaces/gdrive$root/a.txt',
             spaceMount,
             { ...baseConfig, publicOrigin: 'https://files.example.org' },
             oidcPrincipal,
@@ -172,14 +172,14 @@ describe('resolveDestinationMount', () => {
     it.each([
         ['cross-mount generic', 'https://example.com/webdav/b.txt', 403],
         ['cross-mount remote-webdav', 'https://example.com/remote.php/webdav/b.txt', 403],
-        ['wrong space id', 'https://example.com/dav/spaces/personal$other/b.txt', 403],
-        ['cross-origin', 'https://evil.example/dav/spaces/personal$root/b.txt', 502],
+        ['wrong space id', 'https://example.com/dav/spaces/gdrive$other/b.txt', 403],
+        ['cross-origin', 'https://evil.example/dav/spaces/gdrive$root/b.txt', 502],
         ['malformed url', 'http://[invalid', 400],
-        ['bad percent encoding', 'https://example.com/dav/spaces/personal$root/%zz', 400],
+        ['bad percent encoding', 'https://example.com/dav/spaces/gdrive$root/%zz', 400],
     ])('rejects %s destination with %i', (_label, destination, status) => {
         expect(() => resolveDestinationMount(
             destination,
-            'https://example.com/dav/spaces/personal$root/a.txt',
+            'https://example.com/dav/spaces/gdrive$root/a.txt',
             spaceMount,
             baseConfig,
             oidcPrincipal,
@@ -187,7 +187,7 @@ describe('resolveDestinationMount', () => {
         try {
             resolveDestinationMount(
                 destination,
-                'https://example.com/dav/spaces/personal$root/a.txt',
+                'https://example.com/dav/spaces/gdrive$root/a.txt',
                 spaceMount,
                 baseConfig,
                 oidcPrincipal,

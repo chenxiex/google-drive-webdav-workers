@@ -1,8 +1,9 @@
 import { type RuntimeConfig } from '../config';
+import { addressKey, type DriveAddress } from '../drive/types';
 import { type DriveClient } from '../drive/client';
 import { StatusError } from '../http';
 import { type AuthPrincipal } from '../ocis/profile';
-import { type DavMount, resolveDavMount } from './mount';
+import { type DavMount, mountConfig, resolveDavMount } from './mount';
 
 export type IfCondition =
     | { kind: 'state-token'; not: boolean; token: string }
@@ -207,12 +208,12 @@ function canonicalizeFpath(fpath: string): string {
  * Returns `null` when the URI targets another origin or lies outside active mounts,
  * while letting `StatusError(400)` propagate for malformed path segments.
  */
-export function resolveIfResourcePath(
+export function resolveIfResource(
     resourceTag: string,
     requestUrl: string,
     config: Pick<RuntimeConfig, 'basePath' | 'rootId' | 'publicOrigin'>,
     principal: AuthPrincipal,
-): string | null {
+): DriveAddress | null {
     let tagUrl: URL;
     try {
         tagUrl = new URL(resourceTag, requestUrl);
@@ -230,7 +231,7 @@ export function resolveIfResourcePath(
     if (!tagMount) {
         return null;
     }
-    return canonicalizeFpath(tagMount.fpath);
+    return { fpath: canonicalizeFpath(tagMount.fpath), anchorId: tagMount.anchorId };
 }
 
 /**
@@ -292,30 +293,30 @@ export async function evaluateIfHeader(
     if (raw === null) return true;
 
     const parsed = parseIfHeader(raw);
-    const resolvedTags = new Map<string, string | null>();
+    const resolvedTags = new Map<string, DriveAddress | null>();
     if (parsed.tagged) {
+        const config = await mountConfig(drive);
         for (const clause of parsed.clauses) {
             if (!resolvedTags.has(clause.resourceTag)) {
                 resolvedTags.set(
                     clause.resourceTag,
-                    resolveIfResourcePath(clause.resourceTag, request.url, drive.config, principal),
+                    resolveIfResource(clause.resourceTag, request.url, config, principal),
                 );
             }
         }
     }
 
     const etagCache = new Map<string, string | undefined>();
-    const requestFpath = canonicalizeFpath(mount.fpath);
-    if (selectedResource) etagCache.set(requestFpath, selectedResource.etag);
+    const requestKey = canonicalizeFpath(addressKey(mount));
+    if (selectedResource) etagCache.set(requestKey, selectedResource.etag);
 
     const getTargetEtag = async (resourceTag: string | null): Promise<string | undefined> => {
-        const fpath = resourceTag === null ? requestFpath : (resolvedTags.get(resourceTag) ?? null);
-        if (fpath === null) return undefined;
-        if (etagCache.has(fpath)) {
-            return etagCache.get(fpath);
-        }
-        const etag = await drive.getResourceEtag(fpath);
-        etagCache.set(fpath, etag);
+        const address = resourceTag === null ? mount : resolvedTags.get(resourceTag);
+        if (!address) return undefined;
+        const key = canonicalizeFpath(addressKey(address));
+        if (etagCache.has(key)) return etagCache.get(key);
+        const etag = await drive.getResourceEtag(address);
+        etagCache.set(key, etag);
         return etag;
     };
 

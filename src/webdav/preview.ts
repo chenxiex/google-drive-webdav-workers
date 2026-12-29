@@ -123,14 +123,14 @@ export async function handlePreview(
             return new Response('Missing preview=1 parameter', { status: 400 });
         }
 
-        let metadata = await drive.getMetadata(mount.fpath);
+        let metadata = await drive.resolveResource(mount);
         if (!metadata || metadata.mimeType === FOLDER_MIME) {
             return new Response(null, { status: 404 });
         }
 
         const initialEtag = fileEtag(metadata);
         if (params.c !== '' && (!initialEtag || stripOuterQuotes(params.c) !== stripOuterQuotes(initialEtag))) {
-            metadata = await drive.getMetadata(mount.fpath, { bypassLeafCache: true });
+            metadata = await drive.resolveResource(mount, { bypassLeafCache: true });
             if (!metadata || metadata.mimeType === FOLDER_MIME) {
                 return new Response(null, { status: 404 });
             }

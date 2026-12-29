@@ -1,4 +1,5 @@
 import { type UploadedDriveFile, fileEtag } from '../drive/types';
+import { resourceId, spaceId } from '../ocis/ids';
 import { StatusError, retryAfterHeaders } from '../http';
 
 export const TUS_VERSION = '1.0.0';
@@ -95,20 +96,6 @@ export function parseTusChecksumMetadata(value: string): ExpectedChecksum {
     const match = /^([A-Za-z0-9]+)(?:\s+|:)([0-9a-fA-F]+)$/.exec(value.trim());
     if (!match) throw new StatusError('Invalid checksum metadata', 400);
     return parseHexDigest(match[1], match[2], 'Invalid checksum metadata');
-}
-
-export function mergeExpectedChecksums(first?: ExpectedChecksum, second?: ExpectedChecksum): ExpectedChecksum[] {
-    const list: ExpectedChecksum[] = [];
-    for (const item of [first, second]) {
-        if (!item) continue;
-        const existing = list.find(entry => entry.algorithm === item.algorithm);
-        if (existing) {
-            if (existing.hex !== item.hex) throw new StatusError('Conflicting checksums', 400);
-        } else {
-            list.push(item);
-        }
-    }
-    return list;
 }
 
 function decodeBase64Strict(encoded: string): Uint8Array {
@@ -262,12 +249,12 @@ export function parseTusMetadata(header: string): TusMetadata {
     };
 }
 
-export function applyCompletionHeaders(headers: Headers, file: UploadedDriveFile | null | undefined): void {
+export function applyCompletionHeaders(headers: Headers, rootId: string, file: UploadedDriveFile | null | undefined): void {
     if (!file) return;
     const etag = fileEtag(file);
     if (etag) headers.set('ETag', etag);
     if (typeof file.id === 'string' && file.id) {
-        headers.set('OC-FileID', file.id);
+        headers.set('OC-FileID', resourceId(spaceId(rootId), file.id));
         headers.set('OC-Perm', UPLOAD_FILE_PERM);
     }
 }

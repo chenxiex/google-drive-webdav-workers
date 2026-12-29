@@ -87,17 +87,28 @@ export class SyncIndexClient {
         return snapshot;
     }
 
-    async resolve(segments: string[], selections: Record<string, string> = {}): Promise<PathResolution & { folderEtag?: string }> {
-        const snapshot = await this.ready<Snapshot & PathResolution>('/resolve', { segments, selections });
+    async canonicalRootId(): Promise<string> {
+        return this.resolvedRootId ?? (await this.poll()).rootId;
+    }
+
+    async resolve(segments: string[], selections: Record<string, string> = {}, anchorId?: string): Promise<PathResolution & { folderEtag?: string }> {
+        const snapshot = await this.ready<Snapshot & PathResolution>('/resolve', { segments, selections, anchorId });
         if (!snapshot) return { item: null };
-        const { item, ambiguity } = snapshot;
+        const { item, ambiguity, missingLeafParentId } = snapshot;
         // Use the generation that resolved this path, even if the request pinned an earlier one.
         const gen = item ? snapshot.generations?.[item.id] : undefined;
         return {
             item,
             ambiguity,
+            missingLeafParentId,
             folderEtag: item && typeof gen === 'number' ? folderEtag(item.id, snapshot.epoch, gen) : undefined,
         };
+    }
+
+    async isWithin(id: string, ancestorId: string): Promise<boolean> {
+        const snapshot = await this.ready<Snapshot & { within: boolean }>('/is-within', { id, ancestorId });
+        if (!snapshot) throw new StatusError('Resource not found', 404);
+        return snapshot.within;
     }
 
     async getCopySubtree(id: string): Promise<IndexedCopyItem[] | null> {
@@ -120,6 +131,12 @@ export class SyncIndexClient {
                 folderEtag: typeof generation === 'number' ? folderEtag(canonical, snapshot.epoch, generation) : undefined,
             } : null];
         }));
+    }
+
+    async resolvePathById(id: string): Promise<{ segments: string[]; folder: boolean } | null> {
+        const snapshot = await this.ready<Snapshot & { resource: { segments: string[]; folder: boolean } | null }>('/path-by-id', { id });
+        if (!snapshot) throw new StatusError('Drive mount is unavailable', 404);
+        return snapshot.resource;
     }
 
     async getGeneration(folderId: string): Promise<CacheScope | null> {

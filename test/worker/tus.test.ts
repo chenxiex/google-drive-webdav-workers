@@ -37,11 +37,16 @@ const create = async (
     return { url: response.headers.get('Location')!, name, response };
 };
 
-const patch = (url: string, offset: number, body: Uint8Array, headers: Record<string, string> = {}) => send(url, {
-    method: 'PATCH',
-    body,
-    headers: { 'Content-Type': 'application/offset+octet-stream', 'Upload-Offset': String(offset), ...headers },
-});
+async function patch(url: string, offset: number, body: Uint8Array, headers: Record<string, string> = {}) {
+    const response = await send(url, {
+        method: 'PATCH',
+        body,
+        headers: { 'Content-Type': 'application/offset+octet-stream', 'Upload-Offset': String(offset), ...headers },
+    });
+    // Finish reading DO error responses before evicting the instance or resetting storage.
+    if (!response.ok) await response.text();
+    return response;
+}
 
 const head = (url: string, omitVersion = false) => send(url, { method: 'HEAD' }, omitVersion);
 
@@ -108,7 +113,6 @@ describe('durable TUS (5A + 13B + 14A)', () => {
                     const replay = await patch(url, offset, chunk);
                     expect(replay.status).toBe(409);
                     expect(replay.headers.get('Upload-Offset')).toBe(String(confirmedOffset));
-                    await replay.body?.cancel();
                 }
                 const recovered = await head(url);
                 expect(recovered.status).toBe(200);
@@ -121,7 +125,7 @@ describe('durable TUS (5A + 13B + 14A)', () => {
 
         const stored = drive.files.find(file => file.name === name)!;
         expect(finalResponse.headers.get('ETag')).toBe(`"${stored.id}-${stored.headRevisionId}"`);
-        expect(finalResponse.headers.get('OC-FileID')).toBe(stored.id);
+        expect(finalResponse.headers.get('OC-FileID')).toBe('gdrive$root!' + stored.id);
         expect(finalResponse.headers.get('OC-Perm')).toBe('RDNVW');
         await expectDavDownload(name, data);
 
@@ -144,9 +148,7 @@ describe('durable TUS (5A + 13B + 14A)', () => {
     it.each(['intermediate', 'final', 'final-body', 'final-308'] as const)('recovers an ambiguous Drive response (%s) after eviction without resending confirmed bytes', async failure => {
         const final = failure !== 'intermediate';
         const data = bytes(final ? ALIGN + 17 : TEN_MIB + ALIGN + 73);
-        const { url, name } = await create(data.length, undefined, '', {
-            headers: { 'OC-Checksum': 'SHA256:' + digestHex('sha256', data) },
-        });
+        const { url, name } = await create(data.length, undefined, ',checksum ' + btoa('SHA256 ' + digestHex('sha256', data)));
         const probeRange = `bytes */${data.length}`;
         const sentRanges: string[] = [];
         const probeResponses: Array<{ status: number; range: string | null }> = [];
@@ -178,7 +180,6 @@ describe('durable TUS (5A + 13B + 14A)', () => {
         const failed = await patch(url, 0, data.subarray(0, final ? data.length : TEN_MIB + 31));
         expect(failed.status).toBe(502);
         expect(droppedStatus).toBe(final ? 200 : 308);
-        await failed.body?.cancel();
         await abortAllDurableObjects();
 
         const recovered = await head(url);
@@ -205,7 +206,7 @@ describe('durable TUS (5A + 13B + 14A)', () => {
         expect(completed.headers.get('Upload-Offset')).toBe(String(data.length));
         const files = drive.children('root').filter(file => file.name === name);
         expect(files).toHaveLength(1);
-        expect(completed.headers.get('OC-FileID')).toBe(files[0].id);
+        expect(completed.headers.get('OC-FileID')).toBe('gdrive$root!' + files[0].id);
         expect(completed.headers.get('ETag')).toBe(`"${files[0].id}-${files[0].headRevisionId}"`);
         expect((await head(url)).status).toBe(404);
         await expectDavDownload(name, data);
@@ -277,7 +278,6 @@ describe('durable TUS (5A + 13B + 14A)', () => {
         expect(first.headers.get('Retry-After')).toBe(status === 429 ? '17' : null);
         if (status === 503) expect(gapStatus).toBe(503);
         expect(acceptedRange).toBe(`bytes=0-${ALIGN - 1}`);
-        await first.body?.cancel();
         await abortAllDurableObjects();
         if (status === 429) {
             const limited = await head(url);
@@ -364,15 +364,15 @@ describe('durable TUS (5A + 13B + 14A)', () => {
     it('handles 0-byte creation and overwrite directly without creating a DO', async () => {
         const mtime = 1700000000;
         const emptySha1 = digestHex('sha1', new Uint8Array(0));
-        const { url, name, response } = await create(0, undefined, ',mtime ' + btoa(String(mtime)), {
-            headers: { 'OC-Checksum': 'SHA1:' + emptySha1 },
+        const { url, name, response } = await create(0, undefined, ',mtime ' + btoa(String(mtime)) + ',checksum ' + btoa('SHA1 ' + emptySha1), {
+            headers: { 'OC-Checksum': 'malformed checksum' },
         });
         expect(response.headers.get('Upload-Offset')).toBe('0');
         const created = drive.files.find(file => file.name === name)!;
         expect(Number(created.size)).toBe(0);
         expect(created.modifiedTime).toBe(new Date(mtime * 1000).toISOString());
         expect(response.headers.get('ETag')).toBe(`"${created.id}-${created.headRevisionId}"`);
-        expect(response.headers.get('OC-FileID')).toBe(created.id);
+        expect(response.headers.get('OC-FileID')).toBe('gdrive$root!' + created.id);
         expect(response.headers.get('OC-Perm')).toBe('RDNVW');
         await expectDoCleared(url);
         expect((await head(url)).status).toBe(404);
@@ -402,7 +402,6 @@ describe('durable TUS (5A + 13B + 14A)', () => {
             { 'Upload-Offset': '1', 'Upload-Length': '2' },
             { 'Upload-Length': '2', 'Upload-Metadata': 'filename ' + btoa('../escape') },
             { 'Upload-Length': '2', 'Upload-Metadata': 'filename ###' },
-            { 'Upload-Length': '2', 'Upload-Metadata': 'filename ' + btoa('a.bin') + ',checksum ' + btoa('SHA1 ' + 'a'.repeat(40)), 'OC-Checksum': 'SHA1:' + 'b'.repeat(40) },
             { 'Upload-Length': '2', 'Upload-Defer-Length': '1' },
         ] as Record<string, string>[]) {
             expect((await send('/webdav/', { method: 'POST', headers })).status).toBe(400);
@@ -485,15 +484,15 @@ describe('OC-06 client chunking, checksums, paths, and preconditions', () => {
     it.each([
         {
             label: '10,000,000-byte creation-with-upload POST + PATCHes (38,528 B remainder)',
-            chunks: [10_000_000, 10_000_000, 6_214_403],
+            chunks: [10_000_000, ALIGN + 19, 3],
             postBody: true,
             perChunkSha1: false,
             evictBetween: false,
             useSubdirNoSlash: false,
         },
         {
-            label: 'Android 10,240,000-byte chunks (16,384 B remainder) with Upload-Checksum',
-            chunks: [TEN_MIB, 10_240_000, 5_488_643],
+            label: '10,240,000-byte PATCH (16,384 B remainder) with Upload-Checksum',
+            chunks: [ALIGN, 10_240_000, 3],
             postBody: true,
             perChunkSha1: true,
             evictBetween: false,
@@ -501,7 +500,7 @@ describe('OC-06 client chunking, checksums, paths, and preconditions', () => {
         },
         {
             label: '10 MiB (10,485,760 B) aligned chunks (1 Drive PUT per PATCH)',
-            chunks: [TEN_MIB, TEN_MIB, 5_242_883],
+            chunks: [TEN_MIB, TEN_MIB, 3],
             postBody: false,
             perChunkSha1: false,
             evictBetween: false,
@@ -509,7 +508,7 @@ describe('OC-06 client chunking, checksums, paths, and preconditions', () => {
         },
         {
             label: 'irregular varying resume chunks with 12 MiB chunk (> 10 MiB cap) and DO eviction',
-            chunks: [777, 12 * 1024 * 1024, 262144 + 19, 13_951_463 - 262144 - 19],
+            chunks: [777, 12 * 1024 * 1024, ALIGN + 19, TEN_MIB + 1],
             postBody: true,
             perChunkSha1: true,
             evictBetween: true,
@@ -585,7 +584,7 @@ describe('OC-06 client chunking, checksums, paths, and preconditions', () => {
         expectBytesEqual(stored.content, payload);
         expect(stored.modifiedTime).toBe('2023-11-14T22:13:20.500Z');
         expect(lastRes.headers.get('ETag')).toBe(`"${stored.id}-${stored.headRevisionId}"`);
-        expect(lastRes.headers.get('OC-FileID')).toBe(stored.id);
+        expect(lastRes.headers.get('OC-FileID')).toBe('gdrive$root!' + stored.id);
         expect(lastRes.headers.get('OC-Perm')).toBe('RDNVW');
         await expectDoCleared(url);
         expect((await head(url)).status).toBe(404);
@@ -595,14 +594,17 @@ describe('OC-06 client chunking, checksums, paths, and preconditions', () => {
         const data = bytes(TEN_MIB + 500);
         const name = 'single-shot.bin';
         const { url, response } = await create(data.length, name, `,checksum ${btoa('SHA256 ' + digestHex('sha256', data))}`, {
-            headers: { 'Upload-Checksum': 'sha1 ' + digestB64('sha1', data) },
+            headers: {
+                'OC-Checksum': 'SHA256:' + '0'.repeat(64),
+                'Upload-Checksum': 'sha1 ' + digestB64('sha1', data),
+            },
             body: data,
         });
         expect(response.headers.get('Upload-Offset')).toBe(String(data.length));
         const stored = drive.files.find(f => f.name === name)!;
         expectBytesEqual(stored.content, data);
         expect(response.headers.get('ETag')).toBe(`"${stored.id}-${stored.headRevisionId}"`);
-        expect(response.headers.get('OC-FileID')).toBe(stored.id);
+        expect(response.headers.get('OC-FileID')).toBe('gdrive$root!' + stored.id);
         expect(response.headers.get('OC-Perm')).toBe('RDNVW');
         await expectDoCleared(url);
         expect((await head(url)).status).toBe(404);
@@ -668,8 +670,7 @@ describe('OC-06 client chunking, checksums, paths, and preconditions', () => {
             method: 'POST',
             headers: {
                 'Upload-Length': '5',
-                'Upload-Metadata': 'filename ' + btoa('bad-single.bin'),
-                'OC-Checksum': 'SHA1:' + '0'.repeat(40),
+                'Upload-Metadata': 'filename ' + btoa('bad-single.bin') + ',checksum ' + btoa('SHA1 ' + '0'.repeat(40)),
                 'Content-Type': 'application/offset+octet-stream',
             },
             body: 'hello',
@@ -677,9 +678,7 @@ describe('OC-06 client chunking, checksums, paths, and preconditions', () => {
         expect(badSingleShot.status).toBe(460);
         expect(drive.children('root').some(f => f.name === 'bad-single.bin' && !f.trashed)).toBe(false);
 
-        const { url: badDoUrl } = await create(6, 'bad-do.bin', '', {
-            headers: { 'OC-Checksum': 'SHA256:' + 'f'.repeat(64) },
-        });
+        const { url: badDoUrl } = await create(6, 'bad-do.bin', ',checksum ' + btoa('SHA256 ' + 'f'.repeat(64)));
         expect((await patch(badDoUrl, 0, new Uint8Array([1, 2, 3]))).status).toBe(204);
         expect((await patch(badDoUrl, 3, new Uint8Array([4, 5, 6]))).status).toBe(460);
         expect(drive.children('root').some(f => f.name === 'bad-do.bin' && !f.trashed)).toBe(false);

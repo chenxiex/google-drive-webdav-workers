@@ -1,6 +1,7 @@
 import { DOMParser } from '@xmldom/xmldom';
 import { env } from 'cloudflare:test';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
+import graphReference from '../../docs/probes/2026-12-24/graph/observations.json';
 import pkg from '../../package.json';
 import { AUTH, FOLDER, ORIGIN, installDriveMock } from '../support/client';
 import { MockDrive } from '../support/mock-drive';
@@ -129,6 +130,8 @@ describe('OCS v1/v2 cloud user and capabilities', () => {
                 supportedTypes: ['sha1', 'md5', 'sha256'],
                 preferredUploadType: 'sha1',
             });
+            expect(caps.files.bigfilechunking).toBe(true);
+            expect(caps.dav.chunking).toBe('1.0');
             expect(caps.files.tus_support).toEqual({
                 version: '1.0.0',
                 resumable: '1.0.0',
@@ -144,6 +147,7 @@ describe('OCS v1/v2 cloud user and capabilities', () => {
             });
             expect(caps.files_sharing).toEqual({
                 api_enabled: false,
+                search_min_length: 3,
                 resharing: false,
                 public: { enabled: false },
                 user: { profile_picture: false },
@@ -156,14 +160,17 @@ describe('OCS v1/v2 cloud user and capabilities', () => {
                 has_multiple_personal_spaces: false,
             });
             expect(caps.notifications).toBeUndefined();
-            expect(caps.files.archivers).toBeUndefined();
+            expect(caps.files.archivers).toEqual([]);
             expect(caps.files.app_providers).toBeUndefined();
             expect(ocs.data.version.productversion).toBe('8.2.3');
         } else {
             const doc = new DOMParser().parseFromString(capText, 'application/xml');
             expect(doc.getElementsByTagName('pollinterval')[0]?.textContent).toBe('30000');
             expect(doc.getElementsByTagName('webdav-root')[0]?.textContent).toBe('webdav');
+            expect(doc.getElementsByTagName('bigfilechunking')[0]?.textContent).toBe('true');
+            expect(doc.getElementsByTagName('chunking')[0]?.textContent).toBe('1.0');
             expect(doc.getElementsByTagName('max_chunk_size')[0]?.textContent).toBe('10485760');
+            expect(doc.getElementsByTagName('files_sharing')[0]?.getElementsByTagName('search_min_length')[0]?.textContent).toBe('3');
             expect(doc.getElementsByTagName('projects')[0]?.textContent).toBe('false');
             expect(doc.getElementsByTagName('reports')[0]?.getElementsByTagName('element')[0]?.textContent).toBe('search-files');
             expect(Array.from(doc.getElementsByTagName('supportedTypes')[0]!.getElementsByTagName('element')).map(n => n.textContent))
@@ -242,31 +249,152 @@ describe('remote.php discovery and auth probes', () => {
     });
 });
 
-describe('Graph /graph/v1.0/me/drives personal Space', () => {
+describe('Settings lists for the personal Space', () => {
+    const path = '/api/v0/settings/permissions-list';
+    const json = { 'Content-Type': 'application/json; charset=utf-8' };
+
+    it.each([
+        ['basic', 'permissions'],
+        ['bearer', 'permissions'],
+        ['bearer', 'assignments'],
+        ['bearer', 'values'],
+    ])('accepts the %s Graph ID for %s without Drive credentials', async (auth, list) => {
+        const bindings = oidcBindings({ CLIENT_ID: '', CLIENT_SECRET: '', REFRESH_TOKEN: '' });
+        const headers = auth === 'basic' ? AUTH : { Authorization: `Bearer ${await issueBearerToken(bindings)}` };
+        const profile = await callWorker(bindings, '/graph/v1.0/me', { headers });
+        const { id } = await profile.json<{ id: string }>();
+        const result = await callWorker(bindings, `/api/v0/settings/${list}-list`, {
+            method: 'POST', headers: { ...headers, ...json }, body: JSON.stringify({ account_uuid: id }),
+        });
+        expect(result.status).toBe(201);
+        expect(result.headers.get('Content-Type')).toContain('application/json');
+        expect(result.headers.get('Cache-Control')).toBe('no-store');
+        expect(await result.json()).toEqual({ [list]: [] });
+    });
+
+    it.each([
+        ['values', 201],
+        ['assignments', 201],
+        ['permissions', 404],
+    ] as const)('resolves the current-user alias according to the %s contract', async (list, status) => {
+        const result = await callWorker(env, `/api/v0/settings/${list}-list`, {
+            method: 'POST', headers: { ...AUTH, ...json }, body: JSON.stringify({ account_uuid: 'me' }),
+        });
+        expect(result.status).toBe(status);
+        if (status === 201) expect(await result.json()).toEqual({ [list]: [] });
+    });
+
+    it.each(['roles', 'bundles'])('lists available %s without an account ID', async list => {
+        const result = await callWorker(env, `/api/v0/settings/${list}-list`, { method: 'POST', headers: AUTH, body: '{}' });
+        expect(result.status).toBe(201);
+        expect(await result.json()).toEqual({ bundles: [] });
+    });
+
+    it.each(['permissions', 'roles', 'assignments', 'bundles', 'values'])('authenticates before parsing and only allows POST for %s', async list => {
+        const path = `/api/v0/settings/${list}-list`;
+        const bindings = oidcBindings();
+        const challenge = await callWorker(bindings, path, { method: 'POST' });
+        expect(challenge.status).toBe(401);
+        expect(challenge.headers.get('WWW-Authenticate')).toContain('Bearer ');
+        const get = await callWorker(bindings, path, { headers: AUTH });
+        expect(get.status).toBe(405);
+        expect(get.headers.get('Allow')).toBe('POST');
+    });
+
+    it.each([
+        ['malformed JSON', '{', 400],
+        ['missing ID', '{}', 400],
+        ['non-string ID', '{"account_uuid":42}', 400],
+        ['another identity', '{"account_uuid":"oidc:test"}', 404],
+        ['oversized request', ' '.repeat(8193), 413],
+    ] as const)('rejects %s', async (_case, body, status) => {
+        const res = await callWorker(env, path, { method: 'POST', headers: { ...AUTH, ...json }, body });
+        expect(res.status).toBe(status);
+    });
+});
+
+describe('Graph discovery', () => {
+    it.each([
+        '/graph/v1.0/me', '/graph/v1.0/me/drives', '/graph/v1beta1/me/drives',
+        '/graph/v1beta1/roleManagement/permissions/roleDefinitions',
+    ])('requires authentication and read-only access for %s', async path => {
+        const bindings = oidcBindings();
+        const challenge = await callWorker(bindings, path);
+        expect(challenge.status).toBe(401);
+        expect(challenge.headers.get('WWW-Authenticate')).toContain('Bearer ');
+        const post = await callWorker(bindings, path, { method: 'POST', headers: AUTH });
+        expect(post.status).toBe(405);
+        expect(post.headers.get('Allow')).toBe('GET, HEAD');
+    });
+
+    it('serves the Basic user without Drive credentials or invented email and group data', async () => {
+        const bindings = { ...env, CLIENT_ID: '', CLIENT_SECRET: '', REFRESH_TOKEN: '' };
+        const path = '/graph/v1.0/me';
+        const response = await callWorker(bindings, path, { headers: AUTH });
+        expect(response.status).toBe(200);
+        expect(response.headers.get('Content-Type')).toBe('application/json; charset=utf-8');
+        expect(response.headers.get('Cache-Control')).toBe('no-store');
+        expect(await response.json()).toEqual({ id: 'basic:test', onPremisesSamAccountName: 'test', displayName: 'test', userType: 'Member' });
+
+        const head = await callWorker(bindings, path, { method: 'HEAD', headers: AUTH });
+        expect(head.status).toBe(200);
+        expect(head.headers.get('Cache-Control')).toBe('no-store');
+        expect(await head.text()).toBe('');
+    });
+
+    it('returns a stable Bearer identity and expands group membership for Android Space refresh', async () => {
+        const bindings = oidcBindings();
+        const headers = { Authorization: `Bearer ${await issueBearerToken(bindings)}` };
+        const user = { id: 'oidc:cf-sub-alice', onPremisesSamAccountName: 'alice@example.com', displayName: 'Alice Example', userType: 'Member', mail: 'alice@example.com' };
+        const profile = await callWorker(bindings, '/graph/v1.0/me', { headers });
+        expect(await profile.json()).toEqual(user);
+        const expanded = await callWorker(bindings, '/graph/v1.0/me?%24expand=memberOf', { headers });
+        expect(expanded.status).toBe(200);
+        expect(await expanded.json()).toEqual({ ...user, memberOf: [] });
+    });
+
+    it('returns a bare list of Graph permission roles', async () => {
+        const result = await callWorker(env, '/graph/v1beta1/roleManagement/permissions/roleDefinitions', { headers: AUTH });
+        expect(await result.json()).toEqual([]);
+    });
+
+    // Both versions returned the same results. Replay the filter corpus once,
+    // projecting the reference account onto the Worker's single personal Space.
+    const filters = graphReference.observations.flatMap(({ filter, status, driveTypes }) =>
+        filter ? [[filter.replace('<spaceId>', 'gdrive$root'), status, driveTypes?.filter(type => type === 'personal')] as const] : []);
+    it.each(filters)('matches the oCIS drive filter %s', async (filter, status, expected) => {
+        installDriveMock(new MockDrive());
+        const query = new URLSearchParams({ $filter: filter });
+        const result = await callWorker(env, `/graph/v1.0/me/drives?${query}`, { headers: AUTH });
+        expect(result.status).toBe(status);
+        if (expected) {
+            const body = await result.json<{ value: { driveType: string }[] }>();
+            expect(body.value.map(drive => drive.driveType)).toEqual(expected);
+        }
+    });
+
     it('returns one personal Space for Basic and Bearer principals against shared ROOT_ID', async () => {
         const drive = new MockDrive();
         installDriveMock(drive);
         const bindings = oidcBindings();
         const token = await issueBearerToken(bindings);
 
-        expect((await callWorker(bindings, '/graph/v1.0/me/drives')).status).toBe(401);
-        const postRes = await callWorker(bindings, '/graph/v1.0/me/drives', { method: 'POST', headers: AUTH });
-        expect(postRes.status).toBe(405);
-
-        for (const authHeader of [AUTH.Authorization, `Bearer ${token}`]) {
-            const res = await callWorker(bindings, '/graph/v1.0/me/drives', { headers: { Authorization: authHeader } });
+        for (const [version, authHeader] of [['v1.0', AUTH.Authorization], ['v1beta1', `Bearer ${token}`]]) {
+            const res = await callWorker(bindings, `/graph/${version}/me/drives`, { headers: { Authorization: authHeader } });
             expect(res.status).toBe(200);
             expect(res.headers.get('Content-Type')).toBe('application/json; charset=utf-8');
             const body = await res.json<{ value: Array<Record<string, any>> }>();
             expect(body.value).toHaveLength(1);
             const [space] = body.value;
-            expect(space.id).toBe('personal$root');
+            expect(space.id).toBe('gdrive$root');
             expect(space.driveType).toBe('personal');
             expect(space.name).toBe('Personal');
+            expect(space.driveAlias).toBe('personal/files');
+            expect(space.webUrl).toBe(`${ORIGIN}/f/${space.id}`);
             expect(space.eTag).toMatch(/^".+"$/);
             expect(space.root.id).toBe(space.id);
             expect(space.root.eTag).toBe(space.eTag);
-            expect(space.root.webDavUrl).toBe(`${ORIGIN}/dav/spaces/personal$root`);
+            expect(space.root.webDavUrl).toBe(`${ORIGIN}/dav/spaces/gdrive$root`);
             expect(space.owner).toBeUndefined();
             expect(space.special).toBeUndefined();
             expect(space.quota).toEqual({
@@ -282,6 +410,80 @@ describe('Graph /graph/v1.0/me/drives personal Space', () => {
         expect(await headRes.text()).toBe('');
     });
 
+    it.each(['v1.0', 'v1beta1'])('returns one drive object and HEAD metadata on %s', async version => {
+        installDriveMock(new MockDrive());
+        const collection = await callWorker(env, `/graph/${version}/me/drives`, { headers: AUTH });
+        const { value: [expected] } = await collection.json<{ value: Record<string, unknown>[] }>();
+        const path = `/graph/${version}/drives/gdrive%24root`;
+        const detail = await callWorker(env, path, { headers: AUTH });
+        expect(detail.status).toBe(200);
+        expect(detail.headers.get('Cache-Control')).toBe('no-store');
+        expect(await detail.json()).toEqual(expected);
+        const head = await callWorker(env, path, { method: 'HEAD', headers: AUTH });
+        expect(head.status).toBe(200);
+        expect(head.headers.get('Content-Type')).toBe('application/json; charset=utf-8');
+        expect(await head.text()).toBe('');
+    });
+
+    it('rejects foreign drive identities and filters without additional Drive reads on a warm snapshot', async () => {
+        const drive = new MockDrive();
+        installDriveMock(drive);
+        expect((await callWorker(env, '/graph/v1.0/me/drives', { headers: AUTH })).status).toBe(200);
+        const outbound = vi.spyOn(drive, 'handle');
+        for (const id of ['gdrive$outside', 'gdrive$root!file', 'personal$root', 'root']) {
+            expect((await callWorker(env, '/graph/v1beta1/drives/' + encodeURIComponent(id), { headers: AUTH })).status).toBe(404);
+        }
+        const filtered = await callWorker(env, '/graph/v1.0/me/drives?%24filter=driveType%20eq%20project', { headers: AUTH });
+        expect(await filtered.json()).toEqual({ value: [] });
+        expect(outbound).not.toHaveBeenCalled();
+    });
+
+    it('reuses one non-indexed root read and preserves exact quota numbers in a single drive', async () => {
+        const drive = new MockDrive();
+        const handle = drive.handle.bind(drive);
+        const outbound = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+            if (url.pathname === '/drive/v3/about') {
+                return Response.json({ storageQuota: { limit: '9223372036854775807', usage: '9007199254740993' } });
+            }
+            return handle(input, init);
+        });
+        setFetchMock(outbound);
+        const response = await callWorker({ ...env, SYNC_INDEX: undefined }, '/graph/v1.0/drives/gdrive%24root', { headers: AUTH });
+        expect(response.status).toBe(200);
+        const body = await response.text();
+        expect(body).toContain('"id":"gdrive$root"');
+        expect(body).toContain('"total":9223372036854775807');
+        expect(body).toContain('"used":9007199254740993');
+        expect(body).toContain('"remaining":9214364837600034814');
+        const rootReads = outbound.mock.calls.filter(([input]) => String(input).includes('/drive/v3/files/root?'));
+        expect(rootReads).toHaveLength(1);
+    });
+
+    it('publishes the actual root identity when ROOT_ID uses the Drive root alias', async () => {
+        const drive = new MockDrive();
+        const handle = drive.handle.bind(drive);
+        vi.spyOn(drive, 'handle').mockImplementation(async (input, init) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+            if (url.pathname === '/drive/v3/files/canonical-root') {
+                url.pathname = '/drive/v3/files/root';
+                const response = await handle(url, init);
+                return Response.json({ ...await response.json<Record<string, unknown>>(), id: 'canonical-root' });
+            }
+            const response = await handle(input, init);
+            if (url.pathname !== '/drive/v3/files/root' || !response.ok) return response;
+            return Response.json({ ...await response.json<Record<string, unknown>>(), id: 'canonical-root' });
+        });
+        installDriveMock(drive);
+        const response = await callWorker(env, '/graph/v1.0/me/drives', { headers: AUTH });
+        expect(response.status).toBe(200);
+        const { value: [space] } = await response.json<{ value: { id: string; webUrl: string; root: { id: string; webDavUrl: string } }[] }>();
+        expect(space.id).toBe('gdrive$canonical-root');
+        expect(space.root.id).toBe(space.id);
+        expect(space.webUrl).toBe(ORIGIN + '/f/gdrive$canonical-root');
+        expect(space.root.webDavUrl).toBe(ORIGIN + '/dav/spaces/gdrive$canonical-root');
+    });
+
     it('uses PUBLIC_ORIGIN over untrusted Host/http headers and rejects plain http without PUBLIC_ORIGIN', async () => {
         const drive = new MockDrive();
         installDriveMock(drive);
@@ -294,7 +496,7 @@ describe('Graph /graph/v1.0/me/drives personal Space', () => {
         });
         expect(res.status).toBe(200);
         const body = await res.json<{ value: Array<{ root: { webDavUrl: string } }> }>();
-        expect(body.value[0].root.webDavUrl).toBe('https://files.example.org/dav/spaces/personal$root');
+        expect(body.value[0].root.webDavUrl).toBe('https://files.example.org/dav/spaces/gdrive$root');
     });
 
     it('supports custom ROOT_ID folders and rejects non-folder ROOT_ID or missing Drive config', async () => {
@@ -306,10 +508,10 @@ describe('Graph /graph/v1.0/me/drives personal Space', () => {
         const customRes = await callWorker({ ...env, ROOT_ID: 'space-folder' } as Env, '/graph/v1.0/me/drives', { headers: AUTH });
         expect(customRes.status).toBe(200);
         const customBody = await customRes.json<{ value: Array<Record<string, any>> }>();
-        expect(customBody.value[0].id).toBe('personal$space-folder');
+        expect(customBody.value[0].id).toBe('gdrive$space-folder');
         expect(customBody.value[0].eTag).toMatch(/^"space-folder-[0-9a-f]{8}-1"$/);
         expect(customBody.value[0].root.eTag).toBe(customBody.value[0].eTag);
-        expect(customBody.value[0].root.webDavUrl).toBe(`${ORIGIN}/dav/spaces/personal$space-folder`);
+        expect(customBody.value[0].root.webDavUrl).toBe(`${ORIGIN}/dav/spaces/gdrive$space-folder`);
 
         const nonFolder = await callWorker({ ...env, ROOT_ID: 'not-a-folder' } as Env, '/graph/v1.0/me/drives', { headers: AUTH });
         expect(nonFolder.status).toBe(500);

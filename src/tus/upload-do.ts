@@ -23,6 +23,7 @@ import {
 const LIFETIME = 24 * 60 * 60 * 1000;
 
 export interface TusSession {
+    rootId: string;
     uploadUrl: string;
     totalSize: number;
     targetPath: string;
@@ -114,7 +115,7 @@ export class TusUpload extends DurableObject {
         if (typeof file.id === 'string' && file.id) {
             headers.set('x-tus-file-id', file.id);
         }
-        applyCompletionHeaders(headers, file);
+        applyCompletionHeaders(headers, state.rootId, file);
         return new Response(null, { status: successStatus, headers });
     }
 

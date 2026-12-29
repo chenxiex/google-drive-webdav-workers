@@ -134,11 +134,11 @@ describe('WebDAV If header evaluation', () => {
         })).status).toBe(204);
 
         const copiedDestEtag = await propfindEtag('/webdav/dest.txt');
-        expect((await request('/dav/spaces/personal$root/dest.txt', {
+        expect((await request('/dav/spaces/gdrive$root/dest.txt', {
             method: 'MOVE',
             headers: {
-                Destination: ORIGIN + '/dav/spaces/personal$root/dest-renamed.txt',
-                If: `<${ORIGIN}/dav/spaces/personal%24root/dest.txt> ([${copiedDestEtag}])`,
+                Destination: ORIGIN + '/dav/spaces/gdrive$root/dest-renamed.txt',
+                If: `<${ORIGIN}/dav/spaces/gdrive%24root/dest.txt> ([${copiedDestEtag}])`,
             },
         })).status).toBe(201);
 

@@ -72,11 +72,23 @@
 
 设计文档：[协议边界](docs/ocis-compatibility.md)。参考探测证据：[探测报告](docs/ocis-probe-report.md)；锁定源码合同与 fixtures：[客户端合同](docs/ocis-client-contracts.json)。
 
-目标客户端：ownCloud Desktop 7.1.1（Linux/Windows）、rclone 1.76.0（兼容参照 Cyberduck CLI 9.6.0、ownCloud CLI 6.0.3）。
+目标客户端包括 ownCloud Desktop 7.1.1（Linux/Windows）、ownCloud Android 5.0.0、ownCloud Web 12.3.6 原版 Files 应用和 rclone 1.76.0（兼容参照 Cyberduck CLI 9.6.0、ownCloud CLI 6.0.3）。Web 限一个个人空间，已通过同源部署、登录、文件操作、线上 OIDC 续期和退出探测。见 [Web 目标与验收边界](docs/ocis-compatibility.md#owncloud-web-target)。
+
+- [x] **ownCloud Web 12.3.6 原版 Files 个人空间验收**（2026-12-29）
+  - [x] 2026-12-24 使用原版发布包、Chromium 和本地 Worker 完成 OIDC 登录、个人空间发现与子目录浏览。补齐角色、分配和 Graph beta 查询。见[接入探测报告](docs/ocis-probe-report.md#owncloud-web-1236)。
+  - [x] 已对照[原版 oCIS 8.2.3](docs/ocis-probe-report.md#graph-drive-discovery-across-versions) 统一 Graph v1.0 和 v1beta1 的空间字段及过滤逻辑。
+  - [x] 实现 [永久链接与路径恢复](docs/ocis-probe-report.md#permanent-links-and-path-recovery)。使用 `SyncIndex` 解析 `/dav/meta/<id>`，原版 Web 已验证目录改名后恢复旧地址、文件和目录永久链接及图片预览刷新。
+  - [x] 已通过 [Static Assets 同源部署验证](docs/ocis-probe-report.md#static-assets-on-staging)，覆盖 OIDC 回调、登录、`/f/<spaceId>` 直达、Google Drive 子目录浏览及 Web 退出。
+  - [x] [桌面 Playwright 本地验收](docs/ocis-probe-report.md#playwright-files-acceptance)覆盖 Web 会话续期、建目录、普通及空文件上传下载、同名替换、改名、PNG 与 PDF 预览、搜索列表和 TUS 同页断网续传。已隐藏未实现的活动面板。
+  - [x] [统一资源 ID 和寻址](docs/ocis-probe-report.md#composite-resource-ids)，支持按 ID 精确选择资源和从目录 ID 解析相对路径。原版 Web 的复制、剪切粘贴、删除、搜索结果打开和单个空间查询已通过本地 Playwright 验收。
+  - [x] [检查 Files 的导航、菜单、侧栏及预览](docs/ocis-probe-report.md#files-capability-review)。显式返回空归档器列表，隐藏文件夹和多选打包下载。账户偏好页面读取正常，语言和邮件通知设置写入不在 Files 支持范围内。
+  - [x] 2026-12-29 [桌面 Playwright 真实文件操作验收](docs/ocis-probe-report.md#live-playwright-file-operations)通过建目录、上传下载、同名替换、重命名、移动、复制、删除、搜索、认证预览和 TUS 同页断网续传。使用线上 Worker 和 Google Drive，已通过真实 Bearer 认证复测。
+  - [x] 使用 [cloudflared 用户登录](test/e2e/AGENTS.md#live-owncloud-web) 验收线上 OIDC 令牌刷新。浏览器使用新令牌发起 PROPFIND 并收到 207。
+  - [x] [原版 oCIS 8.2.3 对照复现](docs/ocis-probe-report.md#search-timing-on-the-reference-server) Web 快速提交搜索时的空列表。等候选结果出现后再回车可正常打开结果。
 
 - [x] **OC-02：基于锁定源码与上游测试核定目标客户端协议合同与精确 fixtures**
   - 已完成 `owncloud/client@9525d7331115d04ab0dd7646db3d0c084c7a1599`（含 `OAIDrive.cpp`）的定向源码及上游单测 fixtures 审计，消除无 GUI 沙箱阻塞，结果固化至 [docs/ocis-client-contracts.json](docs/ocis-client-contracts.json)、[docs/ocis-compatibility.md](docs/ocis-compatibility.md) 与 [docs/ocis-probe-report.md](docs/ocis-probe-report.md)；真机运行时抓包与浏览器交互验证已并入 `OC-10` Staging 联调。
-  - 核定关键边界：单实例 Worker 对 `/.well-known/webfinger` 返回 `404`（Desktop 直接回退单实例 OIDC 发现）；OIDC discovery 需省略 `registration_endpoint` 并采用 `RS256` 签发 `id_token`；`/oauth/token` 需含 `expires_in` 与含身份 claim 的 `id_token`；`status.php` 需非空 `version` + `productversion`；`capabilities` 保持 `core.webdav-root="webdav"` 与小写 `checksums`，显式关闭 `files_sharing.api_enabled`/`public.enabled` 并提供 `spaces.projects: false`；Graph `/me/drives` 需同步填充顶层 `eTag` 与 `root.eTag` 且 `root.webDavUrl` 用字面 `$` 且无尾斜杠；`PROPFIND` 需 `application/xml; charset=utf-8` 与 `oc:has-preview` `"1"`/`"0"`；TUS 宣告 `checksum` 扩展、`HEAD` 容忍省略 `Tus-Resumable`、带体 `POST`/`PATCH` 经 Web Crypto 校验 `Upload-Checksum`（`460`）、`PUT`/TUS `POST` 校验 `OC-Checksum`，且 Desktop 原生将 `If-Match` `412` 映射为冲突。
+  - 核定关键边界：单实例 Worker 对 `/.well-known/webfinger` 返回 `404`（Desktop 直接回退单实例 OIDC 发现）；OIDC discovery 需省略 `registration_endpoint` 并采用 `RS256` 签发 `id_token`；`/oauth/token` 需含 `expires_in` 与含身份 claim 的 `id_token`；`status.php` 需非空 `version` + `productversion`；`capabilities` 保持 `core.webdav-root="webdav"` 与小写 `checksums`，显式关闭 `files_sharing.api_enabled`/`public.enabled` 并提供 `spaces.projects: false`；Graph `/me/drives` 需同步填充顶层 `eTag` 与 `root.eTag` 且 `root.webDavUrl` 用字面 `$` 且无尾斜杠；`PROPFIND` 需 `application/xml; charset=utf-8` 与 `oc:has-preview` `"1"`/`"0"`；TUS 宣告 `checksum` 扩展、`HEAD` 容忍省略 `Tus-Resumable`、带体 `POST`/`PATCH` 经 Web Crypto 校验 `Upload-Checksum`（`460`）、`PUT` 校验 `OC-Checksum`，TUS `POST` 忽略该头并校验 `Upload-Metadata` 中的 `checksum`，且 Desktop 原生将 `If-Match` `412` 映射为冲突。
 
 - [x] **OC-03：实现 Cloudflare Access + 薄 OAuth/OIDC 适配器**
   - 实现 `/.well-known/webfinger` 单实例 `404`（保留 `/.well-known/` 前缀占用校验）、OIDC discovery（支持 `client_secret_basic`/`client_secret_post`/`none`，省略 `registration_endpoint`，`id_token_signing_alg_values_supported: ["RS256"]`）、`/oauth/authorize`（仅该路径受 Cloudflare Access 保护，Worker 校验 `Cf-Access-Jwt-Assertion` 与 `CF_ACCESS_AUD`/Access JWKS）、`/oauth/token`（返回 `expires_in` 与带 `preferred_username`/`email`/`sub` 的 `id_token`）、`/oauth/userinfo`、`/oauth/jwks`。
@@ -96,7 +108,7 @@
 - [x] **OC-06：在现有 DO TUS 基础上补齐 oCIS 上传需求**
   - 将 `TusUpload` DO 从当前 `1 MiB` 整块 `pending` 落盘重构为 `5A`（单次发往 Google 上限 `10 MiB` 的 256 KiB 整倍数，SQLite 仅存 `< 256 KiB` `tail` 与 `inflight` 恢复标记，崩溃时通过 `bytes */<total>` 对齐 Drive 真实偏移）。
   - 补齐 `creation-with-upload`（POST 带首块）、`filename` 路径解析（basename 或 Desktop 相对路径）、浮点 `mtime` / `X-OC-Mtime` 协调、按 `14A` 宽松解析 `Upload-Metadata`（核心字段严格校验；容忍尾逗号与 Cyberduck 9.6.0 明文 `filetype`，非法 `filetype` 回退 `application/octet-stream`，忽略未使用未知 key）、独立于公告块大小的请求上限；TUS `OPTIONS`/响应宣告 `Tus-Extension: creation,creation-with-upload,checksum` 与 `Tus-Checksum-Algorithm: sha1,md5,sha256`（仍不宣告 `termination`/`expiration`），`HEAD` 容忍省略 `Tus-Resumable`（Desktop 续传行为），并在带体 `POST`/`PATCH` 落盘/发往 Drive 前用原生 Web Crypto 校验分块 `Upload-Checksum`（不匹配返回 `460`）。
-  - 利用 Google Drive 最终提交返回的原生摘要字段校验客户端声明的 whole-file `checksum`（及 TUS `POST` / 普通 `PUT` 的 `OC-Checksum` 头）；已于 2026-11-24 实测 `resumable` 终块 `200` 与 `multipart`/`media`/0 字节截断均立刻返回匹配的 `md5Checksum`/`sha1Checksum`/`sha256Checksum`；仅元数据创建空文件 `POST /drive/v3/files` 只返回 `md5Checksum`，故 0 字节上传直接在 Worker 侧比对空字节摘要常量；不匹配时新建文件移入回收站并返回 `400`/`460`、覆盖文件返回 `400`/`460` 并由 Drive Revisions 兜底；处理条件覆盖（`If-Match` 失配按标准返回 `412 Precondition Failed`，`#11`，不照搬 oCIS 8.2.3 的 `409`），并在完成响应返回实际 `ETag`/`OC-FileID`/`OC-Perm`；上传完成后立即清理 DO 状态与闹钟（`deleteAll()` + `deleteAlarm()`，`13B`），后续 `HEAD`/`PATCH` 返回 `404`（与 TUS 规范及 oCIS 8.2.3 一致），0 字节 `POST` 免建 DO，24h 闹钟仅清理未完成孤儿会话。
+  - 利用 Google Drive 最终提交返回的原生摘要字段校验 TUS `Upload-Metadata` 中声明的 whole-file `checksum` 及普通 `PUT` 的 `OC-Checksum` 头；TUS `POST` 忽略 `OC-Checksum`，与 oCIS 8.2.3 一致并兼容 rclone 1.76.0 的直接覆盖；已于 2026-11-24 实测 `resumable` 终块 `200` 与 `multipart`/`media`/0 字节截断均立刻返回匹配的 `md5Checksum`/`sha1Checksum`/`sha256Checksum`；仅元数据创建空文件 `POST /drive/v3/files` 只返回 `md5Checksum`，故 0 字节上传直接在 Worker 侧比对空字节摘要常量；不匹配时新建文件移入回收站并返回 `400`/`460`、覆盖文件返回 `400`/`460` 并由 Drive Revisions 兜底；处理条件覆盖（`If-Match` 失配按标准返回 `412 Precondition Failed`，`#11`，不照搬 oCIS 8.2.3 的 `409`），并在完成响应返回实际 `ETag`/`OC-FileID`/`OC-Perm`；上传完成后立即清理 DO 状态与闹钟（`deleteAll()` + `deleteAlarm()`，`13B`），后续 `HEAD`/`PATCH` 返回 `404`（与 TUS 规范及 oCIS 8.2.3 一致），0 字节 `POST` 免建 DO，24h 闹钟仅清理未完成孤儿会话。
   - 通过实际 Worker 兼容层验证 `10,000,000` 字节 POST（余 `38,528` mod 256 KiB）及 10 MiB / 不规则 / 变块续传的跨块对齐与尾块持久恢复。
   - 已于 2026-11-28 补测真实 Google Drive resumable 恢复与边界契约（确认已完成会话重复 `bytes */<total>` 与末块重放均稳定返回 `200` 及完整 `UPLOAD_RESULT_FIELDS`、offset 跳块返回 `503` 且不毒化会话、未知 `upload_id` 返回 `404`、`bytes */<错误总长>` 返回 `308` 不毒化、空建/续传/`multipart` 均剥离 MIME 参数、`PATCH ?uploadType=resumable` 覆盖对非 `application/octet-stream` 更新 `mimeType`、以及 `PATCH ?uploadType=media` 后接 `modifiedTime` 更新保留 `headRevisionId` 与三项摘要），并已同步对齐 `MockDrive` 与 [mock-drive.md](test/support/mock-drive.md)。
 
@@ -114,6 +126,13 @@
   - [Worker 故障测试](test/worker/tus.test.ts) 覆盖 Drive 已接收数据或已提交文件后响应丢失、客户端确认丢失、offset 冲突、部分确认及限流。验证 `HEAD` 与 Drive `Range` 恢复到正确偏移、按不同块大小续传、已确认字节不重发，并通过 DAV 下载校验 SHA-256。Drive 已提交但响应体中断时，保留会话供 `HEAD` 重新获取提交结果。
 
 - [ ] **OC-10：多端实机同步与真实部署验收**
+  - [x] **ownCloud Android 5.0.0 个人空间已验收支持**（2026-12-24，PFVM10，Android 12）。已实测浏览器登录、目录刷新、建目录、下载、应用内上传、图片预览、重命名、复制和删除。见[支持范围与已知限制](docs/ocis-compatibility.md#owncloud-android-support)、[实机报告](docs/ocis-probe-report.md#owncloud-android-500-on-android-12-2026-12-18)和[真机 E2E](test/e2e/AGENTS.md#live-owncloud-android)。
+  - [x] OCS v1/v2 已补齐 `files_sharing.search_min_length: 3`，分享 API 和公开链接保持关闭。Android 真机 E2E 已通过系统分享入口选择个人空间子目录、上传文本并经 WebDAV 回读核对。见[对照记录](docs/probes/2026-12-22/android/README.md)。
+  - [x] 已在官方 oCIS 8.2.4 上复现 Android 同步期间首次打开文本停在详情或空目录的问题，文件长度变化时也可触发。跟踪 [owncloud/android#4761](https://github.com/owncloud/android/issues/4761)。
+  - [x] 已核对 Android 5.0.0 的[上传路径](docs/probes/2026-12-22/android/README.md#upload-protocol)。客户端未实现 TUS。已支持[顺序 Chunking NG](docs/webdav-behavior.md#owncloud-chunking-ng)，超过 10,240,000 字节的文件可分块上传。覆盖时旧文件进入回收站，替换文件使用新的 Drive ID。已验收 Android 真机 105 MiB 新建和 HTTP 12 MiB 覆盖。
+  - [x] 2026-12-23 用 `LIVE_CHUNKING_MB=105` 通过 [Chunking NG 覆盖 E2E](test/e2e/live-deployment.e2e.test.ts)。真实 Drive 上用 105 MiB 文件覆盖 1 KiB 原文件，`MOVE` 约 4.16 秒返回 `204`，文件 ID 已变更，下载大小、SHA-256 和修改时间均匹配。
+  - [x] [Android 5.0.0 补测](docs/probes/2026-12-23/android/README.md)确认访问令牌过期后可自动刷新。48 MiB 上传中断后客户端提示失败，恢复网络并手动重试，从第 0 块重新上传，下载 SHA-256 一致。
+  - [x] 已补测相机目录的照片和视频自动上传。PFVM10 默认后台限制下观察到进程冻结、上传延迟及客户端误报失败。允许完全后台行为后，JPEG 和 MP4 均在后台传完，下载校验和客户端任务状态一致。见[可选真机 E2E](test/e2e/AGENTS.md#background-camera-uploads)。
   - 通过 Staging Worker + `wrangler tail`/脱敏日志完成 Linux/Windows Desktop 7.1.1 双向同步（含单实例 WebFinger `404` 回退、实际 OAuth 回环、轮询节奏与 VFS），保留 rclone 回归。
   - 在真实部署的 Cloudflare 环境中实测超过单次入口上限的大文件上传及 DO 请求/存储成本。
 
@@ -123,12 +142,12 @@
 ### 后续协议功能
 
 - [ ] **提供 oCIS 个人空间回收站接口**
-  - 为 `/dav/spaces/trash-bin/<spaceId>/` 提供 `PROPFIND` 列表，以及对单项的 `MOVE` 恢复和 `DELETE` 永久删除。列表用 `files.list` 取得候选的 `parents`，按目录去重校验，支持沿已移入回收站的祖先目录继续向上核验。单项操作通过 Drive 实时确认归属 `ROOT_ID` 后调用 `files.update` 或 `files.delete`。恢复时另行校验 `Destination` 和 `Overwrite`，并更新同步索引和缓存。 [归属校验设计](docs/ocis-compatibility.md#root-membership-for-planned-endpoints) · [oCIS 回收站实现](https://github.com/owncloud/reva/blob/1f913eb5c1b8/internal/http/services/owncloud/ocdav/trashbin.go) · [Drive 回收站 API](https://developers.google.com/workspace/drive/api/guides/delete)
+  - 为 `/dav/spaces/trash-bin/<spaceId>/` 提供 `PROPFIND` 列表，以及对单项的 `MOVE` 恢复和 `DELETE` 永久删除。列表和单项操作都通过 `SyncIndex` 快照确认归属 `ROOT_ID`，允许沿已移入回收站的祖先目录向上核验。恢复时另行校验 `Destination` 和 `Overwrite`，并更新同步索引和缓存。 [归属校验设计](docs/ocis-compatibility.md#root-membership-for-planned-endpoints) · [oCIS 回收站实现](https://github.com/owncloud/reva/blob/1f913eb5c1b8/internal/http/services/owncloud/ocdav/trashbin.go) · [Drive 回收站 API](https://developers.google.com/workspace/drive/api/guides/delete)
   - 使用 Drive 返回的 `trashedTime`。缺少真实删除时间时省略删除时间属性，显式请求时对相应属性返回 `404` propstat，并遵循现有 `Prefer: return=minimal` 行为。2026-12-01 在普通 My Drive 实测，文件放入回收站后，`files.get` 和 `files.list` 均省略 `trashedTime`，`modifiedTime` 与原父目录保持不变。目录移入回收站后也未返回 `trashedTime`，其子文件随后可见为 `trashed: true, explicitlyTrashed: false`。
-  - 第一版只提供单项永久删除，清空回收站另行评估。只有接口明确覆盖整个 Drive 回收站时才可用 `files.emptyTrash`。若按 `ROOT_ID` 清空，分页枚举并在请求内按目录去重核验归属，确认后可复用现有 Drive Batch 提交删除，逐项处理成功和失败。 [Drive 批处理](https://developers.google.com/workspace/drive/api/guides/performance#batch_requests)
+  - 第一版只提供单项永久删除，清空回收站另行评估。只有接口明确覆盖整个 Drive 回收站时才可用 `files.emptyTrash`。若按 `ROOT_ID` 清空，分页枚举并通过 `SyncIndex` 批量核验归属，确认后可复用现有 Drive Batch 提交删除，逐项处理成功和失败。 [Drive 批处理](https://developers.google.com/workspace/drive/api/guides/performance#batch_requests)
 
 - [ ] **提供 oCIS 历史版本列表、下载与同步恢复**
-  - 对 `/dav/meta/<fileId>/v/` 提供 `PROPFIND` 列表，版本项支持 `GET` / `HEAD` 下载与查询，以及 `COPY` 恢复。每次按 ID 操作先从 Drive 实时确认文件归属 `ROOT_ID`，仅使用 Drive 仍保留且当前凭据可访问的版本。指定旧版不可读时返回明确错误。 [归属校验设计](docs/ocis-compatibility.md#root-membership-for-planned-endpoints) · [oCIS 版本接口](https://github.com/owncloud/reva/blob/1f913eb5c1b8/internal/http/services/owncloud/ocdav/versions.go) · [Drive 版本管理](https://developers.google.com/workspace/drive/api/guides/manage-revisions)
+  - 对 `/dav/meta/<fileId>/v/` 提供 `PROPFIND` 列表，版本项支持 `GET` / `HEAD` 下载与查询，以及 `COPY` 恢复。按 ID 操作时先通过 `SyncIndex` 快照确认文件归属 `ROOT_ID`，仅使用 Drive 仍保留且当前凭据可访问的版本。指定旧版不可读时返回明确错误。 [归属校验设计](docs/ocis-compatibility.md#root-membership-for-planned-endpoints) · [oCIS 版本接口](https://github.com/owncloud/reva/blob/1f913eb5c1b8/internal/http/services/owncloud/ocdav/versions.go) · [Drive 版本管理](https://developers.google.com/workspace/drive/api/guides/manage-revisions)
   - 在同一个 Worker 请求内，将指定 revision 的内容流式接入 Drive 可续传上传，写回原文件 ID，Drive 确认提交后返回 `204` 并更新缓存和同步索引。已知旧版本长度时，优先验证通过 `FixedLengthStream` 向可续传会话发送一次完整内容的 `PUT`。如需分块，根据实际出站传输与重试成本选择块大小。根据部署实测的吞吐、请求耗时和子请求预算确定第一版上限，在发起写入前拒绝超出预算的恢复。 [Drive 可续传上传](https://developers.google.com/workspace/drive/api/guides/manage-uploads#upload_the_content) · [Workers 限制](https://developers.cloudflare.com/workers/platform/limits/)
 
 - [x] **用 Google Drive 查询适配 oCIS 文件搜索**

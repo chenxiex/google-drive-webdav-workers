@@ -4,7 +4,8 @@ import { StatusError, formatDavHref } from '../http';
 import { SPACE_PREFIX } from '../webdav/mount';
 import { davProperties, multiStatus, propertyResponse, propstat, readPropertyBody } from '../webdav/properties';
 import { elements, parseXml } from '../webdav/property-xml';
-import { personalSpaceId } from './profile';
+import { isDavPath } from './profile';
+import { encodeResourceId, spaceId } from './ids';
 import { driveSearchQuery } from './search-query';
 
 const OC_NAMESPACE = 'http://owncloud.org/ns';
@@ -48,10 +49,6 @@ async function readReport(request: Request): Promise<SearchReport> {
     return { pattern, limit: rawLimit === '-1' ? MAX_RESULTS : Number(rawLimit) || 200, offset: Number(rawOffset) };
 }
 
-function isDavSegment(name: string): boolean {
-    return name !== '' && name !== '.' && name !== '..' && !/[\\/\x00-\x1f\x7f]/.test(name);
-}
-
 interface SearchCandidate {
     id: string;
     name: string;
@@ -63,7 +60,7 @@ interface SearchCandidate {
 
 function isSearchCandidate(file: Partial<SearchCandidate> | null): file is SearchCandidate {
     return !!file && typeof file.id === 'string' && file.id !== ''
-        && typeof file.name === 'string' && isDavSegment(file.name)
+        && typeof file.name === 'string'
         && typeof file.mimeType === 'string' && file.mimeType !== ''
         && file.trashed !== true && file.explicitlyTrashed !== true && isVisibleDriveItem(file)
         && Array.isArray(file.parents) && file.parents.length === 1
@@ -100,34 +97,35 @@ async function searchCandidates(drive: DriveClient, q: string): Promise<SearchCa
     throw new StatusError('Search returned too many Drive pages; narrow the search', 422);
 }
 
-export async function handleSearchReport(drive: DriveClient, request: Request, spacePrefix: string): Promise<Response> {
+export async function handleSearchReport(drive: DriveClient, request: Request, spacePrefix: string, webOrigin?: string): Promise<Response> {
     const { pattern, limit, offset } = await readReport(request);
-    const spaceId = personalSpaceId(drive.config.rootId);
+    if (!drive.sync) throw new StatusError('Drive search requires the SyncIndex binding', 503);
+    const currentSpaceId = spaceId(await drive.canonicalRootId());
     // The iOS SDK matches qualified DAV names such as d:response literally.
     const davPrefix = spacePrefix === SPACE_PREFIX ? 'D' : 'd';
-    const q = driveSearchQuery(pattern, spaceId);
+    const q = driveSearchQuery(pattern, currentSpaceId);
     if (q === null) return multiStatus('', undefined, davPrefix);
-    if (!drive.sync) throw new StatusError('Drive search requires the SyncIndex binding', 503);
-
     const candidates = await searchCandidates(drive, q);
     if (candidates.length === 0) return multiStatus('', undefined, davPrefix);
     const paths = await drive.sync.resolveParentPaths(
         [...new Set(candidates.map(file => file.parents[0]))],
         candidates.filter(file => file.mimeType === FOLDER_MIME).map(file => file.id),
     );
-    const hrefBase = spacePrefix + spaceId;
+    const hrefBase = spacePrefix + encodeResourceId(currentSpaceId);
     const responses: string[] = [];
     let total = 0;
     for (const file of candidates) {
         const parent = paths.get(file.parents[0]);
-        if (!parent || !parent.segments.every(isDavSegment)) continue;
+        if (!parent) continue;
         const folder = file.mimeType === FOLDER_MIME;
         const segments = [...parent.segments, file.name];
-        if (segments[0] === 'tus_uploads' && (folder || segments.length > 1)) continue;
+        if (!isDavPath(segments, folder)) continue;
         const resultIndex = total++;
         if (resultIndex < offset || responses.length >= limit) continue;
         const properties = davProperties(file, {
-            spaceId,
+            mountKind: 'space',
+            spaceId: currentSpaceId,
+            webOrigin,
             isRoot: false,
             folderEtagOverride: folder ? paths.get(file.id)?.folderEtag : undefined,
             davPrefix,

@@ -702,8 +702,10 @@ export class MockDrive {
 			file = existing;
 		} else file = this.create(session.metadata, { content: accumulated, mimeType: session.mimeType });
 		if (file instanceof Response) return file;
-		session.completed = file;
-		return this.fileResponse(file, session.fields);
+		const response = this.fileResponse(file, session.fields);
+		// Snapshot the projected checksums too, which fileResponse computes on demand.
+		session.completed = { ...file, parents: [...file.parents], content: undefined };
+		return response;
 	}
 
 	private async batch(method: string, headers: Headers, bytes: Uint8Array): Promise<Response> {

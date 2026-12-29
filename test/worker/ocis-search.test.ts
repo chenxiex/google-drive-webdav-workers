@@ -62,7 +62,7 @@ describe('oCIS Drive search', () => {
         await warmIndex();
         const candidate = (id: string, name: string, parent: string, mimeType = 'text/plain'): DriveFile => ({
             id, name, parents: [parent], mimeType, size: '123', version: '7',
-            modifiedTime: '2026-12-01T12:00:00Z',
+            modifiedTime: '2026-12-01T12:00:00Z', createdTime: '2026-11-01T10:00:00Z',
         });
         const pages = [
             {
@@ -110,16 +110,19 @@ describe('oCIS Drive search', () => {
         expect(response.headers.get('Content-Range')).toBe('rows 0-2/3');
         const document = new DOMParser().parseFromString(await response.text(), 'application/xml');
         const results = Array.from(document.getElementsByTagNameNS(DAV, 'response'));
-        const prefix = '/dav/spaces/personal$mount-root/One%20%26%20two/%E4%B8%AD%E6%96%87/100%25/';
+        const prefix = '/dav/spaces/gdrive$mount-root/One%20%26%20two/%E4%B8%AD%E6%96%87/100%25/';
         expect(results.map(result => result.getElementsByTagNameNS(DAV, 'href')[0]?.textContent)).toEqual([
             `${prefix}report%20%26%20one.txt`,
             `${prefix}report%20two.txt`,
             `${prefix}report%20folder/`,
         ]);
         expect(results.map(result => result.getElementsByTagNameNS(OC, 'fileid')[0]?.textContent)).toEqual([
-            'result-one', 'result-two', 'result-folder',
+            'gdrive$mount-root!result-one', 'gdrive$mount-root!result-two', 'gdrive$mount-root!result-folder',
         ]);
-        expect(results.every(result => result.getElementsByTagNameNS(OC, 'spaceid')[0]?.textContent === 'personal$mount-root')).toBe(true);
+        expect(results.every(result => result.getElementsByTagNameNS(OC, 'spaceid')[0]?.textContent === 'gdrive$mount-root')).toBe(true);
+        expect(document.getElementsByTagNameNS(DAV, 'creationdate')).toHaveLength(0);
+        expect(results[0].getElementsByTagNameNS('urn:google:drive', 'createdTime')[0]?.textContent).toBe('2026-11-01T10:00:00Z');
+        expect(results[0].getElementsByTagNameNS(DAV, 'getlastmodified')[0]?.textContent).toBe('Tue, 01 Dec 2026 12:00:00 GMT');
         expect(results[0].getElementsByTagNameNS(DAV, 'getcontentlength')[0]?.textContent).toBe('123');
         expect(results[0].getElementsByTagNameNS(DAV, 'getetag')[0]?.textContent).toBe('"result-one-7"');
         expect(results[2].getElementsByTagNameNS(DAV, 'getetag')[0]?.textContent).toMatch(/^"result-folder-[0-9a-f]{8}-\d+"$/);
@@ -148,6 +151,7 @@ describe('oCIS Drive search', () => {
             parents: ['level-three'],
             size: String(content.length),
             version: '1',
+            createdTime: '2026-11-01T10:00:00Z',
         };
         fixture.drive.add({ ...file, content: new TextEncoder().encode(content) });
         await warmIndex();
@@ -170,7 +174,9 @@ describe('oCIS Drive search', () => {
         const document = new DOMParser().parseFromString(await response.text(), 'application/xml');
         const result = document.getElementsByTagName('d:response')[0];
         const href = result?.getElementsByTagName('d:href')[0]?.textContent;
-        expect(href).toBe('/remote.php/dav/spaces/personal$mount-root/One%20%26%20two/%E4%B8%AD%E6%96%87/100%25/report%20%23.txt');
+        expect(href).toBe('/remote.php/dav/spaces/gdrive$mount-root/One%20%26%20two/%E4%B8%AD%E6%96%87/100%25/report%20%23.txt');
+        expect(document.getElementsByTagNameNS(DAV, 'creationdate')).toHaveLength(0);
+        expect(result?.getElementsByTagNameNS('urn:google:drive', 'createdTime')[0]?.textContent).toBe('2026-11-01T10:00:00Z');
         expect(result?.getElementsByTagName('d:getcontentlength')[0]?.textContent).toBe(String(content.length));
         expect(result?.getElementsByTagName('d:status')[0]?.textContent).toBe('HTTP/1.1 200 OK');
 

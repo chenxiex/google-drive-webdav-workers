@@ -1,5 +1,5 @@
 // Opt-in live deployment E2E suite (never runs in default `pnpm test`).
-// Default (~12 MiB PUT + 12 MiB TUS):
+// Default (12 MiB per upload for PUT, TUS and Chunking NG):
 //   LIVE_WEBDAV_URL=https://dav-staging.example.com pnpm test:e2e test/e2e/live-deployment.e2e.test.ts
 // Large/memory-ceiling acceptance:
 //   LIVE_WEBDAV_URL=https://dav-staging.example.com LIVE_PUT_MB=95 LIVE_TUS_MB=105 LIVE_TUS_CHUNK_MB=10 pnpm test:e2e test/e2e/live-deployment.e2e.test.ts
@@ -94,4 +94,31 @@ describe.skipIf(!LIVE_URL)('live deployed Worker + Drive E2E', () => {
         expect(downloaded.sha256).toBe(uploaded.sha256);
         expect(String(downloaded.headers.etag || '')).not.toBe('');
     }, 300_000);
+
+    it('replaces an existing file through Android Chunking NG and verifies bytes and mtime', async () => {
+        const name = 'chunking-e2e.bin';
+        const totalBytes = Math.round(parseMiB('LIVE_CHUNKING_MB', 12) * 1024 * 1024);
+        expect(totalBytes).toBeGreaterThan(10_240_000);
+        const original = await sandbox!.request({
+            url: sandbox!.fileUrl(name),
+            method: 'PUT',
+            bodyBuffer: deterministicBytes(0, 1024),
+        });
+        expect(original.status).toBe(201);
+        const oldId = String(original.headers['oc-fileid'] || '');
+        expect(oldId).not.toBe('');
+
+        const mtime = 1_700_000_000;
+        const uploaded = await sandbox!.chunkedUpload(name, totalBytes, mtime);
+        expect(uploaded.response.status).toBe(204);
+        const newId = String(uploaded.response.headers['oc-fileid'] || '');
+        expect(newId).not.toBe('');
+        expect(newId).not.toBe(oldId);
+
+        const downloaded = await sandbox!.getAndHash(name);
+        expect(downloaded.status).toBe(200);
+        expect(downloaded.bytes).toBe(totalBytes);
+        expect(downloaded.sha256).toBe(uploaded.sha256);
+        expect(downloaded.headers['last-modified']).toBe(new Date(mtime * 1000).toUTCString());
+    }, 1_800_000);
 });

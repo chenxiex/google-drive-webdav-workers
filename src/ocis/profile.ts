@@ -29,10 +29,12 @@ export const VERSION_PROFILE = {
     productversion: '8.2.3',
 } as const;
 
+export const PERSONAL_DRIVE_ALIAS = 'personal/files';
 export const PERSONAL_SPACE_NAME = 'Personal';
 
-export function personalSpaceId(rootId: string): string {
-    return `personal$${encodeURIComponent(rootId)}`;
+export function isDavPath(segments: string[], folder: boolean): boolean {
+    if (segments[0] === 'tus_uploads' && (folder || segments.length > 1)) return false;
+    return segments.every(name => name !== '' && name !== '.' && name !== '..' && !/[\\/\x00-\x1f\x7f]/.test(name));
 }
 
 export function handleStatusPhp(request: Request): Response {

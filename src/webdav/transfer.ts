@@ -1,11 +1,13 @@
 import { type BatchBudget, type DriveBatchRequest, MAX_BATCH_SIZE, executeBatch } from '../drive/batch';
 import { type DriveClient } from '../drive/client';
-import { COPY_METADATA_FIELDS, FOLDER_MIME, SYNC_FILE_FIELDS, isVisibleDriveItem } from '../drive/types';
+import { addressKey, isRootAddress, COPY_METADATA_FIELDS, FOLDER_MIME, SYNC_FILE_FIELDS, type UploadedDriveFile, isVisibleDriveItem } from '../drive/types';
 import { StatusError, TransferError, encodeQueryString, errorStatus, escapeQuery, splitPath } from '../http';
 import { hasHttpPreconditions } from '../http-preconditions';
 import { type CopyMetadata, type IndexedCopyItem, MAX_FOLDER_COPY_ITEMS, type SyncFile } from '../sync/types';
+import { resourceId, spaceId } from '../ocis/ids';
 import { type AuthPrincipal } from '../ocis/profile';
-import { type DavMount, resolveDestinationMount } from './mount';
+import { applyCompletionHeaders } from '../tus/protocol';
+import { type DavMount, mountConfig, resolveDestinationMount } from './mount';
 import { checkWritePreconditions } from './preconditions';
 
 export const FOLDER_COPY_LIMITS = {
@@ -151,11 +153,13 @@ async function handleTransfer(
     copy: boolean,
 ): Promise<Response> {
     const canonical = (path: string) => path.replace(/\/+$/, '') || '/';
-    const fpath = canonical(mount.fpath);
     const destination = request.headers.get('Destination');
     if (!destination) return new Response(null, { status: 403 });
-    const destPath = canonical(resolveDestinationMount(destination, request.url, mount, drive.config, principal).fpath);
-    if (fpath === '/' || destPath === '/') return new Response(null, { status: 403 });
+    const config = mount.kind === 'space' ? await mountConfig(drive) : drive.config;
+    const dest = resolveDestinationMount(destination, request.url, mount, config, principal);
+    if (isRootAddress(mount) || isRootAddress(dest) || dest.isTusPath) return new Response(null, { status: 403 });
+    const fpath = canonical(addressKey(mount));
+    const destPath = canonical(addressKey(dest));
 
     let depth: '0' | 'infinity' = 'infinity';
     if (copy) {
@@ -167,48 +171,70 @@ async function handleTransfer(
     }
 
     const conditional = hasHttpPreconditions(request);
-    const source = await drive.getMetadata(fpath, { bypassLeafCache: conditional });
+    const source = await drive.resolveResource(mount, { bypassLeafCache: conditional });
     if (!source) return new Response(null, { status: 404 });
-    // Reject overlapping trees before touching either resource. This is a
-    // path guard, not a claim of isolation from concurrent Drive changes.
     if (fpath.startsWith(destPath + '/') || destPath.startsWith(fpath + '/')) {
         return new Response('Source and destination paths overlap', { status: 403 });
     }
     const overwrite = (request.headers.get('Overwrite') || 'T').toUpperCase() !== 'F';
-    const target = destPath === fpath ? source : await drive.getMetadata(destPath, { bypassLeafCache: conditional || !overwrite });
-    if (target?.id === source.id) {
+    const slot = fpath === destPath ? null : await drive.resolveTarget(dest, conditional || !overwrite);
+    if (!slot || slot.existing?.id === source.id) {
         if (copy) return new Response(null, { status: 403 });
         return (await checkWritePreconditions(drive, request, source)) ?? new Response(null, { status: 204 });
     }
-    if (target && !overwrite) {
-        return new Response(null, { status: 412 });
+    const { name, parentId, existing: target } = slot;
+    // Different anchors can refer to overlapping trees even when their URL paths are disjoint.
+    if (drive.sync && mount.anchorId !== dest.anchorId) {
+        if ((source.mimeType === FOLDER_MIME && await drive.sync.isWithin(parentId, source.id))
+            || (target?.mimeType === FOLDER_MIME && await drive.sync.isWithin(source.id, target.id))) {
+            return new Response('Source and destination trees overlap', { status: 403 });
+        }
     }
-    const { parent } = splitPath(fpath);
-    const { name, parent: destParent } = splitPath(destPath);
-    const sourceParentId = source.parents?.[0];
-    // Same-directory operations already have the parent ID. Only resolve
-    // the destination parent when needed; do not add read-after-write probes.
-    const parentMetadata = parent === destParent && sourceParentId
-        ? { id: sourceParentId, mimeType: FOLDER_MIME }
-        : await drive.getFolderMetadata(destParent);
-    if (!parentMetadata) {
-        return new Response('Destination parent is not a collection', { status: 409 });
-    }
-    if (parentMetadata.id === source.id || parentMetadata.id === target?.id) {
+    if (target && !overwrite) return new Response(null, { status: 412 });
+    if (parentId === source.id || parentId === target?.id) {
         return new Response('Source and destination overlap', { status: 403 });
     }
 
     const precondition = await checkWritePreconditions(drive, request, source);
     if (precondition) return precondition;
 
-    const parentId = parentMetadata.id;
-    const isFolder = source.mimeType === FOLDER_MIME;
     const budget = { usedBatches: 0, maxBatches: FOLDER_COPY_LIMITS.maxBatches };
-    const descendants = copy && isFolder && depth === 'infinity'
+    const descendants = copy && source.mimeType === FOLDER_MIME && depth === 'infinity'
         ? (await drive.sync?.getCopySubtree(source.id)) ?? await listCopySubtree(drive, source.id, budget)
         : null;
+    const { response } = await publishTransfer(drive, {
+        source, target, fpath, destPath, destination, parentId, name,
+        copy, descendants, budget,
+    });
+    return response;
+}
+
+interface PublishTransferOptions {
+    source: UploadedDriveFile & { id: string };
+    target?: Pick<SyncFile, 'id' | 'mimeType'> | null;
+    fpath: string;
+    destPath: string;
+    name: string;
+    destination?: string;
+    parentId: string;
+    copy: boolean;
+    descendants: IndexedCopyItem[] | null;
+    budget: BatchBudget;
+    chunk?: { modifiedTime?: string; expires: number };
+}
+
+interface TransferResult {
+    response: Response;
+    uncertain?: boolean;
+}
+
+async function publishTransfer(drive: DriveClient, options: PublishTransferOptions): Promise<TransferResult> {
+    const { source, target, fpath, destPath, destination, parentId, copy, descendants, budget, chunk } = options;
+    const { name } = options;
+    const sourceParentId = source.parents?.[0] ?? (chunk ? drive.config.rootId : undefined);
+    const isFolder = source.mimeType === FOLDER_MIME;
     const needsStage = copy && (Boolean(target) || descendants !== null);
-    const headers = await drive.jsonHeaders();
+    let headers: Record<string, string> = {};
     let targetTrashed = false;
     let publishAttempted = false;
     let stageId: string | undefined;
@@ -218,6 +244,7 @@ async function handleTransfer(
     let completed = false;
     const stageName = needsStage ? '.webdav-copy-' + crypto.randomUUID() : undefined;
     try {
+        headers = await drive.jsonHeaders();
         if (copy && isFolder) {
             const created = await drive.transferCreate(folderCopyBody(source, stageName || name, parentId), headers);
             published = created;
@@ -230,8 +257,13 @@ async function handleTransfer(
             published = staged;
             if (needsStage) stageId = staged.id;
         }
+        // A stalled publisher must not start or continue modifying Drive after
+        // the upload's cleanup alarm takes ownership of the stage.
+        const signal = chunk ? AbortSignal.timeout(Math.max(0, chunk.expires - Date.now())) : undefined;
+        if (chunk && chunk.expires <= Date.now()) throw new StatusError('Upload session expired', 410);
         if (target) {
-            replaced = await drive.transferWrite(target.id, { trashed: true }, headers);
+            if (chunk) publishAttempted = true;
+            replaced = await drive.transferWrite(target.id, { trashed: true }, headers, false, '', signal);
             targetTrashed = true;
         }
         if (copy) {
@@ -246,17 +278,28 @@ async function handleTransfer(
             const parents = sourceParentId !== parentId
                 ? '&addParents=' + encodeURIComponent(parentId) + (sourceParentId ? '&removeParents=' + encodeURIComponent(sourceParentId) : '')
                 : '';
-            published = await drive.transferWrite(source.id, { name }, headers, false, parents);
+            if (chunk) publishAttempted = true;
+            published = await drive.transferWrite(source.id, {
+                name,
+                ...(chunk?.modifiedTime !== undefined ? { modifiedTime: chunk.modifiedTime } : {}),
+            }, headers, false, parents, signal);
         }
         completed = true;
-        await drive.notifySync({
+        const notification = drive.notifySync({
             items: [...(replaced ? [replaced] : []), ...(published ? [published] : []), ...copiedItems],
             ...(!published ? { invalidate: [parentId] } : {}),
         });
-        return new Response(null, {
-            status: target ? 204 : 201,
-            ...(!copy && !target ? { headers: { Location: destination } } : {}),
-        });
+        if (chunk) {
+            await notification.catch(error => console.error('Chunk upload sync update failed:', error));
+        } else {
+            await notification;
+        }
+        const responseHeaders = new Headers();
+        if (!copy && !target && destination) responseHeaders.set('Location', destination);
+        const rootId = await drive.canonicalRootId();
+        if (chunk) applyCompletionHeaders(responseHeaders, rootId, { ...source, ...published });
+        else if (published?.id) responseHeaders.set('OC-FileID', resourceId(spaceId(rootId), published.id));
+        return { response: new Response(null, { status: target ? 204 : 201, headers: responseHeaders }) };
     } catch (error) {
         let message = error instanceof Error ? error.message : String(error);
         const definitive = error instanceof TransferError && error.definitive;
@@ -287,10 +330,14 @@ async function handleTransfer(
             message += '; recovery copy: ' + stageName + (stageId ? ' (ID ' + stageId + ')' : ' (creation outcome may be uncertain)');
         }
         if (target) message += '; previous destination ID: ' + target.id;
-        return new Response(message, {
-            status: errorStatus(error),
-            headers: error instanceof StatusError ? error.headers : undefined,
-        });
+        if (chunk) message += '; upload stage ID: ' + source.id;
+        return {
+            uncertain: publishAttempted && !definitive,
+            response: new Response(message, {
+                status: errorStatus(error),
+                headers: error instanceof StatusError ? error.headers : undefined,
+            }),
+        };
     } finally {
         // Also evict after failed/ambiguous writes, not just confirmed ones.
         // Evict after Drive writes so the confirmed result is visible locally.
@@ -314,4 +361,28 @@ export function handleMove(drive: DriveClient, request: Request, mount: DavMount
 
 export function handleCopy(drive: DriveClient, request: Request, mount: DavMount, principal: AuthPrincipal): Promise<Response> {
     return handleTransfer(drive, request, mount, principal, true);
+}
+
+// The caller validates the final destination before committing the staged upload.
+export async function publishChunkUpload(drive: DriveClient, options: {
+    file: UploadedDriveFile & { id: string };
+    stagePath: string;
+    targetPath: string;
+    parentId: string;
+    targetId?: string;
+    modifiedTime?: string;
+    expires: number;
+}): Promise<TransferResult> {
+    return publishTransfer(drive, {
+        source: options.file,
+        target: options.targetId ? { id: options.targetId } : undefined,
+        fpath: options.stagePath,
+        destPath: options.targetPath,
+        name: splitPath(options.targetPath).name,
+        parentId: options.parentId,
+        copy: false,
+        descendants: null,
+        budget: { usedBatches: 0, maxBatches: FOLDER_COPY_LIMITS.maxBatches },
+        chunk: { modifiedTime: options.modifiedTime, expires: options.expires },
+    });
 }

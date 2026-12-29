@@ -18,8 +18,8 @@ const CAPABILITIES_DATA = {
             preferredUploadType: 'sha1',
         },
         files: {
-            privateLinks: false,
-            bigfilechunking: false,
+            // Omitting this list makes Web assume a legacy archive service exists.
+            archivers: [],
             undelete: false,
             versioning: false,
             favorites: false,
@@ -34,11 +34,10 @@ const CAPABILITIES_DATA = {
                 http_method_override: '',
             },
         },
-        dav: {
-            chunking: '',
-        },
         files_sharing: {
             api_enabled: false,
+            // Android requires this integer to parse capabilities even when sharing is disabled.
+            search_min_length: 3,
             resharing: false,
             public: {
                 enabled: false,
@@ -179,13 +178,23 @@ export function handleOcsUser(request: Request, version: OcsVersion, principal: 
     });
 }
 
-export function handleOcsCapabilities(request: Request, version: OcsVersion, supportsSearch: boolean): Response {
-    if (!supportsSearch) return ocsResponse(request, version, CAPABILITIES_DATA);
+export function handleOcsCapabilities(
+    request: Request,
+    version: OcsVersion,
+    features: { search: boolean; chunks: boolean; privateLinks: boolean },
+): Response {
+    const { capabilities } = CAPABILITIES_DATA;
+    const caps = {
+        ...capabilities,
+        files: { ...capabilities.files, bigfilechunking: features.chunks, privateLinks: features.privateLinks },
+        dav: { chunking: features.chunks ? '1.0' : '' },
+    };
+    if (!features.search) return ocsResponse(request, version, { ...CAPABILITIES_DATA, capabilities: caps });
     return ocsResponse(request, version, {
         ...CAPABILITIES_DATA,
         capabilities: {
-            ...CAPABILITIES_DATA.capabilities,
-            dav: { ...CAPABILITIES_DATA.capabilities.dav, reports: ['search-files'] },
+            ...caps,
+            dav: { ...caps.dav, reports: ['search-files'] },
             search: {
                 property: {
                     name: { enabled: true },

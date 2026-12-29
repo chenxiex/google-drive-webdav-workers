@@ -667,12 +667,21 @@ export class SyncIndex extends DurableObject<Env> {
         return true;
     }
 
-    private visibleBelowRoot(id: string, rootId: string): ItemRow | undefined {
+    private visibleBelowRoot(id: string, rootId: string, reversePath?: string[]): ItemRow | undefined {
         const target = this.item(id);
         let row = target;
         const seen = new Set<string>();
         while (row && !seen.has(row.id) && !row.trashed && !row.explicitly_trashed) {
             if (row.id === rootId) return target;
+            if (reversePath) {
+                // A name-based follow-up request could open a different sibling.
+                const duplicate = this.ctx.storage.sql.exec(`
+                    SELECT 1 FROM path_items WHERE parent_id = ? AND name = ? AND id <> ?
+                    AND trashed = 0 AND explicitly_trashed = 0 LIMIT 1
+                `, row.parent_id, row.name, row.id).next();
+                if (!duplicate.done) return undefined;
+                reversePath.push(row.name);
+            }
             seen.add(row.id);
             row = this.item(row.parent_id);
             if (row?.mime_type !== FOLDER_MIME) return undefined;
@@ -735,7 +744,7 @@ export class SyncIndex extends DurableObject<Env> {
         return items;
     }
 
-    private read(path: string, body: { rootId: string; ids?: string[]; id?: string; segments?: string[]; selections?: Record<string, string> }): Response {
+    private read(path: string, body: { rootId: string; ids?: string[]; id?: string; ancestorId?: string; anchorId?: string; segments?: string[]; selections?: Record<string, string> }): Response {
         const state = this.state();
         state.mountId = body.rootId;
         this.activate(state);
@@ -750,6 +759,23 @@ export class SyncIndex extends DurableObject<Env> {
         const generations: Record<string, number> = Object.create(null);
         if (path === '/poll') return Response.json(snapshot);
         if (path === '/parent-paths') return Response.json({ ...snapshot, ...this.parentPaths(body.ids ?? [], root, state.mountId) });
+        if (path === '/path-by-id') {
+            const id = body.id === state.mountId ? rootId : body.id;
+            const segments: string[] = [];
+            const item = this.visibleBelowRoot(id ?? '', rootId, segments);
+            const resource = item ? { segments: segments.reverse(), folder: item.mime_type === FOLDER_MIME } : null;
+            return Response.json({ ...snapshot, resource });
+        }
+        if (path === '/is-within') {
+            const id = body.id === state.mountId ? rootId : body.id;
+            const ancestorId = body.ancestorId === state.mountId ? rootId : body.ancestorId;
+            let item = this.visibleBelowRoot(id ?? '', rootId);
+            if (!item || !this.visibleBelowRoot(ancestorId ?? '', rootId)) {
+                return Response.json({ error: 'Resource not found' }, { status: 404 });
+            }
+            while (item && item.id !== ancestorId && item.id !== rootId) item = this.item(item.parent_id);
+            return Response.json({ ...snapshot, within: item?.id === ancestorId });
+        }
         if (path === '/copy-subtree') {
             const folder = this.visibleBelowRoot(body.id ?? '', rootId);
             if (!folder || folder.mime_type !== FOLDER_MIME) {
@@ -783,8 +809,16 @@ export class SyncIndex extends DurableObject<Env> {
             return Response.json({ ...snapshot, generations, children: children.map(pathItem) });
         }
 
-        let item = root;
-        for (const [segmentIndex, name] of (body.segments ?? []).entries()) {
+        const anchorId = body.anchorId === state.mountId ? rootId : body.anchorId;
+        const anchor = anchorId === undefined ? root : this.visibleBelowRoot(anchorId, rootId);
+        if (!anchor) return Response.json({ ...snapshot, item: null });
+        let item = anchor;
+        if (item.parent_id && item.id !== rootId) {
+            const parent = this.item(item.parent_id);
+            if (parent) generations[parent.id] = parent.etag_gen;
+        }
+        const segments = body.segments ?? [];
+        for (const [segmentIndex, name] of segments.entries()) {
             if (item.mime_type !== FOLDER_MIME) return Response.json({ ...snapshot, item: null });
             const rows = this.ctx.storage.sql.exec<ItemRow>(`
                 SELECT ${PATH_COLUMNS} FROM path_items WHERE parent_id = ? AND name = ? AND trashed = 0 AND explicitly_trashed = 0
@@ -794,7 +828,10 @@ export class SyncIndex extends DurableObject<Env> {
             if (rows.length > 1 && !next) {
                 return Response.json({ ...snapshot, item: null, ambiguity: { parentId: item.id, name, ids: rows.map(row => row.id), segmentIndex } });
             }
-            if (!next) return Response.json({ ...snapshot, item: null });
+            if (!next) {
+                const missingLeafParentId = segmentIndex === segments.length - 1 ? item.id : undefined;
+                return Response.json({ ...snapshot, item: null, missingLeafParentId });
+            }
             generations[item.id] = item.etag_gen;
             item = next;
         }
@@ -806,7 +843,7 @@ export class SyncIndex extends DurableObject<Env> {
         const path = new URL(request.url).pathname;
         if (request.method !== 'POST') return new Response(null, { status: 405 });
         const body = await request.json<{
-            rootId: string; id?: string; ids?: string[]; segments?: string[];
+            rootId: string; id?: string; ids?: string[]; ancestorId?: string; anchorId?: string; segments?: string[];
             selections?: Record<string, string>; operationId?: string; mutation?: SyncMutation;
         }>();
         if (!body.rootId) return Response.json({ error: 'Missing mount ID' }, { status: 400 });
@@ -826,7 +863,7 @@ export class SyncIndex extends DurableObject<Env> {
             await this.schedule();
             return Response.json({});
         }
-        if (!['/poll', '/resolve', '/generations', '/directory', '/copy-subtree', '/parent-paths'].includes(path)) return new Response(null, { status: 404 });
+        if (!['/poll', '/resolve', '/generations', '/directory', '/copy-subtree', '/parent-paths', '/path-by-id', '/is-within'].includes(path)) return new Response(null, { status: 404 });
         const response = this.read(path, body);
         await this.schedule();
         return response;

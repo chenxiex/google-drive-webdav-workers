@@ -1,6 +1,6 @@
 import { type DriveClient } from '../drive/client';
-import { FOLDER_MIME, UPLOAD_RESULT_FIELDS, type UploadedDriveFile } from '../drive/types';
-import { StatusError, splitPath } from '../http';
+import { addressKey, isRootAddress, FOLDER_MIME, UPLOAD_RESULT_FIELDS, type UploadedDriveFile } from '../drive/types';
+import { StatusError } from '../http';
 import { hasHttpPreconditions } from '../http-preconditions';
 import {
     type ExpectedChecksum,
@@ -40,7 +40,7 @@ async function finalizePutSuccess(
     });
     await drive.cache.invalidateFileAndParent(fpath);
     const headers = new Headers();
-    applyCompletionHeaders(headers, { ...file, ...(fileId ? { id: fileId } : {}) });
+    applyCompletionHeaders(headers, await drive.canonicalRootId(), { ...file, ...(fileId ? { id: fileId } : {}) });
     return new Response(null, { status: existingFileId ? 204 : 201, headers });
 }
 
@@ -85,7 +85,7 @@ export async function putEmpty(
         await drive.cache.invalidateFileAndParent(fpath);
         if (metadataFailure) return metadataFailure;
         const headers = new Headers();
-        applyCompletionHeaders(headers, { ...file, id: existingFileId });
+        applyCompletionHeaders(headers, await drive.canonicalRootId(), { ...file, id: existingFileId });
         return new Response(null, { status: 204, headers });
     }
     const response = await requestDriveUpload(() => drive.createEmptyFile(name, parentId, mimeType, modifiedTime));
@@ -97,7 +97,7 @@ export async function putEmpty(
     });
     await drive.cache.invalidateFileAndParent(fpath);
     const headers = new Headers();
-    applyCompletionHeaders(headers, created);
+    applyCompletionHeaders(headers, await drive.canonicalRootId(), created);
     return new Response(null, { status: 201, headers });
 }
 
@@ -304,8 +304,8 @@ async function putResumable(
 }
 
 export async function handlePut(drive: DriveClient, request: Request, mount: DavMount): Promise<Response> {
-    const { fpath } = mount;
-    if (fpath.slice(-1) === '/') return new Response(null, { status: 405 });
+    const fpath = addressKey(mount);
+    if (mount.hasTrailingSlash || isRootAddress(mount)) return new Response(null, { status: 405 });
     const rawContentLength = request.headers.get('Content-Length');
     const contentLength = parseNonNegativeInt(rawContentLength);
     if (rawContentLength !== null && contentLength === null) {
@@ -327,11 +327,7 @@ export async function handlePut(drive: DriveClient, request: Request, mount: Dav
     const mimeType = request.headers.get('Content-Type') || 'application/octet-stream';
     const body: ReadableStream<Uint8Array> | null = request.body;
 
-    const { name, parent } = splitPath(fpath);
-    const parentMetadata = await drive.getFolderMetadata(parent);
-    if (!parentMetadata) return new Response('Parent collection is missing or not a collection', { status: 409 });
-
-    const metadata = await drive.getMetadata(fpath, { bypassLeafCache: hasHttpPreconditions(request) });
+    const { name, parentId, existing: metadata } = await drive.resolveTarget(mount, hasHttpPreconditions(request));
     if (metadata?.mimeType === FOLDER_MIME) {
         return new Response('Cannot overwrite a collection', {
             status: 405,
@@ -347,10 +343,10 @@ export async function handlePut(drive: DriveClient, request: Request, mount: Dav
         if (expectedChecksum && !verifyDriveChecksums([expectedChecksum], null, true)) {
             return new Response('Checksum mismatch', { status: 400 });
         }
-        return putEmpty(drive, fpath, name, parentMetadata.id, existingFileId, mimeType, modifiedTime);
+        return putEmpty(drive, fpath, name, parentId, existingFileId, mimeType, modifiedTime);
     }
     if (contentLength === null) {
-        return putResumable(drive, body, fpath, name, parentMetadata.id, existingFileId, mimeType, undefined, modifiedTime, expectedChecksum);
+        return putResumable(drive, body, fpath, name, parentId, existingFileId, mimeType, undefined, modifiedTime, expectedChecksum);
     }
     if (contentLength === 0) {
         const reader = body.getReader();
@@ -370,10 +366,10 @@ export async function handlePut(drive: DriveClient, request: Request, mount: Dav
         if (expectedChecksum && !verifyDriveChecksums([expectedChecksum], null, true)) {
             return new Response('Checksum mismatch', { status: 400 });
         }
-        return putEmpty(drive, fpath, name, parentMetadata.id, existingFileId, mimeType, modifiedTime);
+        return putEmpty(drive, fpath, name, parentId, existingFileId, mimeType, modifiedTime);
     }
     if (contentLength <= 5 * 1024 * 1024) {
-        return putSmallKnownLength(drive, body, fpath, name, parentMetadata.id, existingFileId, mimeType, contentLength, modifiedTime, expectedChecksum);
+        return putSmallKnownLength(drive, body, fpath, name, parentId, existingFileId, mimeType, contentLength, modifiedTime, expectedChecksum);
     }
-    return putResumable(drive, body, fpath, name, parentMetadata.id, existingFileId, mimeType, contentLength, modifiedTime, expectedChecksum);
+    return putResumable(drive, body, fpath, name, parentId, existingFileId, mimeType, contentLength, modifiedTime, expectedChecksum);
 }

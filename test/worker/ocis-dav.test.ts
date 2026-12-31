@@ -54,13 +54,13 @@ function oidcBindings(overrides: Partial<Env> = {}): Env {
     };
 }
 
-async function issueBearerToken(bindings: Env): Promise<string> {
+async function issueBearerToken(bindings: Env, scope = 'openid email profile'): Promise<string> {
     const store = bindings.AUTH_DO!;
     const response = await store.get(store.idFromName('default')).fetch('https://auth.internal/tokens', {
         method: 'POST',
         body: JSON.stringify({
             clientId: 'OpenCloudAndroid',
-            scope: 'openid email profile',
+            scope,
             sub: 'cf-sub-alice',
             email: 'alice@example.com',
             preferredUsername: 'alice@example.com',
@@ -84,6 +84,26 @@ function propStatus(doc: Document | Element, ns: string, name: string): string |
 }
 
 describe('OC-07 unified mount routing matrix', () => {
+    it('continues a chunk upload on cached email paths after the token scope narrows', async () => {
+        const bindings = oidcBindings();
+        const upload = '/remote.php/dav/uploads/alice%40example.com/' + crypto.randomUUID();
+        const destination = '/remote.php/dav/files/alice%40example.com/upload.txt';
+        const created = await invokeWorker(bindings, upload, {
+            method: 'MKCOL', headers: { Authorization: `Bearer ${await issueBearerToken(bindings)}` },
+        });
+        expect(created.status).toBe(201);
+
+        const headers = { Authorization: `Bearer ${await issueBearerToken(bindings, 'openid')}` };
+        const part = await invokeWorker(bindings, upload + '/0', { method: 'PUT', headers, body: 'abc' });
+        expect(part.status).toBe(201);
+        const moved = await invokeWorker(bindings, upload + '/.file', {
+            method: 'MOVE', headers: { ...headers, Destination: ORIGIN + destination, 'OC-Total-Length': '3' },
+        });
+        expect(moved.status).toBe(201);
+        const downloaded = await invokeWorker(bindings, destination, { headers });
+        expect(await downloaded.text()).toBe('abc');
+    });
+
     it.each([
         { label: 'generic /webdav/', base: '/webdav/', rootProbe: '/webdav/', authMode: 'basic', expectedHrefBase: '/webdav/' },
         { label: 'space literal $', base: '/dav/spaces/gdrive$root/', rootProbe: '/dav/spaces/gdrive$root', authMode: 'basic', expectedHrefBase: '/dav/spaces/gdrive$root/' },

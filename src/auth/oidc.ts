@@ -8,6 +8,7 @@ import {
     normalizeRequestedScopes,
 } from './clients';
 import {
+    type AccessIdentity,
     isValidCodeChallenge,
     isValidCodeVerifier,
     loadSigningKey,
@@ -20,14 +21,24 @@ const ACCESS_TOKEN_TTL_SEC = 3600;
 const MAX_PARAM_LENGTH = 1024;
 const OIDC_HTTPS_ERROR = 'HTTPS is required for OAuth/OIDC endpoints';
 
-export interface BearerPrincipal {
+type ScopedIdentity = AccessIdentity & { scope: string };
+
+interface IdentityClaims {
     sub: string;
-    email: string;
-    preferredUsername: string;
-    name: string;
-    scope: string;
-    clientId: string;
-    expiresAt: number;
+    email?: string;
+    preferred_username?: string;
+    name?: string;
+}
+
+function identityClaims(identity: ScopedIdentity): IdentityClaims {
+    const scopes = new Set(identity.scope.split(' '));
+    const claims: IdentityClaims = { sub: identity.sub };
+    if (scopes.has('email') && identity.email) claims.email = identity.email;
+    if (scopes.has('profile')) {
+        claims.preferred_username = identity.preferredUsername;
+        claims.name = identity.name;
+    }
+    return claims;
 }
 
 function noStoreJson(body: unknown, status: number, extraHeaders?: Record<string, string>): Response {
@@ -296,16 +307,11 @@ export async function handleToken(request: Request, env: Env, config: RuntimeCon
             return noStoreJson({ error: 'invalid_grant', error_description: 'Authorization code is invalid or expired' }, 400);
         }
 
-        const record = await consumed.json<{
+        const record = await consumed.json<ScopedIdentity & {
             clientId: string;
             redirectUri: string;
             codeChallenge: string;
-            scope: string;
             nonce: string | null;
-            sub: string;
-            email: string;
-            preferredUsername: string;
-            name: string;
         }>();
 
         if (
@@ -343,13 +349,10 @@ export async function handleToken(request: Request, env: Env, config: RuntimeCon
         const nowSec = Math.floor(Date.now() / 1000);
         const idToken = await signIdToken(bundle, {
             iss: origin,
-            sub: record.sub,
+            ...identityClaims(record),
             aud: auth.client.clientId,
             iat: nowSec,
             exp: nowSec + ACCESS_TOKEN_TTL_SEC,
-            preferred_username: record.preferredUsername,
-            ...(record.email ? { email: record.email } : {}),
-            name: record.name,
             ...(record.nonce ? { nonce: record.nonce } : {}),
         });
 
@@ -387,26 +390,18 @@ export async function handleToken(request: Request, env: Env, config: RuntimeCon
             const code = err.error === 'invalid_scope' ? 'invalid_scope' : 'invalid_grant';
             return noStoreJson({ error: code, error_description: 'Refresh token request rejected' }, 400);
         }
-        const data = await refreshed.json<{
+        const data = await refreshed.json<ScopedIdentity & {
             accessToken: string;
             expiresIn: number;
-            scope: string;
-            sub: string;
-            email: string;
-            preferredUsername: string;
-            name: string;
         }>();
 
         const nowSec = Math.floor(Date.now() / 1000);
         const idToken = await signIdToken(bundle, {
             iss: origin,
-            sub: data.sub,
+            ...identityClaims(data),
             aud: auth.client.clientId,
             iat: nowSec,
             exp: nowSec + ACCESS_TOKEN_TTL_SEC,
-            preferred_username: data.preferredUsername,
-            ...(data.email ? { email: data.email } : {}),
-            name: data.name,
         });
 
         return noStoreJson({
@@ -485,7 +480,9 @@ export function extractBearerToken(request: Request): { present: boolean; token:
     return { present: true, token };
 }
 
-export async function introspectBearerToken(token: string, env: Env, clients: OAuthClients): Promise<BearerPrincipal | null> {
+export async function introspectBearerToken(
+    token: string, env: Env, clients: OAuthClients,
+): Promise<{ login: string; claims: IdentityClaims } | null> {
     if (!token) return null;
     const store = getAuthStore(env);
     const res = await store.fetch('https://auth.internal/tokens/introspect', {
@@ -497,8 +494,13 @@ export async function introspectBearerToken(token: string, env: Env, clients: OA
         await res.body?.cancel();
         return null;
     }
-    const principal = await res.json<BearerPrincipal>();
-    return clients.has(principal.clientId) ? principal : null;
+    const principal = await res.json<ScopedIdentity & { clientId: string }>();
+    if (!clients.has(principal.clientId)) return null;
+    // DAV clients cache the login in file and upload URLs across scope changes.
+    return {
+        login: principal.preferredUsername || principal.email || principal.sub,
+        claims: identityClaims(principal),
+    };
 }
 
 export async function handleUserInfo(request: Request, env: Env, config: RuntimeConfig): Promise<Response> {
@@ -524,10 +526,5 @@ export async function handleUserInfo(request: Request, env: Env, config: Runtime
         );
     }
 
-    return noStoreJson({
-        sub: principal.sub,
-        preferred_username: principal.preferredUsername,
-        ...(principal.email ? { email: principal.email } : {}),
-        name: principal.name,
-    }, 200);
+    return noStoreJson(principal.claims, 200);
 }

@@ -88,13 +88,12 @@ async function authenticateRequest(
         if (!principal) {
             return new Response('Unauthorized', { status: 401, headers: buildChallenges(true) });
         }
-        const id = principal.preferredUsername || principal.email || principal.sub;
-        const displayName = principal.name || id;
+        const { login, claims } = principal;
         return {
-            owner: `oidc:${principal.sub}`,
-            id,
-            displayName,
-            ...(principal.email ? { email: principal.email } : {}),
+            owner: `oidc:${claims.sub}`,
+            id: login,
+            displayName: claims.name || login,
+            ...(claims.email ? { email: claims.email } : {}),
         };
     }
 

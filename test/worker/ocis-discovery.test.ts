@@ -26,14 +26,14 @@ function oidcBindings(overrides: Partial<Env> = {}): Env {
     };
 }
 
-async function issueBearerToken(bindings: Env): Promise<string> {
+async function issueBearerToken(bindings: Env, scope = 'openid email profile'): Promise<string> {
     // Seed a real token through AuthStore so discovery only exercises token consumption.
     const store = bindings.AUTH_DO!;
     const response = await store.get(store.idFromName('default')).fetch('https://auth.internal/tokens', {
         method: 'POST',
         body: JSON.stringify({
             clientId: 'OpenCloudAndroid',
-            scope: 'openid email profile',
+            scope,
             sub: 'cf-sub-alice',
             email: 'alice@example.com',
             preferredUsername: 'alice@example.com',
@@ -178,15 +178,17 @@ describe('OCS v1/v2 cloud user and capabilities', () => {
         }
     });
 
-    it('includes the Bearer principal email and honors Accept on the user endpoint', async () => {
+    it.each([
+        ['openid email profile', { id: 'alice@example.com', 'display-name': 'Alice Example', email: 'alice@example.com' }],
+        ['openid profile', { id: 'alice@example.com', 'display-name': 'Alice Example' }],
+    ] as const)('honors Accept and the Bearer scope %s on the OCS user endpoint', async (scope, expected) => {
         const bindings = oidcBindings();
         const response = await callWorker(bindings, '/ocs/v2.php/cloud/user', {
-            headers: { Authorization: `Bearer ${await issueBearerToken(bindings)}`, Accept: 'application/json' },
+            headers: { Authorization: `Bearer ${await issueBearerToken(bindings, scope)}`, Accept: 'application/json' },
         });
         expect(response.status).toBe(200);
-        expect(await response.json()).toMatchObject({
-            ocs: { data: { id: 'alice@example.com', 'display-name': 'Alice Example', email: 'alice@example.com' } },
-        });
+        const { ocs } = await response.json<{ ocs: { data: unknown } }>();
+        expect(ocs.data).toEqual(expected);
     });
 
     it('enforces methods and valid format query parameters on OCS endpoints', async () => {
@@ -351,6 +353,15 @@ describe('Graph discovery', () => {
         const expanded = await callWorker(bindings, '/graph/v1.0/me?%24expand=memberOf', { headers });
         expect(expanded.status).toBe(200);
         expect(await expanded.json()).toEqual({ ...user, memberOf: [] });
+    });
+
+    it('keeps the DAV login in Graph without separate mail or profile claims for openid', async () => {
+        const bindings = oidcBindings();
+        const headers = { Authorization: `Bearer ${await issueBearerToken(bindings, 'openid')}` };
+        const profile = await callWorker(bindings, '/graph/v1.0/me', { headers });
+        expect(await profile.json()).toEqual({
+            id: 'oidc:cf-sub-alice', onPremisesSamAccountName: 'alice@example.com', displayName: 'alice@example.com', userType: 'Member',
+        });
     });
 
     it('returns a bare list of Graph permission roles', async () => {

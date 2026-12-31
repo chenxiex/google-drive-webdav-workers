@@ -158,6 +158,20 @@ async function authorizeAndExchange(
     return { tokens: await tokenRes.json(), code, verifier };
 }
 
+async function expectIdentityClaims(
+    bindings: Env,
+    tokens: { id_token: string; access_token: string },
+    clientId: string,
+    expected: { sub: string; email?: string; preferred_username?: string; name?: string },
+): Promise<void> {
+    const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(tokens.id_token.split('.')[1])));
+    expect(payload).toEqual({ iss: ORIGIN, aud: clientId, iat: expect.any(Number), exp: expect.any(Number), ...expected });
+    const userinfo = await callWorker(bindings, '/oauth/userinfo', {
+        headers: { Authorization: `Bearer ${tokens.access_token}` },
+    });
+    expect(await userinfo.json()).toEqual(expected);
+}
+
 beforeAll(async () => {
     [signingFixture, accessFixture] = await Promise.all([generateRsaPair(), generateRsaPair()]);
 });
@@ -412,6 +426,19 @@ describe('OIDC discovery, JWKS, authorize, token, and userinfo', () => {
         });
     });
 
+    it.each([
+        { scope: 'openid', name: 'Alice Example', claims: {} },
+        { scope: 'openid profile', name: 'Alice Example', claims: { preferred_username: 'alice@example.com', name: 'Alice Example' } },
+        { scope: 'openid profile', name: undefined, claims: { preferred_username: 'alice@example.com', name: 'alice@example.com' } },
+    ])('limits identity claims for $scope with Access name $name', async ({ scope, name, claims }) => {
+        installFetchRouter();
+        const bindings = oidcBindings();
+        const { tokens } = await authorizeAndExchange(bindings, {
+            clientId: ANDROID_ID, redirectUri: ANDROID_REDIRECT, scope, assertionOverrides: { name },
+        });
+        await expectIdentityClaims(bindings, tokens, ANDROID_ID, { sub: 'cf-sub-alice', ...claims });
+    });
+
     it('completes Android public client flow (none + PKCE) and burns code on failed verifier', async () => {
         installFetchRouter();
         const bindings = oidcBindings();
@@ -522,10 +549,13 @@ describe('OIDC discovery, JWKS, authorize, token, and userinfo', () => {
                 body: body.toString(),
             });
             expect(refreshRes.status).toBe(200);
-            const refreshed = await refreshRes.json<Record<string, unknown>>();
+            const refreshed = await refreshRes.json<typeof tokens>();
             expect(refreshed.refresh_token).toBe(tokens.refresh_token);
             expect(refreshed.expires_in).toBe(3600);
-            if (scope) expect(refreshed.scope).toBe(scope);
+            if (scope) {
+                expect(refreshed.scope).toBe(scope);
+                await expectIdentityClaims(bindings, refreshed, clientId, { sub: 'cf-sub-alice', email: 'alice@example.com' });
+            }
         }
 
         // Cross-client refresh rejected

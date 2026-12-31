@@ -91,7 +91,7 @@ Cloudflare Access is a Zero Trust edge policy rather than a Worker binding, so i
    pnpm run deploy
    ```
 
-   Alternatively, populate `.env` from [.env.example](.env.example) and run `node scripts/sync-staging-secrets.mjs --config wrangler.jsonc`. Setting these secrets auto-activates OAuth/OIDC support. Once OIDC is configured, `USERS` becomes optional: keep it for HTTP Basic WebDAV clients (such as `rclone` or Finder), or omit it to allow OAuth/Bearer access only.
+   Setting these secrets enables OAuth/OIDC. Keep `USERS` for HTTP Basic WebDAV clients such as `rclone` or Finder. For Bearer-only access, omit `USERS` on a new deployment. If you previously configured it as a Worker secret, verify that OIDC sign-in works, then run `pnpm exec wrangler secret delete USERS` against the same Worker and verify that Basic login fails.
 
    With OIDC enabled, the default registry includes ownCloud Desktop, Android, iOS/iPadOS, Web and OpenCloud Android. To restrict this list or register another client, set `OIDC_CLIENTS` as shown in [.env.example](.env.example). The value replaces the complete registry. Use a Worker secret for any private credentials. See [OAuth client registration](docs/webdav-behavior.md#oauth-client-registry) for callbacks and compatibility limits.
 

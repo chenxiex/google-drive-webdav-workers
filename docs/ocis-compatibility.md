@@ -8,7 +8,7 @@
 
 ## 1. Goal and boundary
 
-The Worker exposes one Google Drive root as a personal Space to unmodified ownCloud clients while retaining generic WebDAV and rclone support.
+The Worker exposes the Google OAuth account’s Drive view as one personal Space to unmodified ownCloud clients while retaining generic WebDAV and rclone support.
 
 Target clients are ownCloud Android 5.0.0, ownCloud Desktop 7.1.1 (Linux and Windows), ownCloud Web 12.3.6 and rclone 1.76.0. The Web target uses the unmodified upstream frontend with its Files app for one personal Space. Cyberduck CLI 9.6.0 and ownCloud CLI 6.0.3 served as additional dynamic probe clients.
 
@@ -23,6 +23,8 @@ Out of scope (disable via capabilities rather than faking): collaboration/shares
 - Keep `CHUNK_UPLOADS` enabled for [sequential large uploads](webdav-behavior.md#owncloud-chunking-ng). The phone created a 105 MiB file. A separate live HTTP test verified a 105 MiB replacement. Chunked replacement assigns a new Drive ID and moves the previous file and its revisions to Trash.
 - After an interrupted upload, retrying from the app's failed list can restart at the first part. If updated text opens in an empty view during sync, return to the folder and reopen the file.
 - Automatic photo and video uploads depend on the device's power policy. The PFVM10 completed both transfers in the background with [full background activity enabled](probes/2026-12-23/android/README.md#automatic-photo-and-video-uploads).
+
+The [fixed Space ID regression](ocis-probe-report.md#android-regression-with-a-fixed-space-id) on 2026-12-31 covered Android uploads and same-length file replacement on staging.
 
 ### ownCloud Web target
 
@@ -82,7 +84,7 @@ Security and token simplifications:
 - Restrict Desktop loopback redirects to `127.0.0.1`/`localhost` with variable port. Use standard OAuth errors without leaking secrets, and never log credentials, assertions, codes, tokens, or Drive session URLs.
 - Sign OIDC `id_token`s with a single static asymmetric key stored in Worker Secrets (`RS256` with fixed `kid`, matching oCIS 8.2.3's advertised algorithm family, rotated by updating the Secret rather than dynamic DO key rotation), exposed via `/oauth/jwks`.
 - Keep `refresh_token` reusable in the Auth DO until expiry or explicit logout/revocation rather than rotating on every refresh (avoiding concurrent refresh-rotation locking complexity).
-- **Shared `ROOT_ID` Space model (`15A`)**: Basic Auth (`USERS`) and Cloudflare Access subjects share one Google OAuth identity and `ROOT_ID` (no per-user subdirectory isolation): auth subjects, OAuth tokens, and TUS session ownership are isolated per user, while underlying Drive storage is shared. Omit Graph `owner` (or populate truthfully for the current authenticated subject without exposing Google account identity).
+- **Shared account Space model (`15A`)**. Basic Auth (`USERS`) and Cloudflare Access subjects share one Google OAuth identity and the fixed `gdrive$root` Space. Auth subjects, OAuth tokens and TUS session ownership remain isolated per user. Omit Graph `owner` (or populate truthfully for the current authenticated subject without exposing Google account identity).
 
 ## 4. Capabilities and Space model
 
@@ -105,7 +107,7 @@ TUS capabilities under `files.tus_support`:
 - **Default `10485760` (10 MiB = 40 × 256 KiB)** matches rclone/Cyberduck full chunks and aligns CLI/Desktop clients that follow the capability. Keep a separate accepted ingress ceiling (`>= 10 MiB`, below Worker ingress limits) because clients may send 10,000,000-byte, smaller chunks, or local overrides (see [controlled experiment](ocis-probe-report.md#controlled-chunk-announcement-experiment)). `POST`-with-data and `PATCH` share this ceiling.
 - `Tus-Max-Size` is the whole-file limit, not the per-request chunk limit.
 - Under `core`, set `webdav-root: "webdav"` (matching oCIS 8.2.3); under `checksums`, advertise `supportedTypes: ["sha1", "md5", "sha256"]` and `preferredUploadType: "sha1"` (lowercase matching oCIS 8.2.3; Desktop normalizes case).
-- Graph drive entry requires `driveType=personal`, stable `id` matching `root.id`, `name`, **both top-level `eTag` and `root.eTag`** set to the changing root ETag (Desktop `Space::setDrive()` checks `root.eTag` while `ETagWatcher::slotSpaceChanged()` reads top-level `drive.eTag`), and `root.webDavUrl` with literal `$` and **no trailing slash**. Under `15A`, compute `quota` integers from Drive `about.storageQuota` using `BigInt`; omit `quota` when Drive reports no finite limit or incomplete fields (never fabricate `0` or fake totals), and omit `special`, `owner` (unless populated truthfully for the authenticated subject), or `description` when inapplicable. Restrict all access within `ROOT_ID`.
+- Graph drive entry requires `driveType=personal`, stable `id` matching `root.id`, `name`, **both top-level `eTag` and `root.eTag`** set to the changing root ETag (Desktop `Space::setDrive()` checks `root.eTag` while `ETagWatcher::slotSpaceChanged()` reads top-level `drive.eTag`), and `root.webDavUrl` with literal `$` and **no trailing slash**. Under `15A`, compute `quota` integers from Drive `about.storageQuota` using `BigInt`; omit `quota` when Drive reports no finite limit or incomplete fields (never fabricate `0` or fake totals), and omit `special`, `owner` (unless populated truthfully for the authenticated subject), or `description` when inapplicable. Use the fixed public root identity and the [tree and live-ID access rules](webdav-behavior.md#ocis-resource-paths-and-permanent-links).
 
 ## 5. DAV resource and synchronization contract
 
@@ -128,7 +130,7 @@ Validators and synchronization:
 - Directory and Space-root `eTag`s must reflect descendant changes. In My Drive, overwriting a file left the `version` and `modifiedTime` of both its parent and grandparent unchanged. See the [live probe](probes/2026-12-03/drive-folder-version.md).
 - **Sync change discovery (OC-05, SQLite DO item index + Drive `changes.list`)**:
   - A single SQLite-backed Durable Object maintains a lightweight index `items(id, parent_id, is_folder, etag_gen)` alongside the Drive `changes.list` `pageToken` and last-poll timestamp. A flat `files.list` scan initializes the account-visible parent relationships, and the DO serializes cursor advancement with tree updates. See [metadata cache and directory listings](webdav-behavior.md#metadata-cache-and-directory-listings).
-  - Local Worker mutations and throttled on-demand `changes.list` polls update affected rows and ancestor generations. Root-external changes update the index while leaving `ROOT_ID`'s ETag intact. Untouched sibling subtrees keep their existing generation so clients only rescan affected branches.
+  - Local Worker mutations and throttled on-demand `changes.list` polls update affected rows and ancestor generations. Detached changes update the index without inventing a parent chain to My Drive. Untouched sibling subtrees keep their existing generation so clients only rescan affected branches.
   - Indexing both folders and files (`id -> parent_id`) lets external file moves (old parent looked up in SQLite, new parent from `changes.list`) and permanent deletions (`removed: true`, old parent looked up in SQLite) bubble accurately without full-tree rescans.
   - On missing/invalid DO state or lost `pageToken` cursor, re-seed using `getStartPageToken` and a fresh file listing, then advance the epoch so clients perform a clean rescan.
   - Bind cached metadata to the parent directory's `etag_gen` and pin directory membership and ETags from the same index snapshot for each listing. Audit Drive `changes.list` / `getStartPageToken` (tokens do not expire; handle pagination and permission loss) and extend `MockDrive` before implementing `OC-05`.
@@ -158,13 +160,15 @@ Unified single-handler routing (`9.3`):
 - Remove the legacy non-TUS `PATCH`-to-`COPY` alias globally (`9.1A`): reject any non-TUS `PATCH` with `405 Method Not Allowed` across all routes.
 - Compute quota integers with `BigInt` (`15A`: omit absent limits as unlimited; omit Graph `quota` when Drive has no finite limit or client expectations are unmet).
 
-### Root membership for planned endpoints
+<a id="root-membership-for-planned-endpoints"></a>
 
-Use the same [published SyncIndex snapshot](webdav-behavior.md#metadata-cache-and-directory-listings) as path-based WebDAV. The index covers the account, so an ID lookup must establish a parent chain to the mounted root before granting access. A missing or broken chain cannot establish membership.
+### Access checks for planned endpoints
 
-- **Search** already batches distinct parent IDs from Drive results and resolves their paths in the index. See the [file search profile](webdav-behavior.md#ocis-file-search).
-- **[Permanent links](webdav-behavior.md#ocis-resource-paths-and-permanent-links)** resolve the target ID and visible ancestor chain in one index snapshot. Revisions should use the same membership check and use Drive for the requested revision metadata, content or write.
-- **Trash** needs an index lookup that permits trashed items and ancestors while still requiring a chain to `ROOT_ID`. Apply it to listings, restores and permanent deletions. Resolve the restore destination separately through ordinary DAV path resolution.
+The Worker has one fixed Space. Ordinary paths use the published My Drive tree, while exact IDs use live Drive visibility and permissions. Future endpoints should use the [same access model](webdav-behavior.md#ocis-resource-paths-and-permanent-links). A parent chain to My Drive is unnecessary for an accessible ID.
+
+- Search uses metadata from candidate pages and one batched index request for paths and directory generations. Detached or ambiguous candidates receive virtual paths.
+- [Permanent links](webdav-behavior.md#ocis-resource-paths-and-permanent-links) read the current resource by ID and choose an ordinary or virtual path. Revisions should validate the current file and requested revision through Drive, including write capabilities for restoration.
+- Trash endpoints remain planned. They need live access checks that permit trashed items, real operation permissions and separate restore-destination validation. Define the intended corpus before implementing any whole-trash action. Removing subtree mounts does not itself establish the semantics of `files.emptyTrash`.
 
 ## 7. TUS upload and recovery
 

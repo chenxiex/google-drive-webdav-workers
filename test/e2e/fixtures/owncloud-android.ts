@@ -77,9 +77,30 @@ export async function back() {
 
 async function selectShareFolder(sandbox: string) {
     await tap(await waitFor('the personal Space picker', node => node.id === 'spaces_list_item_card'));
-    await tap(await waitFor('the share destination', node => node.id === 'filename' && node.text === sandbox));
+    await tap(await findShareDestination(sandbox));
     await waitFor('the selected share folder', node => !node.id && node.text === sandbox);
     await tap(await waitFor('the upload action', node => node.id === 'uploader_choose_folder'));
+}
+
+// The share picker can show fewer rows than the main list in landscape.
+async function findShareDestination(sandbox: string): Promise<Node> {
+    const deadline = Date.now() + 60_000;
+    let lastRow = '';
+    do {
+        const nodes = await screen();
+        const rows = nodes.filter(node => node.id === 'filename' && node.bounds?.length === 4);
+        const match = rows.find(node => node.text === sandbox);
+        if (match) return match;
+        const first = rows[0]?.bounds;
+        const last = rows.at(-1);
+        if (!first || !last?.bounds || !nodes.some(node => node.id === 'uploader_choose_folder')) continue;
+        const marker = JSON.stringify([last.text, last.bounds]);
+        if (marker === lastRow) continue;
+        lastRow = marker;
+        const x = String(first[0]);
+        await adb('shell', 'input', 'swipe', x, String(last.bounds[3]), x, String(first[1]), '500');
+    } while (Date.now() < deadline);
+    throw new Error('Timed out waiting for the share destination in ownCloud Android');
 }
 
 export async function shareTextToFolder(sandbox: string) {

@@ -1,4 +1,4 @@
-import { type DriveClient } from '../drive/client';
+import { type DriveApi } from '../drive/api';
 import { invalidateAccessToken } from '../drive/oauth';
 import { type UploadedDriveFile } from '../drive/types';
 import { StatusError } from '../http';
@@ -17,10 +17,10 @@ export function isStage(file: UploadedDriveFile, name: string): file is Stage {
 
 // The upload response is the baseline. Never adopt a later files.get revision
 // as our own, even when the user has kept the temporary name.
-export async function checkStage(drive: DriveClient, stage: Stage, action: 'verify' | 'trash'): Promise<boolean> {
+export async function checkStage(drive: DriveApi, stage: Stage, action: 'verify' | 'trash'): Promise<boolean> {
     for (let attempt = 0; ; attempt++) {
         try {
-            const root = drive.config.rootId === 'root' ? (await drive.getUploadStage('root')).id : drive.config.rootId;
+            const root = (await drive.getUploadStage('root')).id;
             if (stage.parents[0] !== root) return false;
             const current = await drive.getUploadStage(stage.id);
             if (current.id !== stage.id || current.name !== stage.name || current.trashed !== false
@@ -38,7 +38,7 @@ export async function checkStage(drive: DriveClient, stage: Stage, action: 'veri
 
 // The final PUT may have committed before its response was lost. A status
 // request must not finalize an empty upload that never reached Drive.
-export async function recoverStage(drive: DriveClient, url: string, size: number, name: string): Promise<Stage | undefined> {
+export async function recoverStage(drive: DriveApi, url: string, size: number, name: string): Promise<Stage | undefined> {
     const response = await requestDriveUpload(() => drive.uploadResumableChunk(
         url, 0, `bytes */${size || '*'}`, new Uint8Array(), false, AbortSignal.timeout(10_000),
     ));

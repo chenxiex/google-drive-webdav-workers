@@ -688,7 +688,7 @@ describe('isolate cache lifetime and read consistency', () => {
 		if (isFolder) {
 			now = start + 250000;
 			const namespace = (env as Env).SYNC_INDEX!;
-			await runDurableObjectAlarm(namespace.get(namespace.idFromName('sync:root')));
+			await runDurableObjectAlarm(namespace.get(namespace.idFromName('sync')));
 		}
 		now = start + (isFolder ? 300000 : 30000) - 1;
 		expect(await read()).toBe(original);

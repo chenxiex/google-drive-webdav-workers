@@ -8,7 +8,7 @@ function indexClient(fetch: (input: RequestInfo | URL, init?: RequestInit) => Pr
         idFromName: () => ({ toString: () => 'test-index' }),
         get: () => ({ fetch }),
     } as unknown as DurableObjectNamespace<SyncIndex>;
-    return new SyncIndexClient(namespace, 'root');
+    return new SyncIndexClient(namespace);
 }
 
 describe('SyncIndexClient refresh waiting', () => {
@@ -36,7 +36,7 @@ describe('SyncIndexClient refresh waiting', () => {
         expect(requests.length).toBeGreaterThan(1);
         expect(requests.at(-1)?.at).toBe(startedAt + 60_000);
         expect(requests.every(request => request.url === 'https://sync.internal/resolve'
-            && JSON.stringify(request.body) === JSON.stringify({ rootId: 'root', segments: ['a', 'file.txt'], selections: {} }))).toBe(true);
+            && JSON.stringify(request.body) === JSON.stringify({ segments: ['a', 'file.txt'], selections: {}, includeChildren: false }))).toBe(true);
         expect(vi.getTimerCount()).toBe(0);
     });
 

@@ -2,23 +2,30 @@ import { type SyncFile } from '../sync/types';
 
 export const FOLDER_MIME = 'application/vnd.google-apps.folder';
 export const GOOGLE_APPS_MIME_PREFIX = 'application/vnd.google-apps.';
-export const PROPERTY_FIELDS = 'id,version,headRevisionId,name,mimeType,size,modifiedTime,createdTime,description,starred,folderColorRgb,appProperties,parents,md5Checksum,sha1Checksum,sha256Checksum';
+export const CAPABILITY_FIELDS = 'capabilities(canEdit,canModifyContent,canMoveItemWithinDrive,canAddMyDriveParent,canTrash,canAddChildren,canRename,canCopy,canDownload,canListChildren)';
+export const PROPERTY_FIELDS = CAPABILITY_FIELDS + ',id,version,headRevisionId,name,mimeType,size,modifiedTime,createdTime,description,starred,folderColorRgb,appProperties,parents,md5Checksum,sha1Checksum,sha256Checksum';
 export const COPY_METADATA_FIELDS = 'modifiedTime,description,starred,folderColorRgb,appProperties';
-export const SYNC_FILE_FIELDS = `id,name,mimeType,parents,version,trashed,explicitlyTrashed,${COPY_METADATA_FIELDS}`;
+export const SYNC_FILE_FIELDS = `id,name,mimeType,parents,version,createdTime,trashed,explicitlyTrashed,${COPY_METADATA_FIELDS}`;
 export const UPLOAD_RESULT_FIELDS = `${SYNC_FILE_FIELDS},headRevisionId,md5Checksum,sha1Checksum,sha256Checksum`;
 
 // A missing anchor starts at the mount root. "/" denotes the anchor itself.
 export interface DriveAddress {
     anchorId?: string;
+    singleId?: string;
     fpath: string;
 }
 
 export function isRootAddress(address: DriveAddress): boolean {
-    return !address.anchorId && address.fpath === '/';
+    return !address.anchorId && !address.singleId && address.fpath === '/';
 }
 
-// DAV paths always start with '/', so ID-relative addresses cannot collide with them.
-export function addressKey({ anchorId, fpath }: DriveAddress): string {
+export function isVirtualParent(address: DriveAddress): boolean {
+    return Boolean(address.singleId) && address.fpath === '/';
+}
+
+// Keep name paths, directory anchors and single-item paths in separate cache namespaces.
+export function addressKey({ anchorId, singleId, fpath }: DriveAddress): string {
+    if (singleId) return '~i-' + singleId + fpath;
     return anchorId ? '@' + anchorId + fpath : fpath;
 }
 
@@ -36,12 +43,20 @@ export interface DriveResource extends UploadedDriveFile {
     mimeType: string;
     size?: number | string;
     thumbnailLink?: string;
+    capabilities?: Partial<Record<
+        'canEdit' | 'canModifyContent' | 'canMoveItemWithinDrive' | 'canAddMyDriveParent' |
+        'canTrash' | 'canAddChildren' | 'canRename' | 'canCopy' | 'canDownload' | 'canListChildren', boolean
+    >>;
 }
 
-export interface DriveTarget {
-    name: string;
-    parentId: string;
-    existing: DriveResource | null;
+export type DriveTarget =
+    | { kind: 'existing'; file: DriveResource }
+    | { kind: 'create'; name: string; parentId: string };
+
+export function targetDetails(target: DriveTarget) {
+    return target.kind === 'existing'
+        ? { name: target.file.name, existing: target.file, parentId: target.file.parents?.[0] ?? null }
+        : { name: target.name, existing: null, parentId: target.parentId };
 }
 
 export function fileEtag(file: {

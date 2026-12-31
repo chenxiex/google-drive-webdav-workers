@@ -6,6 +6,7 @@ import { UPLOAD_CHUNK_SIZE } from '../../src/webdav/upload-stream';
 import { AUTH, FOLDER, ORIGIN, recordMutations, seedStandardDrive } from '../support/client';
 import type { MockDrive } from '../support/mock-drive';
 import { invokeWorker, request, useMockDrive } from '../support/worker';
+import { setFetchMock } from '../support/network';
 import { filledStream } from '../support/upload-stream';
 
 const MEGA = 1024 * 1024;
@@ -454,10 +455,10 @@ describe('DELETE trash, cache invalidation, and restore semantics', () => {
 		expect(restore.status).toBe(200);
 		expect((await head()).status).toBe(404);
 		const namespace = (env as Env).SYNC_INDEX!;
-		const index = namespace.get(namespace.idFromName('sync:root'));
+		const index = namespace.get(namespace.idFromName('sync'));
 		await index.fetch('https://sync.internal/refresh', {
 			method: 'POST',
-			body: JSON.stringify({ rootId: 'root' }),
+			body: JSON.stringify({}),
 		});
 		await runDurableObjectAlarm(index);
 		expect((await head()).status).toBe(200);
@@ -769,4 +770,34 @@ describe('HTTP write preconditions', () => {
 		expect(response.status).toBe(status);
 		expect(mutations).toEqual([]);
 	});
+});
+
+
+describe('parentless file uploads', () => {
+    it.each([[0, '%21parentless'], [3, '/~i-parentless/leaf.txt'], [6 * MEGA, '%21parentless']] as const)('overwrites a parentless file with %i bytes at %s', async (size, suffix) => {
+        drive.add({ id: 'parentless', name: 'leaf.txt', mimeType: 'text/plain', parents: [], content: new Uint8Array([1]), size: 1 });
+        const result = await directPut('/dav/spaces/gdrive$root' + suffix, 'x'.repeat(size));
+        expect(result.status).toBe(204);
+        expect(result.headers.get('OC-FileID')).toBe('gdrive$root!parentless');
+        expect(drive.findById('parentless')).toMatchObject({ parents: [], size });
+    });
+});
+
+
+describe('upload content capability', () => {
+    it.each(['PUT', 'POST'])('honors an explicit content modification denial during %s', async method => {
+        drive.add({ id: 'parentless', name: 'leaf.txt', mimeType: 'text/plain', parents: [], content: new Uint8Array([1]), size: 1 });
+        setFetchMock(async (input, init) => {
+            const response = await drive.handle(input, init);
+            const request = new Request(input, init);
+            if (request.method !== 'GET' || new URL(request.url).pathname !== '/drive/v3/files/parentless') return response;
+            return Response.json({ ...await response.json<Record<string, unknown>>(), capabilities: { canModifyContent: false } });
+        });
+        const result = await invokeWorker(env as Env, '/dav/spaces/gdrive$root%21parentless', {
+            method,
+            headers: { ...AUTH, ...(method === 'POST' ? { 'Tus-Resumable': '1.0.0', 'Upload-Length': '0' } : {}) },
+        });
+        expect(result.status).toBe(403);
+        expect(drive.findById('parentless')?.size).toBe(1);
+    });
 });

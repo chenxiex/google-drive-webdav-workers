@@ -23,11 +23,10 @@ import {
 const LIFETIME = 24 * 60 * 60 * 1000;
 
 export interface TusSession {
-    rootId: string;
     uploadUrl: string;
     totalSize: number;
     targetPath: string;
-    parentId: string;
+    parentId: string | null;
     owner: string;
     existingFileId: string | null;
     expectedChecksums: ExpectedChecksum[];
@@ -85,6 +84,7 @@ export class TusUpload extends DurableObject {
     }
 
     private async finalizeCompleted(state: UploadState, file: UploadedDriveFile, successStatus: number): Promise<Response> {
+        const fileId = state.existingFileId ?? file.id;
         const checksumOk = verifyDriveChecksums(state.expectedChecksums ?? [], file, false);
         await this.clearStorage();
 
@@ -93,10 +93,8 @@ export class TusUpload extends DurableObject {
             response.headers.set('x-tus-checksum-mismatch', '1');
             response.headers.set('x-tus-is-new', state.existingFileId ? '0' : '1');
             response.headers.set('x-tus-target-path', encodeURIComponent(state.targetPath));
-            response.headers.set('x-tus-parent-id', state.parentId);
-            if (typeof file.id === 'string' && file.id) {
-                response.headers.set('x-tus-file-id', file.id);
-            }
+            if (state.parentId) response.headers.set('x-tus-parent-id', state.parentId);
+            if (fileId) response.headers.set('x-tus-file-id', fileId);
             return response;
         }
 
@@ -110,12 +108,10 @@ export class TusUpload extends DurableObject {
             'x-tus-complete': '1',
             'x-tus-file': encodeURIComponent(JSON.stringify(file)),
             'x-tus-target-path': encodeURIComponent(state.targetPath),
-            'x-tus-parent-id': state.parentId,
         });
-        if (typeof file.id === 'string' && file.id) {
-            headers.set('x-tus-file-id', file.id);
-        }
-        applyCompletionHeaders(headers, state.rootId, file);
+        if (fileId) headers.set('x-tus-file-id', fileId);
+        if (state.parentId) headers.set('x-tus-parent-id', state.parentId);
+        applyCompletionHeaders(headers, { ...file, ...(state.existingFileId ? { id: state.existingFileId } : {}) });
         return new Response(null, { status: successStatus, headers });
     }
 

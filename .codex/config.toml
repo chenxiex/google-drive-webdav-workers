@@ -1,0 +1,7 @@
+# Use the ADB bridge supplied by the Dev Container for physical Android tests.
+[mcp_servers.mobile-mcp]
+command = "npx"
+args = ["-y", "--prefer-offline", "@mobilenext/mobile-mcp@1.0.25"]
+startup_timeout_sec = 45
+env_vars = ["ADB_SERVER_SOCKET"]
+env = { MOBILEMCP_LEGACY_ROBOT = "1" }

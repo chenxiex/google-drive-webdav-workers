@@ -1,13 +1,14 @@
-import { type DriveClient } from '../drive/client';
-import { escapeXml, StatusError } from '../http';
+import { type IndexedDriveClient } from '../drive/client';
+import { escapeXml } from '../http';
 import { multiStatus, parsePropfindDepth, propertyResponse, propstat, readPropertyBody } from '../webdav/properties';
 import { parseFind } from '../webdav/property-xml';
-import { encodeResourceId, parseResourceId, spaceId } from './ids';
-import { isDavPath } from './profile';
+import { SPACE_ID, encodeResourceId, parseResourceId, virtualParentPath } from './ids';
+import { resourceLocation } from './search';
+import { FOLDER_MIME } from '../drive/types';
 
 const OC_NAMESPACE = 'http://owncloud.org/ns';
 
-export async function handleMeta(drive: DriveClient, request: Request, rawId: string): Promise<Response> {
+export async function handleMeta(drive: IndexedDriveClient, request: Request, rawId: string): Promise<Response> {
     if (request.method !== 'PROPFIND') return new Response('Bad Request', { status: 400 });
     const selection = parseFind(await readPropertyBody(request));
     if (selection.mode !== 'prop' || !selection.properties.some(property =>
@@ -18,16 +19,28 @@ export async function handleMeta(drive: DriveClient, request: Request, rawId: st
     if (depth instanceof Response) return depth;
     if (!rawId) return multiStatus(propertyResponse('/dav/meta/', propstat('', 404, false, 'd'), 'd'), undefined, 'd');
 
-    if (!drive.sync) throw new StatusError('Drive path lookup requires the SyncIndex binding', 503);
-    const rootId = await drive.canonicalRootId();
-    const resource = parseResourceId(rawId, rootId);
+    const resource = parseResourceId(rawId);
     if (!resource) return new Response(null, { status: 404 });
-    const resolved = await drive.sync.resolvePathById(resource.driveId);
-    const path = resolved && isDavPath(resolved.segments, resolved.folder) ? '/' + resolved.segments.join('/') : '';
+    let path = '';
+    if (resource.driveId === 'root') path = '/';
+    else {
+        const virtual = resource.driveId.startsWith('~i-');
+        const id = virtual ? resource.driveId.slice(3) : resource.driveId;
+        const file = await drive.getLiveMetadata(id);
+        if (file) {
+            if (virtual) path = virtualParentPath(id);
+            else {
+                const paths = await drive.sync.resolveSearchPaths([{
+                    id: file.id, name: file.name, parentId: file.parents?.[0], folder: file.mimeType === FOLDER_MIME,
+                }]);
+                path = '/' + resourceLocation(file, paths.get(id)).segments.join('/');
+            }
+        }
+    }
     const xml = '<oc:meta-path-for-user>' + escapeXml(path) + '</oc:meta-path-for-user>'
         + '<oc:id>' + escapeXml(resource.id) + '</oc:id>'
         + '<oc:fileid>' + escapeXml(resource.id) + '</oc:fileid>'
-        + '<oc:spaceid>' + escapeXml(spaceId(rootId)) + '</oc:spaceid>';
+        + '<oc:spaceid>' + escapeXml(SPACE_ID) + '</oc:spaceid>';
     const href = '/dav/meta/' + encodeResourceId(resource.id) + '/';
     return multiStatus(propertyResponse(href, propstat(xml, 200, false, 'd'), 'd'), undefined, 'd');
 }

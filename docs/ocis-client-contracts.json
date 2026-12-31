@@ -281,16 +281,16 @@
         "body": {
           "value": [
             {
-              "id": "gdrive$abc123",
+              "id": "gdrive$root",
               "driveType": "personal",
               "driveAlias": "personal/files",
-              "webUrl": "https://dav.example.com/f/gdrive$abc123",
+              "webUrl": "https://dav.example.com/f/gdrive$root",
               "name": "Personal",
               "eTag": "\"root-etag\"",
               "root": {
-                "id": "gdrive$abc123",
+                "id": "gdrive$root",
                 "eTag": "\"root-etag\"",
-                "webDavUrl": "https://dav.example.com/dav/spaces/gdrive$abc123"
+                "webDavUrl": "https://dav.example.com/dav/spaces/gdrive$root"
               }
             }
           ]
@@ -299,7 +299,8 @@
       "invariants": [
         "Both top-level eTag and root.eTag MUST be populated and change together: Desktop Space::setDrive checks root.eTag (space.cpp:65-72), whereas ETagWatcher::slotSpaceChanged reads top-level OAIDrive::getETag via space->eTag() (space.cpp:140, etagwatcher.cpp:39, OAIDrive.cpp:201,436).",
         "drive.id must equal drive.root.id: SpacesManager keys spaces by drive.id while Space::id returns root.id.",
-        "Web uses webUrl and driveAlias. Quota, owner, special, description and virtual/shares may be omitted."
+        "Web uses webUrl and driveAlias. Quota, owner, special, description and virtual/shares may be omitted.",
+        "The Worker publishes fixed gdrive$root and gdrive$root!root identities. The underlying Drive root ID is internal. Composite resource ID prefixes must match the Graph Space ID across DAV, search, links and uploads."
       ]
     }
   },

@@ -1,7 +1,7 @@
 import { DOMParser } from '@xmldom/xmldom';
 import { describe, expect, it } from 'vitest';
 import { StatusError } from '../../src/http';
-import { buildGraphQuota, computeSpaceRootEtag, serializeGraphDrivesJson } from '../../src/ocis/graph';
+import { buildGraphQuota, serializeGraphDrivesJson } from '../../src/ocis/graph';
 import { negotiateOcsFormat, serializeOcsXml } from '../../src/ocis/ocs';
 
 function makeRequest(url: string, accept?: string): Request {
@@ -119,12 +119,5 @@ describe('Graph quota and space helpers', () => {
         const parsed = JSON.parse(raw);
         expect(parsed.value).toHaveLength(1);
         expect(parsed.value[0].quota.state).toBe('normal');
-    });
-
-    it('computes space root ETags with fallbacks', () => {
-        expect(computeSpaceRootEtag({ id: 'f1', headRevisionId: 'rev-2', version: '3' }, 'f1')).toBe('"f1-rev-2"');
-        expect(computeSpaceRootEtag({ id: 'f1', version: '3' }, 'f1')).toBe('"f1-3"');
-        expect(computeSpaceRootEtag({ id: 'root', modifiedTime: '2024-01-01T00:00:00.000Z' }, 'root'))
-            .toBe('"root-2024-01-01T00:00:00.000Z"');
     });
 });

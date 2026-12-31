@@ -1,13 +1,13 @@
 import { type BatchBudget, type DriveBatchRequest, MAX_BATCH_SIZE, executeBatch } from '../drive/batch';
-import { type DriveClient } from '../drive/client';
-import { addressKey, isRootAddress, COPY_METADATA_FIELDS, FOLDER_MIME, SYNC_FILE_FIELDS, type UploadedDriveFile, isVisibleDriveItem } from '../drive/types';
-import { StatusError, TransferError, encodeQueryString, errorStatus, escapeQuery, splitPath } from '../http';
+import { type IndexedDriveClient } from '../drive/client';
+import { addressKey, isRootAddress, isVirtualParent, targetDetails, FOLDER_MIME, SYNC_FILE_FIELDS, type UploadedDriveFile } from '../drive/types';
+import { StatusError, TransferError, errorStatus, splitPath } from '../http';
 import { hasHttpPreconditions } from '../http-preconditions';
 import { type CopyMetadata, type IndexedCopyItem, MAX_FOLDER_COPY_ITEMS, type SyncFile } from '../sync/types';
-import { resourceId, spaceId } from '../ocis/ids';
+import { resourceId } from '../ocis/ids';
 import { type AuthPrincipal } from '../ocis/profile';
 import { applyCompletionHeaders } from '../tus/protocol';
-import { type DavMount, mountConfig, resolveDestinationMount } from './mount';
+import { type DavMount, resolveDestinationMount } from './mount';
 import { checkWritePreconditions } from './preconditions';
 
 export const FOLDER_COPY_LIMITS = {
@@ -15,8 +15,6 @@ export const FOLDER_COPY_LIMITS = {
     maxItems: MAX_FOLDER_COPY_ITEMS,
     maxBatches: 40,
 } as const;
-
-const BATCH_LIST_FIELDS = `nextPageToken,files(id,name,mimeType,${COPY_METADATA_FIELDS})`;
 
 function parseCopyDepth(request: Request): '0' | 'infinity' {
     const raw = request.headers.get('Depth');
@@ -48,49 +46,8 @@ function fileCopyBody(source: CopyMetadata, name: string, parentId: string): Rec
     };
 }
 
-async function listCopySubtree(drive: DriveClient, sourceId: string, budget: BatchBudget): Promise<IndexedCopyItem[]> {
-    const items: IndexedCopyItem[] = [];
-    const visited = new Set([sourceId]);
-    let pages: Array<{ parentId: string; pageToken?: string }> = [{ parentId: sourceId }];
-
-    while (pages.length > 0) {
-        const requests: DriveBatchRequest[] = pages.map(({ parentId, pageToken }, i) => ({
-            id: 'r' + i,
-            method: 'GET',
-            path: '/drive/v3/files?' + encodeQueryString({
-                pageSize: '1000',
-                q: `'${escapeQuery(parentId)}' in parents and trashed = false`,
-                fields: BATCH_LIST_FIELDS,
-                ...(pageToken ? { pageToken } : {}),
-            }),
-        }));
-        const responses = await executeBatch(requests, () => drive.getAccessToken(), budget);
-        const nextPages: typeof pages = [];
-        for (const [i, { parentId }] of pages.entries()) {
-            const res = responses[i];
-            if (!Array.isArray(res.json?.files)) {
-                throw new TransferError('Drive batch list returned invalid payload', 502, false);
-            }
-            for (const child of res.json.files) {
-                if (!isVisibleDriveItem(child) || visited.has(child.id)) continue;
-                visited.add(child.id);
-                items.push({ ...child, parentId });
-                if (items.length > FOLDER_COPY_LIMITS.maxItems) {
-                    throw new StatusError(`Folder COPY exceeds item limit (${FOLDER_COPY_LIMITS.maxItems})`, 413);
-                }
-                if (child.mimeType === FOLDER_MIME) nextPages.push({ parentId: child.id });
-            }
-            if (typeof res.json.nextPageToken === 'string' && res.json.nextPageToken) {
-                nextPages.push({ parentId, pageToken: res.json.nextPageToken });
-            }
-        }
-        pages = nextPages;
-    }
-    return items;
-}
-
 async function populateFolderCopy(
-    drive: DriveClient,
+    drive: IndexedDriveClient,
     sourceId: string,
     stageId: string,
     descendants: IndexedCopyItem[],
@@ -146,7 +103,7 @@ async function populateFolderCopy(
 // recoverable in Trash, and never compensate an ambiguous write: it may
 // already have succeeded even when its response was lost.
 async function handleTransfer(
-    drive: DriveClient,
+    drive: IndexedDriveClient,
     request: Request,
     mount: DavMount,
     principal: AuthPrincipal,
@@ -155,9 +112,8 @@ async function handleTransfer(
     const canonical = (path: string) => path.replace(/\/+$/, '') || '/';
     const destination = request.headers.get('Destination');
     if (!destination) return new Response(null, { status: 403 });
-    const config = mount.kind === 'space' ? await mountConfig(drive) : drive.config;
-    const dest = resolveDestinationMount(destination, request.url, mount, config, principal);
-    if (isRootAddress(mount) || isRootAddress(dest) || dest.isTusPath) return new Response(null, { status: 403 });
+    const dest = resolveDestinationMount(destination, request.url, mount, drive.config, principal);
+    if (isRootAddress(mount) || isRootAddress(dest) || isVirtualParent(mount) || isVirtualParent(dest) || dest.isTusPath) return new Response(null, { status: 403 });
     const fpath = canonical(addressKey(mount));
     const destPath = canonical(addressKey(dest));
 
@@ -173,24 +129,48 @@ async function handleTransfer(
     const conditional = hasHttpPreconditions(request);
     const source = await drive.resolveResource(mount, { bypassLeafCache: conditional });
     if (!source) return new Response(null, { status: 404 });
+    await drive.checkMutable(source);
     if (fpath.startsWith(destPath + '/') || destPath.startsWith(fpath + '/')) {
         return new Response('Source and destination paths overlap', { status: 403 });
     }
     const overwrite = (request.headers.get('Overwrite') || 'T').toUpperCase() !== 'F';
-    const slot = fpath === destPath ? null : await drive.resolveTarget(dest, conditional || !overwrite);
+    // The synthetic parent only permits changing its one child's name in place.
+    const singleRename = !copy && dest.singleId === source.id && dest.segments.length === 1
+        && dest.segments[0] !== source.name && fpath !== destPath;
+    if (singleRename) {
+        const precondition = await checkWritePreconditions(drive, request, source);
+        if (precondition) return precondition;
+        if (source.capabilities?.canRename === false) return new Response(null, { status: 403 });
+        const result = await publishTransfer(drive, {
+            source, fpath, destPath, destination, parentId: source.parents?.[0] ?? source.id,
+            name: dest.segments[0], copy: false, descendants: null, renameOnly: true,
+            budget: { usedBatches: 0, maxBatches: FOLDER_COPY_LIMITS.maxBatches },
+        });
+        return result.response;
+    }
+    const slot = fpath === destPath ? null : targetDetails(await drive.resolveTarget(dest, conditional || !overwrite));
     if (!slot || slot.existing?.id === source.id) {
         if (copy) return new Response(null, { status: 403 });
         return (await checkWritePreconditions(drive, request, source)) ?? new Response(null, { status: 204 });
     }
     const { name, parentId, existing: target } = slot;
-    // Different anchors can refer to overlapping trees even when their URL paths are disjoint.
-    if (drive.sync && mount.anchorId !== dest.anchorId) {
-        if ((source.mimeType === FOLDER_MIME && await drive.sync.isWithin(parentId, source.id))
-            || (target?.mimeType === FOLDER_MIME && await drive.sync.isWithin(source.id, target.id))) {
-            return new Response('Source and destination trees overlap', { status: 403 });
-        }
-    }
     if (target && !overwrite) return new Response(null, { status: 412 });
+    if (target) await drive.checkMutable(target);
+    if (!parentId) return new Response('Missing destination parent', { status: 409 });
+    const caps = source.capabilities;
+    const moving = source.parents?.[0] !== parentId;
+    if (target?.capabilities?.canTrash === false
+        || (copy && source.mimeType !== FOLDER_MIME && caps?.canCopy === false)
+        || (!copy && name !== source.name && caps?.canRename === false)
+        || (!copy && moving && (source.parents?.[0] ? caps?.canMoveItemWithinDrive : caps?.canAddMyDriveParent) === false)) {
+        return new Response(null, { status: 403 });
+    }
+    // Only overlapping collections can destroy their source during replacement.
+    const differentAnchors = mount.anchorId !== dest.anchorId || mount.singleId !== dest.singleId;
+    if (differentAnchors && (source.mimeType === FOLDER_MIME || target?.mimeType === FOLDER_MIME)
+        && await drive.sync.transferOverlap(source.id, parentId, target?.mimeType === FOLDER_MIME ? target.id : undefined)) {
+        return new Response('Source and destination trees overlap', { status: 403 });
+    }
     if (parentId === source.id || parentId === target?.id) {
         return new Response('Source and destination overlap', { status: 403 });
     }
@@ -200,7 +180,7 @@ async function handleTransfer(
 
     const budget = { usedBatches: 0, maxBatches: FOLDER_COPY_LIMITS.maxBatches };
     const descendants = copy && source.mimeType === FOLDER_MIME && depth === 'infinity'
-        ? (await drive.sync?.getCopySubtree(source.id)) ?? await listCopySubtree(drive, source.id, budget)
+        ? await drive.sync.getCopySubtree(source.id)
         : null;
     const { response } = await publishTransfer(drive, {
         source, target, fpath, destPath, destination, parentId, name,
@@ -220,6 +200,7 @@ interface PublishTransferOptions {
     copy: boolean;
     descendants: IndexedCopyItem[] | null;
     budget: BatchBudget;
+    renameOnly?: boolean;
     chunk?: { modifiedTime?: string; expires: number };
 }
 
@@ -228,10 +209,10 @@ interface TransferResult {
     uncertain?: boolean;
 }
 
-async function publishTransfer(drive: DriveClient, options: PublishTransferOptions): Promise<TransferResult> {
+async function publishTransfer(drive: IndexedDriveClient, options: PublishTransferOptions): Promise<TransferResult> {
     const { source, target, fpath, destPath, destination, parentId, copy, descendants, budget, chunk } = options;
     const { name } = options;
-    const sourceParentId = source.parents?.[0] ?? (chunk ? drive.config.rootId : undefined);
+    const sourceParentId = source.parents?.[0] ?? (chunk ? 'root' : undefined);
     const isFolder = source.mimeType === FOLDER_MIME;
     const needsStage = copy && (Boolean(target) || descendants !== null);
     let headers: Record<string, string> = {};
@@ -275,7 +256,7 @@ async function publishTransfer(drive: DriveClient, options: PublishTransferOptio
                 }, headers);
             }
         } else {
-            const parents = sourceParentId !== parentId
+            const parents = !options.renameOnly && sourceParentId !== parentId
                 ? '&addParents=' + encodeURIComponent(parentId) + (sourceParentId ? '&removeParents=' + encodeURIComponent(sourceParentId) : '')
                 : '';
             if (chunk) publishAttempted = true;
@@ -296,9 +277,8 @@ async function publishTransfer(drive: DriveClient, options: PublishTransferOptio
         }
         const responseHeaders = new Headers();
         if (!copy && !target && destination) responseHeaders.set('Location', destination);
-        const rootId = await drive.canonicalRootId();
-        if (chunk) applyCompletionHeaders(responseHeaders, rootId, { ...source, ...published });
-        else if (published?.id) responseHeaders.set('OC-FileID', resourceId(spaceId(rootId), published.id));
+        if (chunk) applyCompletionHeaders(responseHeaders, { ...source, ...published });
+        else if (published?.id) responseHeaders.set('OC-FileID', resourceId(published.id));
         return { response: new Response(null, { status: target ? 204 : 201, headers: responseHeaders }) };
     } catch (error) {
         let message = error instanceof Error ? error.message : String(error);
@@ -355,16 +335,16 @@ async function publishTransfer(drive: DriveClient, options: PublishTransferOptio
     }
 }
 
-export function handleMove(drive: DriveClient, request: Request, mount: DavMount, principal: AuthPrincipal): Promise<Response> {
+export function handleMove(drive: IndexedDriveClient, request: Request, mount: DavMount, principal: AuthPrincipal): Promise<Response> {
     return handleTransfer(drive, request, mount, principal, false);
 }
 
-export function handleCopy(drive: DriveClient, request: Request, mount: DavMount, principal: AuthPrincipal): Promise<Response> {
+export function handleCopy(drive: IndexedDriveClient, request: Request, mount: DavMount, principal: AuthPrincipal): Promise<Response> {
     return handleTransfer(drive, request, mount, principal, true);
 }
 
 // The caller validates the final destination before committing the staged upload.
-export async function publishChunkUpload(drive: DriveClient, options: {
+export async function publishChunkUpload(drive: IndexedDriveClient, options: {
     file: UploadedDriveFile & { id: string };
     stagePath: string;
     targetPath: string;

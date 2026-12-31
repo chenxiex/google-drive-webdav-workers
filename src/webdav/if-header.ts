@@ -1,9 +1,9 @@
 import { type RuntimeConfig } from '../config';
 import { addressKey, type DriveAddress } from '../drive/types';
-import { type DriveClient } from '../drive/client';
+import { type IndexedDriveClient } from '../drive/client';
 import { StatusError } from '../http';
 import { type AuthPrincipal } from '../ocis/profile';
-import { type DavMount, mountConfig, resolveDavMount } from './mount';
+import { type DavMount, resolveDavMount } from './mount';
 
 export type IfCondition =
     | { kind: 'state-token'; not: boolean; token: string }
@@ -211,7 +211,7 @@ function canonicalizeFpath(fpath: string): string {
 export function resolveIfResource(
     resourceTag: string,
     requestUrl: string,
-    config: Pick<RuntimeConfig, 'basePath' | 'rootId' | 'publicOrigin'>,
+    config: Pick<RuntimeConfig, 'basePath' | 'publicOrigin'>,
     principal: AuthPrincipal,
 ): DriveAddress | null {
     let tagUrl: URL;
@@ -231,7 +231,7 @@ export function resolveIfResource(
     if (!tagMount) {
         return null;
     }
-    return { fpath: canonicalizeFpath(tagMount.fpath), anchorId: tagMount.anchorId };
+    return { fpath: canonicalizeFpath(tagMount.fpath), anchorId: tagMount.anchorId, ...(tagMount.singleId ? { singleId: tagMount.singleId } : {}) };
 }
 
 /**
@@ -283,7 +283,7 @@ export async function evaluateParsedIf(
  * Parses and evaluates the HTTP `If` header (if present) for a WebDAV or TUS creation request.
  */
 export async function evaluateIfHeader(
-    drive: DriveClient,
+    drive: IndexedDriveClient,
     request: Request,
     mount: DavMount,
     principal: AuthPrincipal,
@@ -295,7 +295,7 @@ export async function evaluateIfHeader(
     const parsed = parseIfHeader(raw);
     const resolvedTags = new Map<string, DriveAddress | null>();
     if (parsed.tagged) {
-        const config = await mountConfig(drive);
+        const config = drive.config;
         for (const clause of parsed.clauses) {
             if (!resolvedTags.has(clause.resourceTag)) {
                 resolvedTags.set(

@@ -45,7 +45,6 @@ export interface RuntimeConfig {
     refresh_token: string;
     path: string;
     basePath: string;
-    rootId: string;
     name: string;
     users: Record<string, string>;
     publicOrigin?: string;
@@ -170,7 +169,6 @@ export function resolveConfig(env?: Partial<Env>): RuntimeConfig {
         refresh_token: env?.REFRESH_TOKEN?.trim() || '',
         path,
         basePath,
-        rootId: env?.ROOT_ID || 'root',
         name: env?.NAME || 'My Cloud Drive',
         users: parseUsers(env?.USERS),
         ...(publicOrigin ? { publicOrigin } : {}),

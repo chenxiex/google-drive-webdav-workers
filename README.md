@@ -12,6 +12,8 @@ A Cloudflare Workers script that transforms Google Drive into a WebDAV server.
 - **Multi-Status Support**: Implements WebDAV operations (`PROPFIND`, `PROPPATCH`, `MKCOL`, `MOVE`, `COPY`, `DELETE`, etc.).
 - **Environment Variables**: Configure credentials and behavior via Cloudflare bindings and secrets.
 
+All authenticated users share the same Google Drive account and its permissions. Browsing starts at My Drive. Search, permanent links and direct resource IDs can also open supported files shared with that account. Use a separate Google account for isolated deployments. The SQLite `SYNC_INDEX` binding in the Wrangler configuration is required.
+
 See [WebDAV behavior details](docs/webdav-behavior.md) for protocol semantics and implementation boundaries.
 
 ## Quick Start
@@ -47,7 +49,6 @@ Instead of editing [src/config.ts](src/config.ts), configure variables via Cloud
 | `CLIENT_SECRET` | **Yes** | Google Cloud OAuth client secret. | `GOCSPX-...` |
 | `REFRESH_TOKEN` | **Yes** | Your Google Drive API Refresh Token. | `1//04x...` |
 | `USERS` | **Yes**\* | A JSON formatted string containing your WebDAV usernames and passwords (`*` optional only when Cloudflare Access OIDC is configured). | `{"admin": "mypassword"}` |
-| `ROOT_ID` | No | Specific Google Drive Folder ID to mount as root. Defaults to your entire drive (`root`). | `1B2a_xYz...` |
 | `WEBDAV_PATH` | No | Mount path prefix (defaults to `/webdav/`; cannot be `/` or overlap reserved paths). | `/webdav/` |
 | `NAME` | No | Server name used in the authentication realm. | `My Cloud Drive` |
 | `CF_ACCESS_AUD` | No | Cloudflare Access Application Audience (AUD) tag protecting `/oauth/authorize`. | `64-char-hex-aud` |

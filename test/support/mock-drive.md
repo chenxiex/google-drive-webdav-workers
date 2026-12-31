@@ -38,6 +38,10 @@ pnpm run build
 | Media download (`GET /drive/v3/files/{id}/revisions/{revisionId}?alt=media`, `GET /drive/v3/files/{id}?alt=media`) | Returns exact revision or current file bytes and MIME; tracks `headRevisionId` across creation and content updates (retaining prior immutable revision snapshots while keeping `headRevisionId` unchanged on metadata-only `PATCH`); supports in-bounds closed `Range` (`206`) and `416` when `start >= length`. |
 | Thumbnails (`GET https://lh3.googleusercontent.com/drive-storage/...`) | Verified 2026-11-28: non-folder files with `thumbnailContent` auto-generate `/drive-storage/...=s220` links, track `hasThumbnail`/`thumbnailVersion`, rotate `thumbnailLink` on content overwrites (retaining prior `/drive-storage/` paths serving updated thumbnail bytes), return `200` (`image/*`, `Content-Length`, `Cache-Control: private, max-age=86400, no-transform`, `Vary: Origin`) regardless of `Authorization`, and return `400` `text/html` on unknown `/drive-storage/` paths. |
 
+### Capability projection
+
+The [2026-12-29 probes](../../docs/probes/2026-12-29/my-drive.md) verified the nested `capabilities` field mask. MockDrive supplies the observed writable My Drive defaults for files and folders. Tests inject permission restrictions at the outbound boundary. Missing parents alone do not determine permissions.
+
 ### Index listing probe
 
 The [2026-12-03 read-only Drive probe](../../docs/probes/2026-12-03/drive-index-list.md) verified the user-corpus request, pagination, error reasons, and My Drive root projection. Both list endpoints returned `invalidParameter` at `page_size` for integer sizes outside 1–1000 and `invalid` without a location for a fractional size.

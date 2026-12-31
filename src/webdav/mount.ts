@@ -1,8 +1,7 @@
 import { type RuntimeConfig } from '../config';
-import { StatusError, decodeRelativeSegments, decodeSegment } from '../http';
-import type { DriveClient } from '../drive/client';
+import { StatusError, decodeRelativeSegments, decodeSegment, formatDavHref } from '../http';
 import type { DriveAddress } from '../drive/types';
-import { encodeResourceId, parseResourceId, spaceId } from '../ocis/ids';
+import { SPACE_ID, encodeResourceId, parseResourceId } from '../ocis/ids';
 import type { AuthPrincipal } from '../ocis/profile';
 
 export type DavMountKind = 'generic' | 'space' | 'remote-webdav' | 'remote-files';
@@ -67,14 +66,9 @@ export function matchesDavUser(user: string, principal: AuthPrincipal): boolean 
         || (principal.owner.startsWith('oidc:') && user === principal.owner.slice(5));
 }
 
-export async function mountConfig(drive: DriveClient) {
-    const { basePath, publicOrigin } = drive.config;
-    return { basePath, publicOrigin, rootId: await drive.canonicalRootId() };
-}
-
 export function resolveDavMount(
     pathname: string,
-    config: Pick<RuntimeConfig, 'basePath' | 'rootId'>,
+    config: Pick<RuntimeConfig, 'basePath'>,
     principal: AuthPrincipal,
 ): DavMount | null {
     const spacePrefix = spaceDavPrefix(pathname);
@@ -83,12 +77,34 @@ export function resolveDavMount(
         const slashIndex = rest.indexOf('/');
         const rawSpaceSeg = slashIndex === -1 ? rest : rest.slice(0, slashIndex);
         if (!rawSpaceSeg) return null;
-        const resource = parseResourceId(rawSpaceSeg, config.rootId);
+        const resource = parseResourceId(rawSpaceSeg);
         if (!resource) return null;
         const rawTail = slashIndex === -1 ? '' : rest.slice(slashIndex + 1);
-        const anchorId = resource.driveId === config.rootId ? undefined : resource.driveId;
-        return buildMount('space', spacePrefix + encodeResourceId(resource.id) + '/', rawTail, anchorId,
-            spacePrefix + encodeResourceId(spaceId(config.rootId)) + '/');
+        const singleId = resource.driveId.startsWith('~i-') ? resource.driveId.slice(3) : undefined;
+        const anchorId = singleId || resource.driveId === 'root' ? undefined : resource.driveId;
+        const mount = buildMount('space', spacePrefix + encodeResourceId(resource.id) + '/', rawTail, anchorId,
+            spacePrefix + SPACE_ID + '/');
+        if (singleId) {
+            mount.singleId = singleId;
+            mount.isTusPath = false;
+            mount.tusSessionId = null;
+        }
+        if (!anchorId && !singleId && mount.segments[0]?.startsWith('~')) {
+            const first = mount.segments[0];
+            if (first.startsWith('~~')) mount.segments[0] = first.slice(1);
+            else {
+                const virtual = /^~([pi])-([A-Za-z0-9_-]+)$/.exec(first);
+                if (!virtual || (virtual[1] === 'i' && virtual[2] === 'root')) return null;
+                if (virtual[1] === 'i') mount.singleId = virtual[2];
+                else mount.anchorId = virtual[2];
+                mount.hrefBase += first + '/';
+                mount.segments.shift();
+                mount.isTusPath = false;
+                mount.tusSessionId = null;
+            }
+            mount.fpath = '/' + mount.segments.join('/') + (mount.hasTrailingSlash && mount.segments.length ? '/' : '');
+        }
+        return mount;
     }
 
     if (pathname === REMOTE_WEBDAV || pathname.startsWith(REMOTE_WEBDAV_PREFIX)) {
@@ -121,7 +137,7 @@ export function resolveDestinationMount(
     destinationHeader: string,
     requestUrl: string,
     sourceMount: Pick<DavMount, 'kind'>,
-    config: Pick<RuntimeConfig, 'basePath' | 'rootId' | 'publicOrigin'>,
+    config: Pick<RuntimeConfig, 'basePath' | 'publicOrigin'>,
     principal: AuthPrincipal,
 ): DavMount {
     let destUrl: URL;
@@ -139,4 +155,13 @@ export function resolveDestinationMount(
         throw new StatusError('Destination is outside the current WebDAV mount', 403);
     }
     return destMount;
+}
+
+/** Format names without confusing real root entries with virtual Space paths. */
+export function formatMountHref(mount: DavMount, folder: boolean, child?: string): string {
+    const segments = child === undefined ? [...mount.segments] : [...mount.segments, child];
+    if (mount.kind === 'space' && !mount.anchorId && !mount.singleId && segments[0]?.startsWith('~')) {
+        segments[0] = '~' + segments[0];
+    }
+    return formatDavHref(mount.hrefBase, segments, folder);
 }

@@ -1,4 +1,4 @@
-import { type DriveClient } from '../drive/client';
+import { type IndexedDriveClient } from '../drive/client';
 import { FOLDER_MIME, fileEtag, parseThumbnailUrl } from '../drive/types';
 import { StatusError, errorStatus } from '../http';
 import { type DavMount } from './mount';
@@ -113,7 +113,7 @@ function mapUpstreamErrorStatus(status: number, retryAfter: string | null): Resp
  * by streaming the response without buffering bytes or exposing Google URLs or upstream error details.
  */
 export async function handlePreview(
-    drive: DriveClient,
+    drive: IndexedDriveClient,
     request: Request,
     mount: DavMount,
 ): Promise<Response> {

@@ -18,7 +18,6 @@ const oidcPrincipal: AuthPrincipal = {
 
 const baseConfig = {
     basePath: '/webdav/',
-    rootId: 'root',
 };
 
 describe('decodeSegment and decodeRelativeSegments', () => {
@@ -106,9 +105,10 @@ describe('resolveDavMount', () => {
             isTusPath: false,
             tusSessionId: null,
         }],
-        ['/dav/spaces/gdrive%24folder%5Fspecial/a.txt', 'folder_special', basicPrincipal, {
+        ['/dav/spaces/gdrive%24root/~p-folder_special/a.txt', 'folder_special', basicPrincipal, {
             kind: 'space',
-            hrefBase: '/dav/spaces/gdrive$folder_special/',
+            hrefBase: '/dav/spaces/gdrive$root/~p-folder_special/',
+            anchorId: 'folder_special',
             segments: ['a.txt'],
             fpath: '/a.txt',
             isTusPath: false,
@@ -138,8 +138,8 @@ describe('resolveDavMount', () => {
             isTusPath: false,
             tusSessionId: null,
         }],
-    ])('resolves %s (rootId=%s)', (pathname, rootId, principal, expected) => {
-        expect(resolveDavMount(pathname, { basePath: '/webdav/', rootId }, principal)).toMatchObject(expected);
+    ])('resolves %s (rootId=%s)', (pathname, _rootId, principal, expected) => {
+        expect(resolveDavMount(pathname, { basePath: '/webdav/' }, principal)).toMatchObject(expected);
     });
 
     it.each([
@@ -195,5 +195,18 @@ describe('resolveDestinationMount', () => {
         } catch (error) {
             expect((error as StatusError).status).toBe(status);
         }
+    });
+});
+
+describe('virtual Space paths', () => {
+    it.each([
+        ['/dav/spaces/gdrive$root/~p-folder/a.txt', { anchorId: 'folder', fpath: '/a.txt', segments: ['a.txt'] }],
+        ['/dav/spaces/gdrive$root/~i-file/a.txt', { singleId: 'file', fpath: '/a.txt', segments: ['a.txt'] }],
+        ['/dav/spaces/gdrive$root/~i-file/', { singleId: 'file', fpath: '/', segments: [] }],
+        ['/dav/spaces/gdrive$root%21~i-file/a.txt', { singleId: 'file', fpath: '/a.txt' }],
+        ['/dav/spaces/gdrive$root/~~p-real/a.txt', { fpath: '/~p-real/a.txt', segments: ['~p-real', 'a.txt'] }],
+        ['/webdav/~i-real/a.txt', { fpath: '/~i-real/a.txt' }],
+    ])('resolves %s', (path, expected) => {
+        expect(resolveDavMount(path, baseConfig, basicPrincipal)).toMatchObject(expected);
     });
 });

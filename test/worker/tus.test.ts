@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { env, abortAllDurableObjects, runInDurableObject } from 'cloudflare:test';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { SyncIndexClient } from '../../src/sync/client';
 import { AUTH, FOLDER } from '../support/client';
 import { type MockDrive } from '../support/mock-drive';
 import { setFetchMock } from '../support/network';
@@ -343,6 +344,7 @@ describe('durable TUS (5A + 13B + 14A)', () => {
     });
 
     it('reports a rejected Drive OAuth exchange as an upstream error', async () => {
+        await new SyncIndexClient(env.SYNC_INDEX!).poll();
         const original = drive.handle.bind(drive);
         setFetchMock((input, init) => {
             if (new URL(new Request(input, init).url).pathname === '/oauth2/v4/token') {
@@ -351,7 +353,7 @@ describe('durable TUS (5A + 13B + 14A)', () => {
             return original(input, init);
         });
         const response = await invokeWorker({
-            ...env, SYNC_INDEX: undefined, REFRESH_TOKEN: 'revoked-' + crypto.randomUUID(),
+            ...env, REFRESH_TOKEN: 'revoked-' + crypto.randomUUID(),
         } as Env, '/webdav/new.bin', {
             method: 'POST',
             headers: { ...AUTH, ...TUS, 'Upload-Length': '3' },
@@ -724,5 +726,25 @@ describe('OC-06 client chunking, checksums, paths, and preconditions', () => {
         expect((await send(url, { method: 'HEAD', headers: { 'Tus-Resumable': '0.2' } })).status).toBe(412);
         expect((await patch(url, 0, new TextEncoder().encode('new!'))).status).toBe(204);
         expect(new TextDecoder().decode(drive.findById(nested.id)?.content)).toBe('new!');
+    });
+});
+
+
+describe('parentless TUS targets', () => {
+    it.each(['empty', 'single-shot', 'chunked'] as const)('overwrites an exact ID with a %s upload', async mode => {
+        drive.add({ id: 'parentless', name: 'leaf.txt', mimeType: 'text/plain', parents: [], content: new Uint8Array([1]), size: 1 });
+        const body = mode === 'empty' ? new Uint8Array() : new Uint8Array([2, 3, 4]);
+        const created = await send('/dav/spaces/gdrive$root%21parentless', {
+            method: 'POST',
+            headers: {
+                'Upload-Length': String(body.length),
+                ...(mode === 'single-shot' ? { 'Content-Type': 'application/offset+octet-stream' } : {}),
+            },
+            ...(mode === 'single-shot' ? { body } : {}),
+        });
+        expect(created.status).toBe(201);
+        const completed = mode === 'chunked' ? await patch(created.headers.get('Location')!, 0, body) : created;
+        expect(completed.headers.get('OC-FileID')).toBe('gdrive$root!parentless');
+        expect(drive.findById('parentless')).toMatchObject({ parents: [], size: body.length });
     });
 });

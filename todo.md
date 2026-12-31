@@ -66,7 +66,7 @@
 - [x] **核验线上 Cloudflare 部署限制与凭据边界**
   - 在真实 Cloudflare 环境中核验单请求入口体上限与内存上限（区分 TUS 分块多请求与单次大 `PUT`）。
   - 部署前配置加密 secrets（`CLIENT_ID`、`CLIENT_SECRET`、`REFRESH_TOKEN`、`USERS`）；Workers KV 绑定已全面移除，元数据缓存仅存 isolate 内存，上传状态存 `TUS_UPLOADS` Durable Object。
-  - 核实 OAuth 应用发布状态及 Refresh Token 长期有效性；留意所有 `USERS` 账号共用同一 Google OAuth 身份，`ROOT_ID` 仅作应用路径映射，不会缩窄令牌本身的权限范围。
+  - 核实 OAuth 应用发布状态及 Refresh Token 长期有效性；留意所有 `USERS` 账号共用同一 Google OAuth 身份，固定 Space 展示同一 Google 账号的 Drive，Worker 配置不会缩窄令牌本身的权限范围。
 
 ## oCIS 兼容层实施计划
 
@@ -93,16 +93,16 @@
 - [x] **OC-03：实现 Cloudflare Access + 薄 OAuth/OIDC 适配器**
   - 实现 `/.well-known/webfinger` 单实例 `404`（保留 `/.well-known/` 前缀占用校验）、OIDC discovery（支持 `client_secret_basic`/`client_secret_post`/`none`，省略 `registration_endpoint`，`id_token_signing_alg_values_supported: ["RS256"]`）、`/oauth/authorize`（仅该路径受 Cloudflare Access 保护，Worker 校验 `Cf-Access-Jwt-Assertion` 与 `CF_ACCESS_AUD`/Access JWKS）、`/oauth/token`（返回 `expires_in` 与带 `preferred_username`/`email`/`sub` 的 `id_token`）、`/oauth/userinfo`、`/oauth/jwks`。
   - 支持 PKCE `S256`、短效一次性授权码及客户端/回调白名单绑定（Desktop 机密客户端 `127.0.0.1`/`localhost` 变端口）；Auth DO 保存 opaque `access_token` 与可撤销、可重复使用的 `refresh_token`。
-  - 使用 Worker Secret 中的静态 `RS256` 非对称密钥（固定 `kid`）签发 `id_token`；在其余路径保留 `USERS` Basic Auth，并明确共享 `ROOT_ID` 的视图语义；`/oauth/*` 路由随 Cloudflare Access 配置（如 `CF_ACCESS_AUD`）存在而自动启用，未配置时仅运行 HTTP Basic `USERS` 模式。
+  - 使用 Worker Secret 中的静态 `RS256` 非对称密钥（固定 `kid`）签发 `id_token`；在其余路径保留 `USERS` Basic Auth，并明确共享 Google 账号 Drive 的视图语义；`/oauth/*` 路由随 Cloudflare Access 配置（如 `CF_ACCESS_AUD`）存在而自动启用，未配置时仅运行 HTTP Basic `USERS` 模式。
 
 - [x] **OC-04：实现引导发现、OCS 与单 personal Space**
   - 实现 `GET /status.php`（返回兼容版本档案与非空 `version` + `productversion`，禁重定向，非 `package.json` 版本）、`GET /ocs/{v1,v2}.php/cloud/{user,capabilities}`（含 `ocs.data.version`，同时支持 XML/JSON 与 v1 `meta.statuscode=100` / v2 `200` 及 `Ocs-Api-Version: 1`）、未认证 `/remote.php/webdav/` 返回 401 Bearer 质询、认证后 `OPTIONS /remote.php/webdav`、`HEAD /remote.php/dav/files/<user>/Personal/`（保留 404 回退到发现接口）、`GET /graph/v1.0/me/drives`（同时填充顶层 `eTag` 与 `root.eTag`、`drive.id === root.id`、`root.webDavUrl` 字面 `$` 且无尾斜杠）。
   - 在 `files.tus_support` 中公告用户选定默认值 `max_chunk_size: 10485760`（10 MiB），在 `core.pollinterval` 中公告 `30000`（毫秒，30 秒，`#12`），`core.webdav-root` 设为 `"webdav"`，在 `checksums` 中公告小写 `supportedTypes: ["sha1","md5","sha256"]` 与 `preferredUploadType: "sha1"`，显式设置 `files_sharing.api_enabled=false`、`files_sharing.public.enabled=false`、`files_sharing.user.profile_picture=false`、`spaces.version="1.0.0"`、`spaces.projects=false`，省略 `notifications`/锁/团队 Space 等未实现能力。
-  - Space 视图按 `15A` 如实表达共享 `ROOT_ID`（鉴权主体、OAuth token 与 TUS 会话按用户隔离，底层共享同一 `ROOT_ID`）：Graph `/me/drives` 中 `owner` 省略或如实填当前登录主体，`quota` 使用 `BigInt` 精确透传 Drive `storageQuota` 整数（无有限上限或字段不全时省略，不伪造 `0`）。
+  - Space 视图按 `15A` 如实表达固定 `gdrive$root` Space（鉴权主体、OAuth token 与 TUS 会话按用户隔离，底层共享同一 Google 账号）：Graph `/me/drives` 中 `owner` 省略或如实填当前登录主体，`quota` 使用 `BigInt` 精确透传 Drive `storageQuota` 整数（无有限上限或字段不全时省略，不伪造 `0`）。
 
 - [x] **OC-05：实现轻量目录/文件索引 DO 与 Drive `changes.list` 局部冒泡**
   - 先审计 Drive `changes.list` / `getStartPageToken` 并扩展 `MockDrive`（Google changes token 官方不失效，需覆盖游标丢失/无效重初始化、分页与权限失效恢复）。
-  - 在 SQLite DO 维护账号可见范围的轻量文件树与游标 `pageToken`（DO 内存保留热 `root.eTag` 与节流时间戳）；初始化先取变更游标，再按集合分页枚举 `files.list` 并保留父子关系，旧版根目录索引在升级后首次使用时重建一次。增量保留 `ROOT_ID` 外的可见项，已知子树跨根目录移动时复用索引关系，首次发现的子树按需补扫；本地变更与节流轮询沿受影响项的旧、新祖先链更新 `etag_gen`，对客户端仅提供 `ROOT_ID` 内的目录 generation，根外独立变更保持根 ETag 稳定。
+  - 在 SQLite DO 维护账号可见范围的轻量文件树与游标 `pageToken`（DO 内存保留热 `root.eTag` 与节流时间戳）；初始化先取变更游标，再按集合分页枚举 `files.list` 并保留真实父子关系。索引固定使用 `sync` DO，普通路径从 My Drive 根解析；精确 ID 通过实时 Drive 元数据访问，允许无父项，目录内容和 generation 继续依赖索引。变更沿旧、新祖先链更新 `etag_gen`。根元数据随快照发布，目录解析可同时返回子项，搜索一次批量返回路径与 generation。
   - 将 isolate 元数据缓存键绑定至父目录 `etag_gen`。目录列表使用同一索引快照确定成员和目录 ETag，并向 Drive 分页读取详细属性。
 
 - [x] **OC-06：在现有 DO TUS 基础上补齐 oCIS 上传需求**
@@ -142,14 +142,14 @@
 ### 后续协议功能
 
 - [ ] **提供 oCIS 个人空间回收站接口**
-  - 为 `/dav/spaces/trash-bin/<spaceId>/` 提供 `PROPFIND` 列表，以及对单项的 `MOVE` 恢复和 `DELETE` 永久删除。列表和单项操作都通过 `SyncIndex` 快照确认归属 `ROOT_ID`，允许沿已移入回收站的祖先目录向上核验。恢复时另行校验 `Destination` 和 `Overwrite`，并更新同步索引和缓存。 [归属校验设计](docs/ocis-compatibility.md#root-membership-for-planned-endpoints) · [oCIS 回收站实现](https://github.com/owncloud/reva/blob/1f913eb5c1b8/internal/http/services/owncloud/ocdav/trashbin.go) · [Drive 回收站 API](https://developers.google.com/workspace/drive/api/guides/delete)
+  - 为 `/dav/spaces/trash-bin/<spaceId>/` 提供 `PROPFIND` 列表，以及对单项的 `MOVE` 恢复和 `DELETE` 永久删除。列表和单项操作需按当前 Google 凭据实时核验已删除项的可见性和操作权限。恢复时另行校验 `Destination` 和 `Overwrite`，并更新同步索引和缓存。 [访问校验设计](docs/ocis-compatibility.md#access-checks-for-planned-endpoints) · [oCIS 回收站实现](https://github.com/owncloud/reva/blob/1f913eb5c1b8/internal/http/services/owncloud/ocdav/trashbin.go) · [Drive 回收站 API](https://developers.google.com/workspace/drive/api/guides/delete)
   - 使用 Drive 返回的 `trashedTime`。缺少真实删除时间时省略删除时间属性，显式请求时对相应属性返回 `404` propstat，并遵循现有 `Prefer: return=minimal` 行为。2026-12-01 在普通 My Drive 实测，文件放入回收站后，`files.get` 和 `files.list` 均省略 `trashedTime`，`modifiedTime` 与原父目录保持不变。目录移入回收站后也未返回 `trashedTime`，其子文件随后可见为 `trashed: true, explicitlyTrashed: false`。
-  - 第一版只提供单项永久删除，清空回收站另行评估。只有接口明确覆盖整个 Drive 回收站时才可用 `files.emptyTrash`。若按 `ROOT_ID` 清空，分页枚举并通过 `SyncIndex` 批量核验归属，确认后可复用现有 Drive Batch 提交删除，逐项处理成功和失败。 [Drive 批处理](https://developers.google.com/workspace/drive/api/guides/performance#batch_requests)
+  - 第一版只提供单项永久删除，清空回收站另行评估。只有接口明确覆盖整个 Drive 回收站时才可用 `files.emptyTrash`。清空语义需明确是否覆盖共享和无父项；分页枚举删除可复用现有 Drive Batch，逐项处理成功和失败。 [Drive 批处理](https://developers.google.com/workspace/drive/api/guides/performance#batch_requests)
 
 - [ ] **提供 oCIS 历史版本列表、下载与同步恢复**
-  - 对 `/dav/meta/<fileId>/v/` 提供 `PROPFIND` 列表，版本项支持 `GET` / `HEAD` 下载与查询，以及 `COPY` 恢复。按 ID 操作时先通过 `SyncIndex` 快照确认文件归属 `ROOT_ID`，仅使用 Drive 仍保留且当前凭据可访问的版本。指定旧版不可读时返回明确错误。 [归属校验设计](docs/ocis-compatibility.md#root-membership-for-planned-endpoints) · [oCIS 版本接口](https://github.com/owncloud/reva/blob/1f913eb5c1b8/internal/http/services/owncloud/ocdav/versions.go) · [Drive 版本管理](https://developers.google.com/workspace/drive/api/guides/manage-revisions)
+  - 对 `/dav/meta/<fileId>/v/` 提供 `PROPFIND` 列表，版本项支持 `GET` / `HEAD` 下载与查询，以及 `COPY` 恢复。按 ID 操作时实时核验当前文件的 Drive 可见性及操作权限，仅使用 Drive 仍保留且当前凭据可访问的版本。指定旧版不可读时返回明确错误。 [访问校验设计](docs/ocis-compatibility.md#access-checks-for-planned-endpoints) · [oCIS 版本接口](https://github.com/owncloud/reva/blob/1f913eb5c1b8/internal/http/services/owncloud/ocdav/versions.go) · [Drive 版本管理](https://developers.google.com/workspace/drive/api/guides/manage-revisions)
   - 在同一个 Worker 请求内，将指定 revision 的内容流式接入 Drive 可续传上传，写回原文件 ID，Drive 确认提交后返回 `204` 并更新缓存和同步索引。已知旧版本长度时，优先验证通过 `FixedLengthStream` 向可续传会话发送一次完整内容的 `PUT`。如需分块，根据实际出站传输与重试成本选择块大小。根据部署实测的吞吐、请求耗时和子请求预算确定第一版上限，在发起写入前拒绝超出预算的恢复。 [Drive 可续传上传](https://developers.google.com/workspace/drive/api/guides/manage-uploads#upload_the_content) · [Workers 限制](https://developers.cloudflare.com/workers/platform/limits/)
 
 - [x] **用 Google Drive 查询适配 oCIS 文件搜索**
   - 将 `REPORT` 的 `oc:search-files` 常见查询映射到 Drive v3 `files.list(q=...)`。搜索框的简单词或短语用文件名前缀与 Drive 全文词或短语查询近似匹配，支持可直接映射的 MIME 类型和修改时间筛选。以 Drive 的匹配结果为准，接受与 oCIS 任意文件名子串、排序及结果集的差异。 [oCIS 搜索接口](https://github.com/owncloud/ocis/blob/v8.2.3/services/webdav/pkg/service/v0/search.go) · [Drive 查询语义](https://developers.google.com/workspace/drive/api/guides/ref-search-terms)
-  - 从 Drive 候选页取得 `parents`，跨页去重后一次交给 `SyncIndex`。DO 使用快照校验 `ROOT_ID`，在同一批次内复用共同祖先并返回用于构建 DAV 路径的目录名。 [实现行为](docs/webdav-behavior.md#ocis-file-search)
+  - 直接复用 Drive 候选页的元数据和 capabilities，跨页去重后一次交给 `SyncIndex`。DO 在同一批次复用共同祖先，返回路径与目录 generation。无普通路径的结果使用 `~p-<parentId>` 或 `~i-<fileId>/<name>`，空结果跳过索引调用。 [实现行为](docs/webdav-behavior.md#ocis-file-search)

@@ -7,7 +7,7 @@
 
 ## General Rules
 
-- Use the published `SyncIndex` snapshot to authorize membership under `ROOT_ID` for reads and writes, including lookups by ID. The [snapshot freshness window](docs/webdav-behavior.md#metadata-cache-and-directory-listings) is accepted for this decision. Check that the item is reachable from the mounted root in the index. Do not repeat the ancestor walk against Drive.
+- Google Drive enforces file permissions for the shared OAuth account. Use the published `SyncIndex` snapshot for named paths, directory ETags and [search paths](docs/webdav-behavior.md#ocis-file-search). Exact file IDs use live Drive metadata, including for shared files outside My Drive. Do not require a path to the root or walk Drive ancestors to authorize an ID.
 
 ## Index
 

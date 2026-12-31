@@ -1,9 +1,9 @@
 import { DurableObject } from 'cloudflare:workers';
 import { resolveConfig } from '../config';
 import { DriveOAuthError, getAccessToken, invalidateAccessToken } from '../drive/oauth';
-import { FOLDER_MIME, SYNC_FILE_FIELDS, isVisibleDriveItem } from '../drive/types';
+import { FOLDER_MIME, PROPERTY_FIELDS, SYNC_FILE_FIELDS, type DriveResource, isVisibleDriveItem } from '../drive/types';
 import { errorStatus } from '../http';
-import { type CopyMetadata, type IndexedCopyItem, type IndexedPathItem, MAX_FOLDER_COPY_ITEMS, type SyncFile, type SyncMutation, folderEtag } from './types';
+import { type SearchPathInput, type SearchPath, type CopyMetadata, type IndexedCopyItem, type IndexedPathItem, MAX_FOLDER_COPY_ITEMS, type SyncFile, type SyncMutation, folderEtag } from './types';
 
 export const SYNC_POLL_INTERVAL_MS = 150_000;
 export const SYNC_MAX_AGE_MS = 300_000;
@@ -31,21 +31,22 @@ interface ItemRow extends Record<string, SqlStorageValue> {
 type ItemWriteRow = ItemRow & { copy_metadata: string | null };
 
 interface SnapshotState {
-    mountId: string;
     rootId: string | null;
+    rootMetadata: DriveResource | null;
     epoch: string;
     generation: number;
+    rootGen: number;
     localSeq: number;
     cursor: string | null;
     publishedAt: number;
     activeUntil: number;
     dueAt: number | null;
-    copyMetadataReady?: boolean;
     job: RefreshJob | null;
     issue: { status: number; message: string } | null;
 }
 
 interface RefreshJob {
+    rootMetadata?: DriveResource;
     kind: 'seed' | 'changes';
     phase: 'start' | 'root' | 'list' | 'changes' | 'verify';
     rootId: string | null;
@@ -92,8 +93,6 @@ const REQUIRED_COLUMNS = `
     copy_metadata TEXT
 `;
 
-type ItemTable = 'path_items' | 'path_seed' | 'path_delta';
-
 class DriveFailure extends Error {
     constructor(
         readonly status: number,
@@ -122,7 +121,7 @@ function fileVersion(value: SyncFile['version']): string | null {
     return typeof text === 'string' && /^\d{1,19}$/.test(text) ? text.padStart(19, '0') : null;
 }
 
-function indexItem(file: SyncFile, rootAlias: string, rootId: string | null): ItemWriteRow | null {
+function indexItem(file: SyncFile, rootId: string | null): ItemWriteRow | null {
     const version = fileVersion(file.version);
     if (!file.id || typeof file.name !== 'string' || !file.mimeType || version === null
         || typeof file.trashed !== 'boolean' || typeof file.explicitlyTrashed !== 'boolean') return null;
@@ -134,7 +133,7 @@ function indexItem(file: SyncFile, rootAlias: string, rootId: string | null): It
         : { appProperties: properties });
     return {
         id: file.id,
-        parent_id: parent === rootAlias && rootId ? rootId : parent,
+        parent_id: parent === 'root' && rootId ? rootId : parent,
         name: file.name,
         mime_type: file.mimeType,
         version,
@@ -149,7 +148,7 @@ function pathItem(row: ItemRow): IndexedPathItem {
     return { id: row.id, name: row.name, mimeType: row.mime_type, parentId: row.parent_id };
 }
 
-/** Durable Drive refresh checkpoints and the published, mount-scoped SQLite view. */
+/** Durable Drive refresh checkpoints and the published SQLite view for the account. */
 export class SyncIndex extends DurableObject<Env> {
     private readonly config: ReturnType<typeof resolveConfig>;
     private running = false;
@@ -171,22 +170,6 @@ export class SyncIndex extends DurableObject<Env> {
             CREATE TABLE IF NOT EXISTS path_mutations (id TEXT PRIMARY KEY, committed_at INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS path_mutations_committed ON path_mutations(committed_at);
         `);
-        const columns = this.ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(path_items)').toArray();
-        if (!columns.some(column => column.name === 'copy_metadata')) {
-            this.ctx.storage.transactionSync(() => {
-                this.ctx.storage.sql.exec(`
-                    ALTER TABLE path_items ADD COLUMN copy_metadata TEXT;
-                    ALTER TABLE path_seed ADD COLUMN copy_metadata TEXT;
-                    ALTER TABLE path_delta ADD COLUMN copy_metadata TEXT;
-                `);
-                const state = this.state();
-                if (state.job) {
-                    // A pre-upgrade job may already contain pages without copy metadata.
-                    state.job = null;
-                    this.save(state);
-                }
-            });
-        }
     }
 
     private state(): SnapshotState {
@@ -195,7 +178,7 @@ export class SyncIndex extends DurableObject<Env> {
         ).toArray()[0];
         if (row) return JSON.parse(row.value) as SnapshotState;
         return {
-            mountId: this.config.rootId, rootId: null, epoch: '', generation: 1, localSeq: 0, cursor: null,
+            rootId: null, rootMetadata: null, epoch: '', generation: 1, rootGen: 1, localSeq: 0, cursor: null,
             publishedAt: 0, activeUntil: 0, dueAt: null, job: null, issue: null,
         };
     }
@@ -204,9 +187,9 @@ export class SyncIndex extends DurableObject<Env> {
         this.ctx.storage.sql.exec('INSERT OR REPLACE INTO sync_meta(key, value) VALUES (?, ?)', STATE_KEY, JSON.stringify(state));
     }
 
-    private item(id: string | null, table: ItemTable = 'path_items'): ItemRow | undefined {
+    private item(id: string | null): ItemRow | undefined {
         if (id === null) return undefined;
-        return this.ctx.storage.sql.exec<ItemRow>(`SELECT ${PATH_COLUMNS} FROM ${table} WHERE id = ?`, id).toArray()[0];
+        return this.ctx.storage.sql.exec<ItemRow>(`SELECT ${PATH_COLUMNS} FROM path_items WHERE id = ?`, id).toArray()[0];
     }
 
     private put(table: 'path_items' | 'path_seed', row: ItemWriteRow): void {
@@ -234,15 +217,17 @@ export class SyncIndex extends DurableObject<Env> {
         return state.cursor !== null && now - state.publishedAt < SYNC_MAX_AGE_MS;
     }
 
-    private activate(state: SnapshotState, force = false): void {
+    private activate(state: SnapshotState, force = false): boolean {
         const now = Date.now();
-        state.activeUntil = now + SYNC_IDLE_MS;
-        if (!state.job && (force || !state.copyMetadataReady || !this.fresh(state, now))) {
+        const previousActiveUntil = state.activeUntil;
+        const previousDueAt = state.dueAt;
+        state.activeUntil = Math.ceil((now + SYNC_IDLE_MS) / 30_000) * 30_000;
+        if (!state.job && (force || !this.fresh(state, now))) {
             if (state.issue === null) state.dueAt = Math.min(state.dueAt ?? now, now);
         } else if (state.dueAt === null) {
             state.dueAt = state.publishedAt + SYNC_POLL_INTERVAL_MS;
         }
-        this.save(state);
+        return state.activeUntil !== previousActiveUntil || state.dueAt !== previousDueAt;
     }
 
     private schedule(): Promise<unknown> {
@@ -260,7 +245,7 @@ export class SyncIndex extends DurableObject<Env> {
 
     private startJob(state: SnapshotState, reseed = false): void {
         this.ctx.storage.sql.exec('DELETE FROM path_delta; DELETE FROM path_seed');
-        const kind = !reseed && state.cursor && state.copyMetadataReady ? 'changes' : 'seed';
+        const kind = !reseed && state.cursor ? 'changes' : 'seed';
         state.job = {
             kind, phase: kind === 'seed' ? 'start' : 'changes',
             rootId: state.rootId, cursor: state.cursor, listPage: null,
@@ -334,7 +319,6 @@ export class SyncIndex extends DurableObject<Env> {
     }
 
     private async seedPage(job: RefreshJob, budget: Budget): Promise<void> {
-        const mountId = this.state().mountId;
         if (job.phase === 'start') {
             const result = await this.drive<DrivePayload>('changes/startPageToken', { fields: 'startPageToken' }, budget);
             if (!result.startPageToken) throw new DriveFailure(502, 'missing-start-token', true);
@@ -342,13 +326,14 @@ export class SyncIndex extends DurableObject<Env> {
             job.phase = 'root';
             this.checkpoint(job);
         } else if (job.phase === 'root') {
-            const file = await this.drive<SyncFile>('files/' + encodeURIComponent(mountId), { fields: SYNC_FILE_FIELDS }, budget);
-            const row = indexItem(file, mountId, file.id);
+            const file = await this.drive<SyncFile>('files/root', { fields: `${PROPERTY_FIELDS},trashed,explicitlyTrashed` }, budget);
+            const row = indexItem(file, file.id);
             if (!row) throw new DriveFailure(502, 'invalid-root', true);
             if (row.mime_type !== FOLDER_MIME) throw new DriveFailure(422, 'root-not-folder', false);
             job.rootId = row.id;
+            job.rootMetadata = file as DriveResource;
             job.phase = 'list';
-            this.checkpoint(job, () => this.put('path_seed', row));
+            this.checkpoint(job);
         } else {
             let page: DrivePayload;
             try {
@@ -372,8 +357,8 @@ export class SyncIndex extends DurableObject<Env> {
             if (!job.listPage) job.phase = 'changes';
             this.checkpoint(job, () => {
                 for (const file of page.files ?? []) {
-                    if (!isVisibleDriveItem(file)) continue;
-                    const row = indexItem(file, mountId, job.rootId);
+                    if (file.id === job.rootId || !isVisibleDriveItem(file)) continue;
+                    const row = indexItem(file, job.rootId);
                     if (!row) throw new DriveFailure(502, 'invalid-index-item', true);
                     this.put('path_seed', row);
                 }
@@ -398,19 +383,29 @@ export class SyncIndex extends DurableObject<Env> {
         if ((!page.nextPageToken && !page.newStartPageToken) || (page.changes !== undefined && !Array.isArray(page.changes))) {
             throw new DriveFailure(502, 'invalid-change-page', true);
         }
+        if (page.changes?.some(change => change.fileId === job.rootId
+            && (change.removed || !change.file || change.file.trashed || change.file.mimeType !== FOLDER_MIME))) {
+            this.ctx.storage.transactionSync(() => this.startJob(this.state(), true));
+            return;
+        }
         job.cursor = page.nextPageToken ?? page.newStartPageToken!;
         job.pages++;
         if (!page.nextPageToken) job.phase = 'verify';
-        const mountId = this.state().mountId;
         this.checkpoint(job, () => {
             for (const change of page.changes ?? []) {
                 if ((change.changeType && change.changeType !== 'file') || !change.fileId) continue;
                 const file = change.file;
+                if (change.fileId === job.rootId) {
+                    if (file && (!job.rootMetadata || (fileVersion(file.version) ?? '') > (fileVersion(job.rootMetadata.version) ?? ''))) {
+                        job.rootMetadata = { ...file, id: change.fileId } as DriveResource;
+                    }
+                    continue;
+                }
                 if (change.removed || (file && !isVisibleDriveItem(file))) {
                     this.stage(change.fileId, null);
                     continue;
                 }
-                const row = file && indexItem({ ...file, id: change.fileId }, mountId, job.rootId);
+                const row = file && indexItem({ ...file, id: change.fileId }, job.rootId);
                 if (!row) throw new DriveFailure(502, 'invalid-change-item', true);
                 this.stage(change.fileId, row);
             }
@@ -434,7 +429,7 @@ export class SyncIndex extends DurableObject<Env> {
         try {
             const file = await this.drive<SyncFile>('files/' + encodeURIComponent(entry.id), { fields: SYNC_FILE_FIELDS }, budget);
             if (isVisibleDriveItem(file)) {
-                row = indexItem(file, this.state().mountId, job.rootId);
+                row = indexItem(file, job.rootId);
                 if (!row) throw new DriveFailure(502, 'invalid-conflict-item', true);
             }
         } catch (error) {
@@ -450,30 +445,21 @@ export class SyncIndex extends DurableObject<Env> {
         item: ItemRow | undefined,
         rootId: string,
         affected: Set<string>,
-        membership: Map<string, boolean>,
+        visitedFolders: Set<string>,
     ): void {
         if (!item || item.trashed || item.explicitly_trashed) return;
         let id = item.mime_type === FOLDER_MIME ? item.id : item.parent_id;
-        const visited = new Set<string>();
-        let reachable = false;
-        while (id && !visited.has(id)) {
-            const known = membership.get(id);
-            if (known !== undefined) {
-                reachable = known;
+        while (id) {
+            if (id === rootId || id === 'root') {
+                affected.add(rootId);
                 break;
             }
+            if (visitedFolders.has(id)) break;
             const row = this.item(id);
             if (!row || row.mime_type !== FOLDER_MIME || row.trashed || row.explicitly_trashed) break;
-            visited.add(id);
-            if (id === rootId) {
-                reachable = true;
-                break;
-            }
+            affected.add(id);
+            visitedFolders.add(id);
             id = row.parent_id;
-        }
-        for (const folder of visited) {
-            membership.set(folder, reachable);
-            if (reachable) affected.add(folder);
         }
     }
 
@@ -481,11 +467,15 @@ export class SyncIndex extends DurableObject<Env> {
         if (!affected.size) return;
         state.generation++;
         for (const id of affected) {
+            if (id === state.rootId || id === 'root') {
+                state.rootGen = state.generation;
+                continue;
+            }
             this.ctx.storage.sql.exec('UPDATE path_items SET etag_gen = ? WHERE id = ?', state.generation, id);
         }
     }
 
-    private applyStaged(table: 'path_items' | 'path_seed', rootId: string, state: SnapshotState): void {
+    private applyStaged(table: 'path_items' | 'path_seed', rootId: string, state: SnapshotState, rootChanged = false): void {
         const sql = this.ctx.storage.sql;
         const affected = new Set<string>();
         const incremental = table === 'path_items';
@@ -504,9 +494,9 @@ export class SyncIndex extends DurableObject<Env> {
                     )
                 ));
             `);
-            const membership = new Map<string, boolean>();
+            const visitedFolders = new Set<string>();
             for (const row of sql.exec<ItemRow>(`SELECT ${PATH_COLUMNS} FROM path_items WHERE id IN (SELECT id FROM path_changed_ids)`)) {
-                this.collectAncestors(row, rootId, affected, membership);
+                this.collectAncestors(row, rootId, affected, visitedFolders);
             }
         }
         sql.exec(`
@@ -520,10 +510,11 @@ export class SyncIndex extends DurableObject<Env> {
         `);
         sql.exec(`DELETE FROM ${table} WHERE id IN (SELECT id FROM path_delta WHERE removed = 1)`);
         if (incremental) {
-            const membership = new Map<string, boolean>();
+            const visitedFolders = new Set<string>();
             for (const row of sql.exec<ItemRow>(`SELECT ${PATH_COLUMNS} FROM path_items WHERE id IN (SELECT id FROM path_changed_ids)`)) {
-                this.collectAncestors(row, rootId, affected, membership);
+                this.collectAncestors(row, rootId, affected, visitedFolders);
             }
+            if (rootChanged) affected.add(rootId);
             this.bump(state, affected);
             sql.exec('DELETE FROM path_changed_ids');
         }
@@ -536,6 +527,9 @@ export class SyncIndex extends DurableObject<Env> {
             const state = this.state();
             previousAgeMs = state.cursor === null ? null : now - state.publishedAt;
             const rootId = job.rootId!;
+            const rootVersion = fileVersion(job.rootMetadata?.version);
+            const previousVersion = state.rootId === rootId ? fileVersion(state.rootMetadata?.version) : null;
+            const rootChanged = rootVersion !== null && (previousVersion === null || rootVersion > previousVersion);
             if (job.kind === 'seed') {
                 this.applyStaged('path_seed', rootId, state);
                 this.ctx.storage.sql.exec(`
@@ -551,15 +545,12 @@ export class SyncIndex extends DurableObject<Env> {
                     DELETE FROM path_items;
                     INSERT INTO path_items (${ITEM_COLUMNS})
                     SELECT id, parent_id, name, mime_type, version, trashed, explicitly_trashed, 1, copy_metadata FROM path_seed;
-                    DROP TABLE IF EXISTS pending_folders;
-                    DROP TABLE IF EXISTS seed_items;
-                    DROP TABLE IF EXISTS items;
                 `);
                 state.epoch = Array.from(crypto.getRandomValues(new Uint8Array(4)), byte => byte.toString(16).padStart(2, '0')).join('');
                 state.generation = 1;
-                state.copyMetadataReady = true;
+                state.rootGen = 1;
             } else {
-                this.applyStaged('path_items', rootId, state);
+                this.applyStaged('path_items', rootId, state, rootChanged);
             }
             this.ctx.storage.sql.exec(`
                 DELETE FROM path_local WHERE id IN (
@@ -571,8 +562,15 @@ export class SyncIndex extends DurableObject<Env> {
                 DELETE FROM path_delta;
             `);
             this.ctx.storage.sql.exec('DELETE FROM path_mutations WHERE committed_at < ?', now - MUTATION_HISTORY_MS);
+            if (job.rootMetadata && (rootChanged || rootVersion === previousVersion)) {
+                state.rootMetadata = {
+                    ...job.rootMetadata,
+                    capabilities: job.rootMetadata.capabilities ?? state.rootMetadata?.capabilities,
+                };
+            }
             Object.assign(state, {
-                rootId, cursor: job.cursor, publishedAt: now, dueAt: now + SYNC_POLL_INTERVAL_MS, job: null, issue: null,
+                rootId,
+                cursor: job.cursor, publishedAt: now, dueAt: now + SYNC_POLL_INTERVAL_MS, job: null, issue: null,
             });
             this.save(state);
         });
@@ -633,93 +631,110 @@ export class SyncIndex extends DurableObject<Env> {
         if (operationId && this.ctx.storage.sql.exec('SELECT id FROM path_mutations WHERE id = ?', operationId).toArray().length) {
             return false;
         }
-        const rootId = state.rootId ?? state.job?.rootId ?? state.mountId;
+        const rootId = state.rootId ?? state.job?.rootId ?? 'root';
         const affected = new Set<string>();
-        const membership = new Map<string, boolean>();
+        const visitedFolders = new Set<string>();
         const accepted: ItemWriteRow[] = [];
         let needsRefresh = Boolean(mutation.invalidate?.length);
         for (const file of mutation.items) {
-            const row = indexItem(file, state.mountId, rootId);
+            const row = indexItem(file, rootId);
             if (!row) {
                 needsRefresh = true;
                 continue;
             }
             if (!isVisibleDriveItem(file)) continue;
+            if (row.id === rootId || row.id === 'root') {
+                if (!state.rootMetadata || row.version > fileVersion(state.rootMetadata.version)!) {
+                    state.rootMetadata = { ...file, id: rootId, capabilities: state.rootMetadata?.capabilities } as DriveResource;
+                    affected.add(rootId);
+                }
+                continue;
+            }
             const previous = this.item(row.id);
             if (previous && previous.version >= row.version) continue;
-            this.collectAncestors(previous, rootId, affected, membership);
+            this.collectAncestors(previous, rootId, affected, visitedFolders);
             accepted.push(row);
         }
         for (const row of accepted) {
             this.put('path_items', row);
             this.ctx.storage.sql.exec('INSERT OR REPLACE INTO path_local(id, seq) VALUES (?, ?)', row.id, ++state.localSeq);
         }
-        const updatedMembership = new Map<string, boolean>();
-        for (const row of accepted) this.collectAncestors(row, rootId, affected, updatedMembership);
+        const updatedFolders = new Set<string>();
+        for (const row of accepted) this.collectAncestors(row, rootId, affected, updatedFolders);
         for (const id of mutation.invalidate ?? []) {
-            this.collectAncestors(this.item((id === state.mountId ? rootId : id)), rootId, affected, updatedMembership);
+            if (id === rootId || id === 'root') affected.add(rootId);
+            else this.collectAncestors(this.item(id), rootId, affected, updatedFolders);
         }
         this.bump(state, affected);
         if (operationId) {
             this.ctx.storage.sql.exec('INSERT INTO path_mutations(id, committed_at) VALUES (?, ?)', operationId, Date.now());
         }
         this.activate(state, needsRefresh);
+        this.save(state);
         return true;
     }
 
-    private visibleBelowRoot(id: string, rootId: string, reversePath?: string[]): ItemRow | undefined {
-        const target = this.item(id);
-        let row = target;
-        const seen = new Set<string>();
-        while (row && !seen.has(row.id) && !row.trashed && !row.explicitly_trashed) {
-            if (row.id === rootId) return target;
-            if (reversePath) {
-                // A name-based follow-up request could open a different sibling.
-                const duplicate = this.ctx.storage.sql.exec(`
-                    SELECT 1 FROM path_items WHERE parent_id = ? AND name = ? AND id <> ?
-                    AND trashed = 0 AND explicitly_trashed = 0 LIMIT 1
-                `, row.parent_id, row.name, row.id).next();
-                if (!duplicate.done) return undefined;
-                reversePath.push(row.name);
-            }
-            seen.add(row.id);
-            row = this.item(row.parent_id);
-            if (row?.mime_type !== FOLDER_MIME) return undefined;
-        }
-        return undefined;
+    private visibleItem(id: string): ItemRow | undefined {
+        const row = this.item(id);
+        return row && !row.trashed && !row.explicitly_trashed ? row : undefined;
     }
 
-    private parentPaths(ids: string[], root: ItemRow, rootAlias: string): { paths: Record<string, string[] | null>; generations: Record<string, number> } {
+    private pathRows(ids: string[], rootId: string, includeAmbiguity = true): Map<string, ItemRow & { ambiguous: number }> {
+        const columns = PATH_COLUMNS.split(', ').map(column => `i.${column}`).join(', ');
+        const rows = this.ctx.storage.sql.exec<ItemRow & { ambiguous: number }>(`
+            WITH RECURSIVE ancestors AS (
+                SELECT ${columns} FROM path_items i
+                JOIN json_each(?) requested ON i.id = requested.value
+                UNION
+                SELECT ${columns} FROM path_items i JOIN ancestors a ON i.id = a.parent_id
+                WHERE a.id <> ?
+            )
+            SELECT a.*, ${includeAmbiguity ? `EXISTS (
+                SELECT 1 FROM path_items sibling
+                WHERE sibling.parent_id IS a.parent_id AND sibling.name = a.name AND sibling.id <> a.id
+                AND sibling.trashed = 0 AND sibling.explicitly_trashed = 0
+            )` : '0'} AS ambiguous FROM ancestors a
+        `, JSON.stringify([...new Set(ids)]), rootId).toArray();
+        return new Map(rows.map(row => [row.id, row]));
+    }
+
+    private parentPaths(ids: string[], rootId: string, rows: Map<string, ItemRow & { ambiguous: number }>): Record<string, string[] | null> {
         const paths: Record<string, string[] | null> = Object.create(null);
-        const generations: Record<string, number> = Object.create(null);
-        const resolved = new Map<string, string[] | null>([[root.id, []]]);
-        const rows = new Map<string, ItemRow | undefined>([[root.id, root]]);
-        for (const requestedId of new Set(ids)) {
-            const id = requestedId === rootAlias ? root.id : requestedId;
+        const resolved = new Map<string, string[] | null>([[rootId, []], ['root', []]]);
+        for (const id of new Set(ids)) {
             let currentId: string | null = id;
             const chain: ItemRow[] = [];
             const seen = new Set<string>();
-            while (currentId !== null && !resolved.has(currentId)) {
+            while (currentId && !resolved.has(currentId)) {
                 if (seen.has(currentId)) break;
                 seen.add(currentId);
-                if (!rows.has(currentId)) rows.set(currentId, this.item(currentId));
                 const row = rows.get(currentId);
-                if (!row || row.mime_type !== FOLDER_MIME || row.trashed || row.explicitly_trashed) {
-                    resolved.set(currentId, null);
-                    break;
-                }
+                if (!row || row.mime_type !== FOLDER_MIME || row.trashed || row.explicitly_trashed || row.ambiguous) break;
                 chain.push(row);
                 currentId = row.parent_id;
             }
-            let segments = currentId === null ? null : resolved.get(currentId) ?? null;
+            let segments = currentId ? resolved.get(currentId) ?? null : null;
             for (const row of chain.reverse()) {
                 segments = segments === null ? null : [...segments, row.name];
                 resolved.set(row.id, segments);
             }
-            paths[requestedId] = resolved.get(id) ?? null;
-            if (paths[requestedId] !== null) generations[requestedId] = rows.get(id)!.etag_gen;
+            paths[id] = resolved.get(id) ?? null;
         }
-        return { paths, generations };
+        return paths;
+    }
+
+    private ancestors(id: string, rootId: string, rows: Map<string, ItemRow>): Set<string> | null {
+        const result = new Set<string>();
+        let current: string | null = id === 'root' ? rootId : id;
+        while (current) {
+            if (result.has(current)) return null;
+            result.add(current);
+            if (current === rootId) return result;
+            const row = rows.get(current);
+            if (!row) return null;
+            current = row.parent_id;
+        }
+        return result;
     }
 
     private copySubtree(id: string): IndexedCopyItem[] {
@@ -744,128 +759,133 @@ export class SyncIndex extends DurableObject<Env> {
         return items;
     }
 
-    private read(path: string, body: { rootId: string; ids?: string[]; id?: string; ancestorId?: string; anchorId?: string; segments?: string[]; selections?: Record<string, string> }): Response {
+    private read(path: string, body: ReadBody): Response {
         const state = this.state();
-        state.mountId = body.rootId;
-        this.activate(state);
+        if (this.activate(state)) this.save(state);
         if (!this.fresh(state, Date.now())) {
             if (state.issue) return Response.json({ error: state.issue.message }, { status: state.issue.status });
             return Response.json({ snapshotAgeMs: state.cursor === null ? null : Date.now() - state.publishedAt }, { status: 202 });
         }
         const rootId = state.rootId!;
-        const root = this.visibleBelowRoot(rootId, rootId);
-        if (!root) return Response.json({ error: 'Drive mount not found' }, { status: 404 });
-        const snapshot = { epoch: state.epoch, rootId, rootGen: root.etag_gen, rootEtag: folderEtag(rootId, state.epoch, root.etag_gen) };
+        const rootMetadata = state.rootMetadata!;
+        const root: ItemRow = {
+            id: rootId, parent_id: null, name: rootMetadata.name, mime_type: FOLDER_MIME,
+            version: String(rootMetadata.version ?? ''), trashed: 0, explicitly_trashed: 0, etag_gen: state.rootGen,
+        };
+        const canonical = (id: string) => id === 'root' ? rootId : id;
+        const get = (id: string) => canonical(id) === rootId ? root : this.visibleItem(id);
         const generations: Record<string, number> = Object.create(null);
-        if (path === '/poll') return Response.json(snapshot);
-        if (path === '/parent-paths') return Response.json({ ...snapshot, ...this.parentPaths(body.ids ?? [], root, state.mountId) });
-        if (path === '/path-by-id') {
-            const id = body.id === state.mountId ? rootId : body.id;
-            const segments: string[] = [];
-            const item = this.visibleBelowRoot(id ?? '', rootId, segments);
-            const resource = item ? { segments: segments.reverse(), folder: item.mime_type === FOLDER_MIME } : null;
-            return Response.json({ ...snapshot, resource });
-        }
-        if (path === '/is-within') {
-            const id = body.id === state.mountId ? rootId : body.id;
-            const ancestorId = body.ancestorId === state.mountId ? rootId : body.ancestorId;
-            let item = this.visibleBelowRoot(id ?? '', rootId);
-            if (!item || !this.visibleBelowRoot(ancestorId ?? '', rootId)) {
-                return Response.json({ error: 'Resource not found' }, { status: 404 });
+        const snapshot = { epoch: state.epoch, rootId, rootGen: state.rootGen, rootEtag: folderEtag('root', state.epoch, state.rootGen) };
+        if (path === '/poll') return Response.json({ ...snapshot, rootMetadata });
+        if (path === '/search-paths') {
+            const files = body.files ?? [];
+            const ids = files.flatMap(file => file.parentId ? [canonical(file.parentId)] : []);
+            const rows = this.pathRows([...ids, ...files.map(file => file.id)], rootId);
+            const parents = this.parentPaths(ids, rootId, rows);
+            const paths: Record<string, Omit<SearchPath, 'folderEtag'>> = Object.create(null);
+            for (const file of files) {
+                const parentId = file.parentId ? canonical(file.parentId) : null;
+                const row = rows.get(file.id);
+                const parent = parentId === rootId ? root : parentId ? rows.get(parentId) : undefined;
+                const stale = !row || row.trashed || row.explicitly_trashed || row.name !== file.name
+                    || row.parent_id !== parentId || (row.mime_type === FOLDER_MIME) !== file.folder;
+                const parentVisible = !stale && parent?.mime_type === FOLDER_MIME && !parent.trashed && !parent.explicitly_trashed;
+                const ambiguous = Boolean(row?.ambiguous);
+                const segments = parentId ? parents[parentId] : null;
+                paths[file.id] = { segments: !stale && segments && !ambiguous ? [...segments, file.name] : null,
+                    parentId: parentId === rootId ? 'root' : parentId, parentVisible, ambiguous };
+                if (file.folder && row?.mime_type === FOLDER_MIME && !row.trashed && !row.explicitly_trashed) generations[file.id] = row.etag_gen;
             }
-            while (item && item.id !== ancestorId && item.id !== rootId) item = this.item(item.parent_id);
-            return Response.json({ ...snapshot, within: item?.id === ancestorId });
+            return Response.json({ ...snapshot, generations, paths });
+        }
+        if (path === '/transfer-overlap') {
+            const sourceId = canonical(body.sourceId ?? '');
+            const parentId = canonical(body.parentId ?? '');
+            const rows = this.pathRows([sourceId, parentId], rootId, false);
+            const parentAncestors = this.ancestors(parentId, rootId, rows);
+            const sourceAncestors = body.targetFolderId ? this.ancestors(sourceId, rootId, rows) : new Set<string>();
+            const source = sourceId === rootId ? root : rows.get(sourceId);
+            return Response.json({ ...snapshot, overlap: !parentAncestors || !sourceAncestors
+                || !source || Boolean(source.trashed || source.explicitly_trashed) || parentAncestors.has(sourceId)
+                || Boolean(body.targetFolderId && sourceAncestors.has(canonical(body.targetFolderId))) });
         }
         if (path === '/copy-subtree') {
-            const folder = this.visibleBelowRoot(body.id ?? '', rootId);
-            if (!folder || folder.mime_type !== FOLDER_MIME) {
-                return Response.json({ error: 'Source collection not found' }, { status: 404 });
-            }
-            if (!state.copyMetadataReady) return Response.json({ ...snapshot, items: null });
+            const folder = get(body.id ?? '');
+            if (!folder || folder.mime_type !== FOLDER_MIME) return Response.json({ error: 'Source collection not found' }, { status: 404 });
             const items = this.copySubtree(folder.id);
-            if (items.length > MAX_FOLDER_COPY_ITEMS) {
-                return Response.json({ error: `Folder COPY exceeds item limit (${MAX_FOLDER_COPY_ITEMS})` }, { status: 413 });
-            }
+            if (items.length > MAX_FOLDER_COPY_ITEMS) return Response.json({ error: `Folder COPY exceeds item limit (${MAX_FOLDER_COPY_ITEMS})` }, { status: 413 });
             return Response.json({ ...snapshot, items });
         }
         if (path === '/generations') {
             for (const id of body.ids ?? []) {
-                const row = this.visibleBelowRoot((id === state.mountId ? rootId : id), rootId);
+                const row = get(id);
                 if (row?.mime_type === FOLDER_MIME) generations[id] = row.etag_gen;
             }
             return Response.json({ ...snapshot, generations });
         }
-        if (path === '/directory') {
-            const id = body.id ?? '';
-            const folder = this.visibleBelowRoot((id === state.mountId ? rootId : id), rootId);
-            if (!folder || folder.mime_type !== FOLDER_MIME) return Response.json({ error: 'Directory not found' }, { status: 404 });
-            const children = this.ctx.storage.sql.exec<ItemRow>(`
-                SELECT ${PATH_COLUMNS} FROM path_items WHERE parent_id = ? AND trashed = 0 AND explicitly_trashed = 0
-            `, folder.id).toArray();
-            generations[id] = folder.etag_gen;
-            for (const child of children) {
-                if (child.mime_type === FOLDER_MIME) generations[child.id] = child.etag_gen;
-            }
-            return Response.json({ ...snapshot, generations, children: children.map(pathItem) });
-        }
-
-        const anchorId = body.anchorId === state.mountId ? rootId : body.anchorId;
-        const anchor = anchorId === undefined ? root : this.visibleBelowRoot(anchorId, rootId);
-        if (!anchor) return Response.json({ ...snapshot, item: null });
+        const anchor = get(body.anchorId ?? body.id ?? 'root');
+        if (!anchor) return Response.json({ ...snapshot, item: null, missingAnchor: Boolean(body.anchorId) });
         let item = anchor;
-        if (item.parent_id && item.id !== rootId) {
-            const parent = this.item(item.parent_id);
+        if (item.parent_id) {
+            const parent = get(item.parent_id);
             if (parent) generations[parent.id] = parent.etag_gen;
         }
-        const segments = body.segments ?? [];
-        for (const [segmentIndex, name] of segments.entries()) {
+        for (const [segmentIndex, name] of (body.segments ?? []).entries()) {
             if (item.mime_type !== FOLDER_MIME) return Response.json({ ...snapshot, item: null });
             const rows = this.ctx.storage.sql.exec<ItemRow>(`
                 SELECT ${PATH_COLUMNS} FROM path_items WHERE parent_id = ? AND name = ? AND trashed = 0 AND explicitly_trashed = 0
             `, item.id, name).toArray();
-            const selection = body.selections?.[segmentIndex];
-            const next = rows.length === 1 ? rows[0] : rows.find(row => row.id === selection);
-            if (rows.length > 1 && !next) {
-                return Response.json({ ...snapshot, item: null, ambiguity: { parentId: item.id, name, ids: rows.map(row => row.id), segmentIndex } });
-            }
-            if (!next) {
-                const missingLeafParentId = segmentIndex === segments.length - 1 ? item.id : undefined;
-                return Response.json({ ...snapshot, item: null, missingLeafParentId });
-            }
+            const next = rows.length === 1 ? rows[0] : rows.find(row => row.id === body.selections?.[segmentIndex]);
+            if (rows.length > 1 && !next) return Response.json({ ...snapshot, item: null,
+                ambiguity: { parentId: item.id, name, ids: rows.map(row => row.id), segmentIndex } });
+            if (!next) return Response.json({ ...snapshot, item: null,
+                missingLeafParentId: segmentIndex === body.segments!.length - 1 ? item.id : undefined });
             generations[item.id] = item.etag_gen;
             item = next;
         }
         if (item.mime_type === FOLDER_MIME) generations[item.id] = item.etag_gen;
-        return Response.json({ ...snapshot, generations, item: pathItem(item) });
+        let children: IndexedPathItem[] | undefined;
+        if (body.includeChildren && item.mime_type === FOLDER_MIME) {
+            const rows = this.ctx.storage.sql.exec<ItemRow>(`
+                SELECT ${PATH_COLUMNS} FROM path_items WHERE parent_id = ? AND trashed = 0 AND explicitly_trashed = 0
+            `, item.id).toArray();
+            children = rows.map(pathItem);
+            for (const child of rows) if (child.mime_type === FOLDER_MIME) generations[child.id] = child.etag_gen;
+        }
+        return Response.json({ ...snapshot, generations, item: pathItem(item), children, rootMetadata: item.id === rootId ? rootMetadata : undefined });
     }
 
     async fetch(request: Request): Promise<Response> {
         const path = new URL(request.url).pathname;
         if (request.method !== 'POST') return new Response(null, { status: 405 });
-        const body = await request.json<{
-            rootId: string; id?: string; ids?: string[]; ancestorId?: string; anchorId?: string; segments?: string[];
-            selections?: Record<string, string>; operationId?: string; mutation?: SyncMutation;
-        }>();
-        if (!body.rootId) return Response.json({ error: 'Missing mount ID' }, { status: 400 });
+        const body = await request.json<ReadBody & { operationId?: string; mutation?: SyncMutation }>();
         if (path === '/mutate' && body.mutation) {
-            this.ctx.storage.transactionSync(() => {
-                const state = this.state();
-                state.mountId = body.rootId;
-                this.applyLocal(state, body.mutation!, body.operationId);
-            });
+            this.ctx.storage.transactionSync(() => this.applyLocal(this.state(), body.mutation!, body.operationId));
             await this.schedule();
             return Response.json({ initialized: this.state().cursor !== null });
         }
         if (path === '/refresh') {
             const state = this.state();
-            state.mountId = body.rootId;
-            this.activate(state, true);
+            if (this.activate(state, true)) this.save(state);
             await this.schedule();
             return Response.json({});
         }
-        if (!['/poll', '/resolve', '/generations', '/directory', '/copy-subtree', '/parent-paths', '/path-by-id', '/is-within'].includes(path)) return new Response(null, { status: 404 });
+        if (!['/poll', '/resolve', '/generations', '/copy-subtree', '/transfer-overlap', '/search-paths'].includes(path)) return new Response(null, { status: 404 });
         const response = this.read(path, body);
         await this.schedule();
         return response;
     }
+}
+
+interface ReadBody {
+    files?: SearchPathInput[];
+    id?: string;
+    ids?: string[];
+    anchorId?: string;
+    segments?: string[];
+    selections?: Record<string, string>;
+    includeChildren?: boolean;
+    sourceId?: string;
+    parentId?: string;
+    targetFolderId?: string;
 }

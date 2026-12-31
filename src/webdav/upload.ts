@@ -1,5 +1,5 @@
-import { type DriveClient } from '../drive/client';
-import { addressKey, isRootAddress, FOLDER_MIME, UPLOAD_RESULT_FIELDS, type UploadedDriveFile } from '../drive/types';
+import { type IndexedDriveClient } from '../drive/client';
+import { addressKey, isRootAddress, FOLDER_MIME, UPLOAD_RESULT_FIELDS, type UploadedDriveFile, targetDetails } from '../drive/types';
 import { StatusError } from '../http';
 import { hasHttpPreconditions } from '../http-preconditions';
 import {
@@ -16,9 +16,9 @@ import { checkWritePreconditions } from './preconditions';
 import { uploadChunks } from './upload-stream';
 
 async function finalizePutSuccess(
-    drive: DriveClient,
+    drive: IndexedDriveClient,
     fpath: string,
-    parentId: string,
+    parentId: string | null,
     existingFileId: string | null,
     file: UploadedDriveFile | null,
     expectedChecksum?: ExpectedChecksum,
@@ -29,18 +29,18 @@ async function finalizePutSuccess(
         if (!existingFileId && file?.id) {
             await drive.trashFile(file.id).catch(() => undefined);
         }
-        await drive.notifySync({ items: [], invalidate: [parentId] })
+        await drive.notifySync({ items: [], invalidate: [parentId ?? existingFileId!] })
             .catch(() => undefined);
         await drive.cache.invalidateFileAndParent(fpath).catch(() => undefined);
         return new Response('Checksum mismatch', { status: 400 });
     }
     await drive.notifySync({
         items: indexedFile?.id ? [{ ...indexedFile, id: indexedFile.id }] : [],
-        ...(!indexedFile?.id ? { invalidate: [parentId] } : {}),
+        ...(!indexedFile?.id ? { invalidate: [parentId ?? existingFileId!] } : {}),
     });
     await drive.cache.invalidateFileAndParent(fpath);
     const headers = new Headers();
-    applyCompletionHeaders(headers, await drive.canonicalRootId(), { ...file, ...(fileId ? { id: fileId } : {}) });
+    applyCompletionHeaders(headers, { ...file, ...(fileId ? { id: fileId } : {}) });
     return new Response(null, { status: existingFileId ? 204 : 201, headers });
 }
 
@@ -50,10 +50,10 @@ async function emptyPutFailure(response: Response): Promise<Response> {
 }
 
 export async function putEmpty(
-    drive: DriveClient,
+    drive: IndexedDriveClient,
     fpath: string,
     name: string,
-    parentId: string,
+    parentId: string | null,
     existingFileId: string | null,
     mimeType: string,
     modifiedTime?: string,
@@ -80,33 +80,33 @@ export async function putEmpty(
         }
         await drive.notifySync({
             items: indexedFile?.id ? [{ ...indexedFile, id: indexedFile.id }] : [],
-            ...(!indexedFile?.id ? { invalidate: [parentId] } : {}),
+            ...(!indexedFile?.id ? { invalidate: [parentId ?? existingFileId!] } : {}),
         });
         await drive.cache.invalidateFileAndParent(fpath);
         if (metadataFailure) return metadataFailure;
         const headers = new Headers();
-        applyCompletionHeaders(headers, await drive.canonicalRootId(), { ...file, id: existingFileId });
+        applyCompletionHeaders(headers, { ...file, id: existingFileId });
         return new Response(null, { status: 204, headers });
     }
-    const response = await requestDriveUpload(() => drive.createEmptyFile(name, parentId, mimeType, modifiedTime));
+    const response = await requestDriveUpload(() => drive.createEmptyFile(name, parentId!, mimeType, modifiedTime));
     if (!response.ok) return onDriveFailure(response);
     const created = await response.json<UploadedDriveFile>().catch(() => null);
     await drive.notifySync({
         items: created?.id ? [{ ...created, id: created.id }] : [],
-        ...(!created?.id ? { invalidate: [parentId] } : {}),
+        ...(!created?.id ? { invalidate: [parentId ?? existingFileId!] } : {}),
     });
     await drive.cache.invalidateFileAndParent(fpath);
     const headers = new Headers();
-    applyCompletionHeaders(headers, await drive.canonicalRootId(), created);
+    applyCompletionHeaders(headers, created);
     return new Response(null, { status: 201, headers });
 }
 
 async function putSmallKnownLength(
-    drive: DriveClient,
+    drive: IndexedDriveClient,
     body: ReadableStream<Uint8Array>,
     fpath: string,
     name: string,
-    parentId: string,
+    parentId: string | null,
     existingFileId: string | null,
     mimeType: string,
     contentLength: number,
@@ -211,7 +211,7 @@ async function putSmallKnownLength(
         if (!updated.ok) {
             await drive.notifySync({
                 items: uploaded?.id ? [{ ...uploaded, id: uploaded.id }] : [],
-                invalidate: [parentId],
+                invalidate: [parentId ?? existingFileId!],
             });
             await drive.cache.invalidateFileAndParent(fpath).catch(() => undefined);
             return new Response(await updated.text(), { status: updated.status });
@@ -223,11 +223,11 @@ async function putSmallKnownLength(
 }
 
 async function putResumable(
-    drive: DriveClient,
+    drive: IndexedDriveClient,
     body: ReadableStream<Uint8Array>,
     fpath: string,
     name: string,
-    parentId: string,
+    parentId: string | null,
     existingFileId: string | null,
     mimeType: string,
     contentLength?: number,
@@ -303,7 +303,7 @@ async function putResumable(
     }
 }
 
-export async function handlePut(drive: DriveClient, request: Request, mount: DavMount): Promise<Response> {
+export async function handlePut(drive: IndexedDriveClient, request: Request, mount: DavMount): Promise<Response> {
     const fpath = addressKey(mount);
     if (mount.hasTrailingSlash || isRootAddress(mount)) return new Response(null, { status: 405 });
     const rawContentLength = request.headers.get('Content-Length');
@@ -327,7 +327,8 @@ export async function handlePut(drive: DriveClient, request: Request, mount: Dav
     const mimeType = request.headers.get('Content-Type') || 'application/octet-stream';
     const body: ReadableStream<Uint8Array> | null = request.body;
 
-    const { name, parentId, existing: metadata } = await drive.resolveTarget(mount, hasHttpPreconditions(request));
+    const { name, parentId, existing: metadata } = targetDetails(await drive.resolveTarget(mount, hasHttpPreconditions(request)));
+    if (metadata?.capabilities?.canModifyContent === false) return new Response(null, { status: 403 });
     if (metadata?.mimeType === FOLDER_MIME) {
         return new Response('Cannot overwrite a collection', {
             status: 405,

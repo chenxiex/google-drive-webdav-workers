@@ -1,21 +1,19 @@
-import { type DriveClient } from '../drive/client';
+import { type IndexedDriveClient } from '../drive/client';
 import { FOLDER_MIME, fileEtag } from '../drive/types';
 import { evaluateHttpPreconditions, hasHttpPreconditions, lastModifiedTimestamp } from '../http-preconditions';
 
 type DavMetadata = Parameters<typeof fileEtag>[0] & { mimeType?: string; modifiedTime?: string | null };
 
-export async function davResourceEtag(drive: DriveClient, metadata: DavMetadata): Promise<string | undefined> {
-    if (metadata.mimeType === FOLDER_MIME && drive.sync && metadata.id) {
-        await drive.sync.getGeneration(metadata.id);
+export async function davResourceEtag(drive: IndexedDriveClient, metadata: DavMetadata): Promise<string | undefined> {
+    if (metadata.mimeType === FOLDER_MIME && metadata.id) {
         const folderEtags = await drive.sync.getFolderEtags([metadata.id]);
-        const etag = folderEtags.get(metadata.id);
-        if (etag) return etag;
+        return folderEtags.get(metadata.id);
     }
     return fileEtag(metadata);
 }
 
 export async function checkWritePreconditions(
-    drive: DriveClient,
+    drive: IndexedDriveClient,
     request: Request,
     metadata: DavMetadata | null,
 ): Promise<Response | null> {

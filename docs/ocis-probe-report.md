@@ -280,6 +280,12 @@ On 2026-12-24 the installed ownCloud app on the PFVM10 (Android 12) signed in to
 
 The operator drove the app through Mobile MCP. This focused regression did not repeat the large upload or background camera suites. The fixture moved the sandbox to Trash, the phone returned to the login screen after removal of the temporary account, and the staging Worker was deleted.
 
+### Android regression with a fixed Space ID
+
+**2026-12-31 · PFVM10, Android 12, Worker `ae4319d`.** The [regular Android suite](../test/e2e/owncloud-android.e2e.test.ts) passed all three cases in 273 seconds on a fresh staging deployment. Graph returned `gdrive$root`. The phone shared text and a 12 MiB MediaStore file into a test folder. WebDAV reads matched the text, file length and on-device SHA-256. The phone also created a folder and displayed both revisions of a text file after a same-length overwrite.
+
+In landscape, the share picker initially showed only two rows. The first run timed out before selecting the test folder. The fixture now scrolls the picker to the exact folder name and checks the selection before uploading. The suite cleaned up the sandbox, the phone returned to the sign-in screen after the temporary account was removed, and the staging Worker was deleted. This run did not cover background camera uploads or virtual search paths.
+
 ### Android regression with composite IDs
 
 **2026-12-29 · PFVM10, Android 12, ownCloud 5.0.0 release `cfaaa3151`.** The phone signed in to an isolated staging deployment through Cloudflare Access. The [three regular device tests](../test/e2e/owncloud-android.e2e.test.ts) passed in 286 seconds against a real Google Drive test folder.

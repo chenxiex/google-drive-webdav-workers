@@ -1,7 +1,7 @@
 import { defineConfig } from 'vitest/config';
 import { cloudflareTest } from '@cloudflare/vitest-plugin';
-import { workerBindings } from './test/support/drive-bindings';
-import { workerEntry, workerRuntime } from './test/support/worker-config';
+import { workerBindings } from './test/support/drive-bindings.ts';
+import { workerEntry, workerRuntime } from './test/support/worker-config.ts';
 
 export default defineConfig({
 	test: {

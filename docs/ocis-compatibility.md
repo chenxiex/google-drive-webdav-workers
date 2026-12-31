@@ -24,6 +24,8 @@ Out of scope (disable via capabilities rather than faking): collaboration/shares
 - After an interrupted upload, retrying from the app's failed list can restart at the first part. If updated text opens in an empty view during sync, return to the folder and reopen the file.
 - Automatic photo and video uploads depend on the device's power policy. The PFVM10 completed both transfers in the background with [full background activity enabled](probes/2026-12-23/android/README.md#automatic-photo-and-video-uploads).
 
+The [fixed Space ID regression](ocis-probe-report.md#android-regression-with-a-fixed-space-id) on 2026-12-31 covered Android uploads and same-length file replacement on staging.
+
 ### ownCloud Web target
 
 **Files acceptance completed on 2026-12-29.** The [optional same-origin frontend](owncloud-web.md) serves the unmodified Web 12.3.6 release. The [browser probes](ocis-probe-report.md#owncloud-web-1236) cover asset routing, OIDC login, root, folder and file links, path recovery after a rename, navigation and Web logout.

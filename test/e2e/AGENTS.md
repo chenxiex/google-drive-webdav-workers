@@ -56,6 +56,8 @@ If a recently recreated staging hostname fails to resolve, check DNS from inside
 
 Use a dedicated, unlocked Android device with USB debugging authorized and ownCloud 5.0.0 (`com.owncloud.android`) installed. Set `ANDROID_SERIAL` when more than one device is connected. The app must be able to reach the staging origin directly. It cannot add the fixture's `X-Dev-Gate` header.
 
+For interactive setup in a trusted Codex workspace, the [project MCP configuration](../../.codex/config.toml) forwards the Dev Container's `ADB_SERVER_SOCKET` and selects the legacy Android driver. Reconnect Mobile MCP after changing this configuration. The test suite uses the same ADB bridge.
+
 1. Deploy staging and sync secrets as described below. Keep the Access policy on `/oauth/authorize`.
 2. If staging overrides `OIDC_CLIENTS`, include `owncloud-android`. In ownCloud, enter the HTTPS origin without the DAV path. Complete Access in the browser, accept the return to ownCloud and open the personal file list. Dismiss any first-run dialogs. The signed-in account and the Basic Auth fixture must see the same dedicated test account.
 3. Leave the list at the top with the screen on. Run the following command without interacting with the phone.
